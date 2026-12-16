@@ -1,0 +1,359 @@
+use folio_server::{ServerConfig, ServerHandle, start_server};
+use serde::{Deserialize, Serialize};
+use std::{
+    path::{Path, PathBuf},
+    sync::Mutex,
+    time::Duration,
+};
+use tauri::{Manager, RunEvent, State, WebviewWindow};
+use tauri_plugin_dialog::DialogExt;
+
+#[derive(Clone, Serialize)]
+struct ServerInfo {
+    port: u16,
+    token: String,
+}
+
+struct DesktopServer {
+    info: ServerInfo,
+    handle: Mutex<Option<ServerHandle>>,
+    client: reqwest::Client,
+}
+
+fn desktop_data_dir(
+    configured: Option<PathBuf>,
+    cwd: &Path,
+    debug: bool,
+) -> folio_core::Result<PathBuf> {
+    let path = match configured.filter(|path| !path.as_os_str().is_empty()) {
+        Some(path) => cwd.join(path),
+        None if debug && cwd.join("data/workspace.json").is_file() => cwd.to_owned(),
+        None => dirs::data_local_dir()
+            .ok_or_else(|| folio_core::FolioError::io("找不到应用数据目录"))?
+            .join("Folio"),
+    };
+    if path.ancestors().any(|part| {
+        part.extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("app"))
+    }) {
+        return Err(folio_core::FolioError::invalid("数据目录不能位于应用包内"));
+    }
+    Ok(path)
+}
+
+impl DesktopServer {
+    async fn start(data_dir: PathBuf) -> Result<Self, Box<dyn std::error::Error>> {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(10))
+            .build()?;
+        let handle = start_server(ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            data_dir: Some(data_dir),
+            // Only the CLI opts into static hosting and browser bootstrap.
+            web_dir: None,
+            ..ServerConfig::default()
+        })
+        .await?;
+        Ok(Self {
+            info: ServerInfo {
+                port: handle.port,
+                token: handle.token.clone(),
+            },
+            handle: Mutex::new(Some(handle)),
+            client,
+        })
+    }
+
+    async fn reveal(&self, target: RevealTarget) -> Result<(), String> {
+        // The server validates against its live mount table with
+        // FolioService::reveal_path before running /usr/bin/open -R.
+        let response = self
+            .client
+            .post(format!(
+                "http://127.0.0.1:{}/api/v1/system/reveal",
+                self.info.port
+            ))
+            .header("X-Workspace-Token", &self.info.token)
+            .json(&target)
+            .send()
+            .await
+            .map_err(|error| format!("无法请求 Finder 定位：{error}"))?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        #[derive(Deserialize)]
+        struct Problem {
+            error: String,
+        }
+        Err(response.json::<Problem>().await.map_or_else(
+            |_| format!("无法在 Finder 显示（HTTP {status}）"),
+            |problem| problem.error,
+        ))
+    }
+
+    fn shutdown(&self) {
+        let handle = self.handle.lock().unwrap().take();
+        if let Some(handle) = handle
+            && let Err(error) = tauri::async_runtime::block_on(handle.shutdown())
+        {
+            eprintln!("Folio 服务退出失败：{error}");
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RevealTarget {
+    doc_id: Option<String>,
+    root_id: Option<String>,
+    folder_path: Option<String>,
+}
+
+#[tauri::command]
+fn get_server_info(server: State<'_, DesktopServer>) -> ServerInfo {
+    server.info.clone()
+}
+
+#[tauri::command]
+async fn pick_folder(window: WebviewWindow) -> Result<Option<String>, String> {
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let parent = window.clone();
+    window
+        .run_on_main_thread(move || {
+            parent
+                .dialog()
+                .file()
+                .set_parent(&parent)
+                .pick_folder(move |folder| {
+                    let _ = send.send(folder);
+                });
+        })
+        .map_err(|error| format!("无法打开文件选择器：{error}"))?;
+    receive
+        .await
+        .map_err(|_| "无法打开文件选择器".to_owned())?
+        .map(|folder| {
+            folder
+                .into_path()
+                .map_err(|error| error.to_string())?
+                .into_os_string()
+                .into_string()
+                .map_err(|_| "目录路径无法以 UTF-8 表示".to_owned())
+        })
+        .transpose()
+}
+
+#[tauri::command]
+async fn reveal_in_finder(
+    server: State<'_, DesktopServer>,
+    doc_id: Option<String>,
+    root_id: Option<String>,
+    folder_path: Option<String>,
+) -> Result<(), String> {
+    server
+        .reveal(RevealTarget {
+            doc_id,
+            root_id,
+            folder_path,
+        })
+        .await
+}
+
+#[cfg(target_os = "macos")]
+fn mac_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    use tauri::menu::{MenuBuilder, MenuItem, PredefinedMenuItem as Native, SubmenuBuilder};
+
+    let folio = SubmenuBuilder::new(app, "Folio")
+        .item(&Native::about(app, None, None)?)
+        .separator()
+        .item(&Native::hide(app, None)?)
+        .item(&Native::hide_others(app, None)?)
+        .item(&Native::show_all(app, None)?)
+        .separator()
+        .item(&Native::quit(app, None)?)
+        .build()?;
+    let edit = SubmenuBuilder::new(app, "Edit")
+        .item(&Native::undo(app, None)?)
+        .item(&Native::redo(app, None)?)
+        .separator()
+        .item(&Native::cut(app, None)?)
+        .item(&Native::copy(app, None)?)
+        .item(&Native::paste(app, None)?)
+        .item(&Native::select_all(app, None)?)
+        .build()?;
+    let window = SubmenuBuilder::new(app, "Window")
+        .item(&Native::minimize(app, None)?)
+        .item(&MenuItem::with_id(
+            app,
+            "close-window",
+            "Close Window",
+            true,
+            Some("CmdOrCtrl+Shift+W"),
+        )?)
+        .build()?;
+    #[cfg(debug_assertions)]
+    let view = SubmenuBuilder::new(app, "View")
+        .item(&MenuItem::with_id(
+            app,
+            "developer-tools",
+            "Developer Tools",
+            true,
+            Some("CmdOrCtrl+Alt+I"),
+        )?)
+        .build()?;
+    let menu = MenuBuilder::new(app).items(&[&folio, &edit]);
+    #[cfg(debug_assertions)]
+    let menu = menu.item(&view);
+    menu.item(&window).build()
+}
+
+pub fn run() {
+    let builder = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .invoke_handler(tauri::generate_handler![
+            get_server_info,
+            pick_folder,
+            reveal_in_finder
+        ])
+        .setup(|app| {
+            let data_dir = desktop_data_dir(
+                std::env::var_os("FOLIO_DATA_DIR").map(PathBuf::from),
+                &std::env::current_dir()?,
+                cfg!(debug_assertions),
+            )?;
+            let server = tauri::async_runtime::block_on(DesktopServer::start(data_dir))?;
+            app.manage(server);
+            Ok(())
+        });
+    #[cfg(target_os = "macos")]
+    let builder = builder.menu(mac_menu).on_menu_event(|app, event| {
+        if let Some(window) = app.get_webview_window("main") {
+            match event.id().as_ref() {
+                "close-window" => {
+                    if let Err(error) = window.close() {
+                        eprintln!("无法关闭 Folio 窗口：{error}");
+                    }
+                }
+                #[cfg(debug_assertions)]
+                "developer-tools" if window.is_devtools_open() => window.close_devtools(),
+                #[cfg(debug_assertions)]
+                "developer-tools" => window.open_devtools(),
+                _ => {}
+            }
+        }
+    });
+    builder
+        .build(tauri::generate_context!())
+        .expect("无法启动 Folio 桌面应用")
+        .run(|app, event| {
+            if let RunEvent::Exit = event {
+                app.state::<DesktopServer>().shutdown();
+            }
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_debug_defaults_to_an_existing_checkout_workspace() {
+        let temp = tempfile::tempdir().unwrap();
+        let checkout = temp.path();
+        let production = dirs::data_local_dir().unwrap().join("Folio");
+        assert_eq!(desktop_data_dir(None, checkout, true).unwrap(), production);
+        std::fs::create_dir(checkout.join("data")).unwrap();
+        std::fs::write(checkout.join("data/workspace.json"), "{}").unwrap();
+        assert_eq!(desktop_data_dir(None, checkout, true).unwrap(), checkout);
+        assert_eq!(desktop_data_dir(None, checkout, false).unwrap(), production);
+        let configured = Some(PathBuf::from("portable"));
+        assert_eq!(
+            desktop_data_dir(configured, checkout, false).unwrap(),
+            checkout.join("portable")
+        );
+        assert!(
+            desktop_data_dir(
+                Some(PathBuf::from("./data")),
+                &checkout.join("Folio.app/Contents/MacOS"),
+                false,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn embedded_server_has_a_random_port_and_drains_sse_on_exit() {
+        let workspace = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let server =
+            tauri::async_runtime::block_on(DesktopServer::start(workspace.path().into())).unwrap();
+        let second =
+            tauri::async_runtime::block_on(DesktopServer::start(other.path().into())).unwrap();
+        assert!(
+            server
+                .handle
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .bootstrap_code
+                .is_none()
+        );
+        assert_ne!(server.info.port, second.info.port);
+        assert_ne!(server.info.token, second.info.token);
+        assert!(workspace.path().join("notes/欢迎使用 Folio.md").is_file());
+        let mut events = tauri::async_runtime::block_on(async {
+            let base = format!("http://127.0.0.1:{}", server.info.port);
+            for origin in ["tauri://localhost", "http://tauri.localhost"] {
+                let response = server
+                    .client
+                    .post(format!("{base}/api/v1/bootstrap"))
+                    .header("Origin", origin)
+                    .header("X-Workspace-Token", &server.info.token)
+                    .json(&serde_json::json!({}))
+                    .send()
+                    .await
+                    .unwrap();
+                assert!(response.status().is_success());
+                assert_eq!(response.headers()["access-control-allow-origin"], origin);
+            }
+            let error = server
+                .reveal(RevealTarget {
+                    doc_id: None,
+                    root_id: Some("root_unmounted".into()),
+                    folder_path: None,
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(error, "找不到挂载目录");
+            let error = server
+                .reveal(RevealTarget {
+                    doc_id: None,
+                    root_id: Some("default".into()),
+                    folder_path: Some("../data".into()),
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(error, "路径包含非法或保留名称");
+            let mut events = server
+                .client
+                .get(format!("{base}/api/v1/events"))
+                .query(&[("token", &server.info.token)])
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            assert!(events.chunk().await.unwrap().is_some());
+            events
+        });
+        server.shutdown();
+        tauri::async_runtime::block_on(async { while events.chunk().await.unwrap().is_some() {} });
+        assert!(std::net::TcpStream::connect(("127.0.0.1", server.info.port)).is_err());
+        second.shutdown();
+    }
+}

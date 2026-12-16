@@ -1,0 +1,23 @@
+:root {
+  --font-ui: Inter, -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
+  --font-code: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, monospace;
+  --size-caption: 11px;
+  --size-ui: 13px;
+  --size-panel: 14px;
+  --radius-control: 4px;
+  --radius-menu: 6px;
+  --radius-dialog: 8px;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
+  --rail-width: 46px;
+  --header-height: 42px;
+  --status-height: 24px;
+  --z-resize: 4;
+  --z-popup: 15;
+  --z-dialog: 25;
+  --z-toast: 35;
+}

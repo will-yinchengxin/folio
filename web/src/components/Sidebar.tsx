@@ -1,0 +1,35 @@
+import { FilePlus2, FolderPlus, PanelLeftClose, Search } from 'lucide-react'
+import { useWorkbench } from '../store/workbenchStore'
+import type { TreeTarget } from '../types/ui'
+import { FileTree } from './FileTree'
+import { ResizeHandle } from './ResizeHandle'
+import { TagExplorer } from './TagExplorer'
+import { TrashPanel } from './TrashPanel'
+
+const titles = { files: '文件', tags: '标签', trash: '回收站' }
+export function Sidebar({ newTarget }: { newTarget: TreeTarget | null }) {
+  const rail = useWorkbench(state => state.rail)
+  const width = useWorkbench(state => state.prefs.sidebarWidth)
+  const compactPanel = useWorkbench(state => state.compactPanel)
+  const togglePanel = useWorkbench(state => state.togglePanel)
+  const closed = useWorkbench(state => state.prefs.sidebarClosed)
+  const setPrefs = useWorkbench(state => state.setPrefs)
+  const setModal = useWorkbench(state => state.setModal)
+  if (closed && compactPanel !== 'sidebar') return null
+  return <aside className="sidebar panel" aria-label={titles[rail]}>
+    <div className="panel-heading">
+      <h2>{titles[rail]}</h2>
+      <div className="toolbar">
+        {rail === 'files' && <>
+          <button className="icon-button" type="button" title="新建文档" aria-label="新建文档" disabled={!newTarget}
+            onClick={() => { if (newTarget) setModal({ type: 'create', target: newTarget }) }}><FilePlus2 /></button>
+          <button className="icon-button" type="button" title="挂载目录" aria-label="挂载目录" onClick={() => setModal({ type: 'mount' })}><FolderPlus /></button>
+        </>}
+        <button className="icon-button" type="button" title="隐藏侧栏 · ⌘B" aria-label="隐藏侧栏" onClick={() => togglePanel('sidebar')}><PanelLeftClose /></button>
+      </div>
+    </div>
+    {rail === 'files' && <button type="button" className="sidebar-search" onClick={() => setModal({ type: 'palette' })}><Search /><span>搜索文档</span><kbd>⌘ K</kbd></button>}
+    {rail === 'files' ? <FileTree /> : rail === 'tags' ? <TagExplorer /> : <TrashPanel />}
+    <ResizeHandle panel="sidebar" width={width} onCommit={sidebarWidth => setPrefs({ sidebarWidth })} />
+  </aside>
+}

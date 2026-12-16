@@ -1,0 +1,37 @@
+import { divider, txtBlocks } from '../outline/outlineParser'
+import { escapeHtml } from './markdownPipeline'
+
+function valueHtml(value: string) {
+  const safe = escapeHtml(value)
+  return /^https?:\/\/\S+$/i.test(value) ? '<a href="' + safe + '">' + safe + '</a>' : safe
+}
+
+function splitComment(raw: string) {
+  let quote = ''
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw[i]
+    if (c === '\\' && quote !== "'") i++
+    else if (quote) { if (c === quote) quote = '' }
+    else if (c === '"' || c === "'") quote = c
+    else if (c === '#' && i && /\s/.test(raw[i - 1])) return [raw.slice(0, i).trimEnd(), raw.slice(i)]
+  }
+  return [raw, '']
+}
+
+export function txtHtml(text: string, interactive = false) {
+  return txtBlocks(text.replace(/^\uFEFF/, '').split(/\r\n?|\n/)).map(block => {
+    const { raw, line, title } = block
+    const attr = ' data-source-line="' + line + '"'
+    if (title) return '<h2' + attr + '>' + escapeHtml(title) + '</h2>'
+    if (block.fence) return '<pre' + attr + '><code>' + escapeHtml(raw) + '</code></pre>'
+    if (divider.test(raw.trim())) return '<hr' + attr + '>'
+    const [value, comment] = splitComment(raw.trim())
+    const note = comment ? ' <small>' + escapeHtml(comment) + '</small>' : ''
+    const copy = interactive ? '<button class="copy-code" type="button">复制</button>' : ''
+    if (block.command) return '<pre' + attr + '>' + copy + '<code>' + escapeHtml(value.replace(/^\$\s+/, '')) + '</code>' + note + '</pre>'
+    const pair = !/^https?:/i.test(value) && (/^([\p{L}_][\p{L}\p{N} _.\-()/（）]{0,47})\s*[:：]\s*(.*)$/u.exec(value)
+      || /^(主账号|用户名|登录密码|SecretId|SecretKey|快捷登录|地址|账号|密码|端口|区域)\s+(.+)$/i.exec(value))
+    if (pair) return '<div class="txt-field"' + attr + '><b>' + escapeHtml(pair[1]) + '</b><span>' + valueHtml(pair[2]) + note + '</span></div>'
+    return '<div class="txt-line"' + attr + '>' + (value ? valueHtml(value) + note : '<br>') + '</div>'
+  }).join('')
+}

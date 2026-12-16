@@ -1,0 +1,55 @@
+import { FolderOpen, FolderPlus, Search, Settings2, SunMoon, Tags, Trash2 } from 'lucide-react'
+import { useState } from 'react'
+import { useWorkbench } from '../store/workbenchStore'
+import type { RailView } from '../types/ui'
+
+const views = [
+  { id: 'files', label: '文件', Icon: FolderOpen },
+  { id: 'tags', label: '标签', Icon: Tags },
+  { id: 'trash', label: '回收站', Icon: Trash2 },
+] satisfies { id: RailView; label: string; Icon: typeof FolderOpen }[]
+
+export function ActivityRail() {
+  const [appearance, setAppearance] = useState(false)
+  const rail = useWorkbench(state => state.rail)
+  const closed = useWorkbench(state => state.prefs.sidebarClosed)
+  const theme = useWorkbench(state => state.prefs.theme)
+  const setPrefs = useWorkbench(state => state.setPrefs)
+  const setRail = useWorkbench(state => state.setRail)
+  const setModal = useWorkbench(state => state.setModal)
+  const trashCount = useWorkbench(state => state.trashCount)
+  return (
+    <nav className="rail" aria-label="工作台导航">
+      <div className="rail-brand" title="Folio"><img src="/logo.png" alt="Folio" width="26" height="26" /></div>
+      <div className="rail-actions">
+        {views.slice(0, 1).map(({ id, label, Icon }) => (
+          <button key={id} type="button" className="rail-button" title={label} aria-label={label} aria-pressed={rail === id && !closed} onClick={() => setRail(id)}><Icon /></button>
+        ))}
+        <button type="button" className="rail-button" title="搜索 · ⌘K" aria-label="搜索" onClick={() => setModal({ type: 'palette' })}><Search /></button>
+        {views.slice(1).map(({ id, label, Icon }) => (
+          <button key={id} type="button" className="rail-button" title={label} aria-label={label} aria-pressed={rail === id && !closed} onClick={() => setRail(id)}>
+            <Icon />{id === 'trash' && trashCount > 0 && <span className="rail-indicator" />}
+          </button>
+        ))}
+      </div>
+      <div className="rail-actions rail-bottom">
+        <button type="button" className="rail-button" title="挂载目录" aria-label="挂载目录" onClick={() => setModal({ type: 'mount' })}><FolderPlus /></button>
+        <div className="appearance-anchor">
+          <button type="button" className="rail-button" title="外观主题" aria-label="外观主题" aria-expanded={appearance} onClick={() => setAppearance(!appearance)}><SunMoon /></button>
+          {appearance && <div className="appearance-menu" role="menu" aria-label="外观主题">
+            {([
+              ['native', '现代原生', '冷静自然', '#F5F6F7', '#FFFFFF', '#526E9B'],
+              ['paper', '暖白纸张', '温润书卷', '#F0EEE9', '#FCFBF8', '#65785E'],
+              ['pro', '专业效率', '紧凑专注', '#F5F5F7', '#FFFFFF', '#716799'],
+              ['graphite', '石墨深色', '柔和夜间', '#25272B', '#1D1F22', '#91AFD8'],
+            ] as const).map(([id, name, description, side, canvas, accent]) => <button type="button" role="menuitemradio" aria-checked={theme === id} key={id} onClick={() => { setPrefs({ theme: id }); setAppearance(false) }}>
+              <span className="theme-swatch"><i style={{ background: side }} /><i style={{ background: canvas }} /><i style={{ background: accent }} /></span><span><strong>{name}</strong><small>{description}</small></span>
+            </button>)}
+            <button type="button" role="menuitemradio" aria-checked={theme === 'auto'} onClick={() => { setPrefs({ theme: 'auto' }); setAppearance(false) }}>跟随系统</button>
+          </div>}
+        </div>
+        <button type="button" className="rail-button" title="偏好设置" aria-label="偏好设置" onClick={() => setModal({ type: 'prefs' })}><Settings2 /></button>
+      </div>
+    </nav>
+  )
+}

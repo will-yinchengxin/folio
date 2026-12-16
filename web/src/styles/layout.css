@@ -1,0 +1,123 @@
+*, *::before, *::after { box-sizing: border-box; }
+html, body, #root { width: 100%; height: 100%; margin: 0; overflow: hidden; }
+body {
+  background: var(--canvas);
+  color: var(--ink);
+  font: var(--size-ui)/1.45 var(--font-ui);
+  font-variant-numeric: tabular-nums;
+}
+button, input, textarea, select { font: inherit; color: inherit; }
+button { cursor: pointer; }
+button:disabled { cursor: default; opacity: .43; }
+button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, [role="separator"]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+button svg, label svg { pointer-events: none; }
+ul { margin: 0; padding: 0; list-style: none; }
+::selection { background: var(--selected); color: var(--ink); }
+:where(.panel-scroll, .tabs-scroll, .canvas-reader, .cm-scroller, .palette-results) {
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+
+.workbench {
+  --sidebar-track: min(var(--sidebar-drag-width, var(--sidebar-width)), 32vw);
+  --inspector-track: min(var(--inspector-drag-width, var(--inspector-width)), 32vw);
+  --top-inset: 0px;
+  display: grid;
+  grid-template-areas: "overlay overlay overlay overlay" "rail sidebar work inspector" "status status status status";
+  grid-template-columns: var(--rail-width) var(--sidebar-track) minmax(0, 1fr) var(--inspector-track);
+  grid-template-rows: var(--top-inset) minmax(0, 1fr) var(--status-height);
+  width: 100vw;
+  height: 100vh;
+  height: 100dvh;
+}
+:root[data-tauri="true"] .workbench { --top-inset: var(--header-height); position: relative; }
+:root[data-tauri="true"] .workbench .tab-bar {
+  position: absolute;
+  inset: 0 0 auto;
+}
+.traffic-light-inset { flex: 0 0 76px; }
+:root[data-tauri="true"] .tab-bar [data-tauri-drag-region] { -webkit-app-region: drag; }
+:root[data-tauri="true"] .tab-bar :is(.document-tab, button) { -webkit-app-region: no-drag; }
+.window-overlay {
+  grid-area: overlay;
+  background: var(--rail);
+  -webkit-app-region: drag;
+}
+:root[data-tauri="true"] .workbench :is(button, input, select, textarea, .resize-handle, .tree-row) { -webkit-app-region: no-drag; }
+.workbench[data-sidebar="closed"] { --sidebar-track: 0px; }
+.workbench[data-inspector="closed"] { --inspector-track: 0px; }
+.rail { grid-area: rail; }
+.sidebar { grid-area: sidebar; border-inline-end: 1px solid var(--border); }
+.inspector { grid-area: inspector; border-inline-start: 1px solid var(--border); }
+.work-area {
+  grid-area: work;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--canvas);
+}
+.panel { position: relative; min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--panel); }
+.panel-scroll { flex: 1; min-height: 0; overflow: auto; }
+.status-bar { grid-area: status; }
+.resize-handle {
+  position: absolute;
+  inset-block: 0;
+  width: 8px;
+  z-index: var(--z-resize);
+  cursor: col-resize;
+  touch-action: none;
+}
+.sidebar .resize-handle { right: -4px; }
+.inspector .resize-handle { left: -4px; }
+.resize-handle::after { content: ""; position: absolute; inset-block: 0; left: 3px; width: 2px; }
+.resize-handle:is(:hover, :focus-visible)::after, .resizing .resize-handle:hover::after { background: var(--accent); }
+.resizing, .resizing * { cursor: col-resize !important; user-select: none; }
+.stage-canvas {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  flex: 1;
+  min-height: 0;
+}
+.stage-canvas.view-split { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.view-split .canvas-editor { border-inline-end: 1px solid var(--border); }
+.canvas-reader, .canvas-editor { min-width: 0; min-height: 0; overflow: auto; }
+.print-only { display: none; }
+
+@media (max-width: 1000px) {
+  .workbench { --sidebar-track: min(var(--sidebar-drag-width, var(--sidebar-width)), 26vw); --inspector-track: min(var(--inspector-drag-width, var(--inspector-width)), 25vw); }
+  .view-switch span, .document-kind { display: none; }
+}
+@media (max-width: 760px) {
+  .workbench {
+    position: relative;
+    grid-template-areas: "overlay overlay" "rail work" "status status";
+    grid-template-columns: var(--rail-width) minmax(0, 1fr);
+  }
+  .sidebar, .inspector {
+    position: absolute;
+    inset-block: var(--top-inset) var(--status-height);
+    width: min(78vw, 286px);
+    z-index: 6;
+    box-shadow: 0 0 20px rgba(20, 31, 49, .12);
+  }
+  .workbench:not([data-compact-panel='sidebar']) > .sidebar,
+  .workbench:not([data-compact-panel='inspector']) > .inspector { display: none; }
+  .sidebar { inset-inline-start: var(--rail-width); }
+  .inspector { inset-inline-end: 0; }
+  .resize-handle { display: none; }
+  .stage-canvas.view-split {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: repeat(2, minmax(0, 1fr));
+  }
+  .view-split .canvas-editor { border-inline-end: 0; border-block-end: 1px solid var(--border); }
+  .status-bar .cursor-status, .status-bar .document-stats { display: none; }
+}
+@media (max-width: 430px) {
+  .tab-tools .view-switch { display: none; }
+  .breadcrumb-bar .readonly-label { font-size: 0; }
+}

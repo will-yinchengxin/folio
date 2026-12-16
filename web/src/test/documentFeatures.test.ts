@@ -1,0 +1,155 @@
+import { CompletionContext } from '@codemirror/autocomplete'
+import { EditorState } from '@codemirror/state'
+import { markdown } from '@codemirror/lang-markdown'
+import { describe, expect, it, vi } from 'vitest'
+import { createClient } from '../api/client'
+import { uploadImage } from '../features/editor/imageUpload'
+import { wikilinkCompletion } from '../features/editor/wikilinkCompletion'
+import { parseOutline } from '../features/outline/outlineParser'
+import { moveSection, restoreOrder } from '../features/outline/sectionReorder'
+import { toggleTask } from '../features/reader/markdownPipeline'
+import { interpolate } from '../features/reader/scrollSync'
+import { renderDocument } from '../utils/document'
+import { alpha, rootNode } from './fixtures'
+
+function read(text: string) {
+  const client = createClient({ mode: 'browser', baseUrl: 'http://localhost:18761', token: 'a b&' })
+  const result = renderDocument(text, 'markdown', { interactive: true, assetUrl: path => client.assetUrl(alpha, path) })
+  const root = document.createElement('article')
+  root.innerHTML = result.html
+  return { root, ...result }
+}
+describe('rich document pipeline', () => {
+  it('retains physical line numbers across YAML, GFM, math, callouts and code', () => {
+    const { root, headings } = read([
+      '---', 'project: Folio', 'tags: [one, two]', '---', '# Title', '',
+      '~~old~~ [[Alpha|Open]] $a^2$', '', '|A|B|', '|---|---|', '|1|2|', '',
+      '> [!TIP]', '> Try it', '', '- [x] one', '- [ ] two', '', '1. [ ] three', '',
+      '$$', 'x=1', '$$', '', '```js', 'const x = 1', '```', '', '```mermaid', 'graph TD; A-->B', '```',
+    ].join('\n'))
+    expect(headings.map(h => h.line)).toEqual([5])
+    expect(root.querySelector('.frontmatter')).toHaveTextContent('project Folio')
+    expect(root.textContent).not.toContain('---')
+    expect(root.querySelector('del')).toHaveTextContent('old')
+    expect(root.querySelector('[data-wikilink=Alpha]')).toHaveTextContent('Open')
+    expect(root.querySelector('table')).toHaveAttribute('data-source-line', '9')
+    expect(root.querySelector('.callout-tip')).toHaveTextContent('Try it')
+    expect(root.querySelectorAll('.katex')).toHaveLength(2)
+    expect(root.querySelector('.katex-display')?.parentElement).toHaveAttribute('data-source-line', '21')
+    expect(root.querySelector('[data-code-lang=js] .hljs-keyword')).toHaveTextContent('const')
+    expect(root.querySelector('.copy-code')).toHaveTextContent('复制')
+    expect(root.querySelector('.mermaid-block')).toHaveTextContent('graph TD; A-->B')
+    expect([...root.querySelectorAll('input')].map(n => n.dataset.taskLine)).toEqual(['16', '17', '19'])
+  })
+  it('sends credentials only to authenticated relative raster paths', () => {
+    const { root, assetPaths } = read('![one](assets/a%20b.png) ![two](./b.jpg) ![three](https://cdn.test/img.jpg) ![no](%2e%2e/private.png) ![bad](//evil.org/a)')
+    expect(assetPaths).toEqual(['assets/a b.png', './b.jpg'])
+    expect([...root.querySelectorAll('img')].map(i => i.getAttribute('src'))).toEqual([
+      'http://localhost:18761/api/v1/assets/raw?docId=default%3Afolder%2FAlpha.md&path=assets%2Fa%20b.png&token=a%20b%26',
+      'http://localhost:18761/api/v1/assets/raw?docId=default%3Afolder%2FAlpha.md&path=.%2Fb.jpg&token=a%20b%26',
+      'https://cdn.test/img.jpg',
+    ])
+  })
+  it('removes scripts, event attributes, iframes and executable URLs', () => {
+    const { html } = read('<script>alert(1)</script>\n\n<img onerror="x">\n\n<iframe src="evil"></iframe>\n\n[go](javascript:alert%281%29) ![x](javascript:danger)')
+    expect(html).not.toMatch(/<script|onerror|javascript:|iframe/i)
+  })
+  it('isolates inline and block code from all rich syntax', () => {
+    const { root, headings } = read('`[[Inline]] $x$ - [ ]`\n\n~~~md\n# Fake\n- [ ] task\n[[Test]] $x$\n~~~\n\n    # Also fake')
+    expect(root.querySelector('input, .wiki-link, .katex, h1')).toBeNull()
+    expect(headings).toEqual([])
+    expect(root.textContent).toContain('[[Test]]')
+  })
+  it('flips a single marker without normalizing line endings', () => {
+    const text = '* [X] a\r\n1. [ ] b [x]\n> - [x] c'
+    expect(toggleTask(text, 2)).toBe('* [X] a\r\n1. [x] b [x]\n> - [x] c')
+    expect(toggleTask(text, 1)).toContain('* [ ] a')
+    expect(toggleTask(text, 3)).toContain('> - [ ] c')
+  })
+  it('renders legacy fields and shell continuations and preserves multiline syntax', () => {
+    const txt = renderDocument('# Start\n网址：https://folio.test\n账号 demo\n$ git status # note\n#######Next', 'structured-txt', { interactive: true })
+    expect(txt.html).toContain('href="https://folio.test"')
+    expect(txt.html).toContain('<b>账号</b>')
+    expect(txt.html).toContain('<code>git status</code>')
+    const code = renderDocument('{\n "key": 1,\n "key": 2\n}', 'code', { ext: '.json' })
+    expect(code.html).toContain('hljs-attr')
+    expect(code.html.match(/class="code-row"/g)).toHaveLength(4)
+    expect(code.headings.map(h => h.key)).toEqual(['key|1', 'key|2'])
+  })
+})
+describe('lossless sections', () => {
+  it('moves a whole Markdown subtree and projects duplicate keys and stars both ways', () => {
+    const prefix = '\uFEFF---\r\nx: 1\r\n---\r\n序言\r\n# Root\r\n'
+    const a = '## Same\r\na\r\n### Child\r\nchild\r\n\r\n'
+    const b = '## Same\r\nb'
+    const text = prefix + a + b
+    const list = parseOutline(text, 'markdown')
+    expect(list[1]).toMatchObject({ parent: 0, line: 6, endLine: 10 })
+    expect(text.slice(list[1].start, list[1].end)).toBe(a)
+    const moved = moveSection(text, 'markdown', 1, 3, { stars: ['Same|1'] })!
+    expect(moved.text).toBe(prefix + b + '\r\n\r\n' + a.trimEnd())
+    expect(moved.prefs.stars).toEqual(['Same|2'])
+    const restored = restoreOrder(moved.text, 'markdown', moved.prefs)!
+    expect(restored.text).toBe(text)
+    expect(restored.prefs.stars).toEqual(['Same|1'])
+  })
+  it('rejects crossing parents, levels, code documents or unclosed fences', () => {
+    const text = '# A\n## a\n# B\n## b'
+    expect(moveSection(text, 'markdown', 1, 3)).toBeNull()
+    expect(moveSection(text, 'markdown', 0, 1)).toBeNull()
+    expect(moveSection(text, 'code', 0, 1)).toBeNull()
+    expect(moveSection('# A\n# B\n~~~\n', 'markdown', 1, 0)).toBeNull()
+  })
+  it('moves independent TXT chapters while keeping the prologue and fenced hashes intact', () => {
+    const text = 'intro\n# C#\n~~~\n# Fake\n~~~\n#######Demo\nbody'
+    const moved = moveSection(text, 'structured-txt', 1, 0)!
+    expect(moved.text).toBe('intro\n#######Demo\nbody\n# C#\n~~~\n# Fake\n~~~')
+    expect(restoreOrder(moved.text, 'structured-txt', moved.prefs)?.text).toBe(text)
+  })
+  it('restores multiple independent moves without overwriting edited bodies', () => {
+    const text = '# A\n## X\none\n## Y\ntwo\n# B\nend'
+    const a = moveSection(text, 'markdown', 2, 1)!
+    const b = moveSection(a.text, 'markdown', 0, 3, a.prefs)!
+    expect(restoreOrder(b.text.replace('one', 'edited'), 'markdown', b.prefs)?.text).toBe(text.replace('one', 'edited'))
+  })
+})
+describe('editor and scroll primitives', () => {
+  it('interpolates both ways and clamps outside the anchor range', () => {
+    const points = [{ line: 1, top: 0 }, { line: 9, top: 120 }, { line: 13, top: 480 }]
+    expect(interpolate(points, 5, 'line')).toBe(60)
+    expect(interpolate(points, 300, 'top')).toBe(11)
+    expect(interpolate(points, -1, 'top')).toBe(1)
+    expect(interpolate(points, 20, 'line')).toBe(480)
+    expect(interpolate([], 10, 'line')).toBe(0)
+  })
+  it('matches paths case-insensitively and consumes auto-closed brackets', () => {
+    const complete = wikilinkCompletion([rootNode()])
+    const run = (doc: string, pos = doc.length) => complete(new CompletionContext(EditorState.create({ doc, extensions: markdown() }), pos, false))
+    expect(run('[[')?.options).toHaveLength(2)
+    expect(run('[[alp]]', 5)).toMatchObject({ from: 2, to: 7, options: [{ apply: 'folder/Alpha.md]]' }] })
+    expect(run('~~~\n[[a')).toBeNull()
+    expect(run('[a')).toBeNull()
+  })
+  it('encodes only the base64 payload and escapes the image label', async () => {
+    const upload = vi.fn(async () => ({ relPath: 'assets/a.png', markdownPath: 'assets/a.png' }))
+    await expect(uploadImage(new File(['abc'], 'a].png', { type: 'image/png' }), alpha, false, upload))
+      .resolves.toBe('![a\\].png](<assets/a.png>)')
+    expect(upload).toHaveBeenCalledWith(alpha, 'a].png', 'YWJj')
+  })
+  it('blocks read-only, oversized and unsupported uploads before reading', async () => {
+    const upload = vi.fn()
+    const png = new File([''], 'a.png', { type: 'image/png' })
+    await expect(uploadImage(png, alpha, true, upload)).rejects.toThrow('当前挂载为只读')
+    Object.defineProperty(png, 'size', { value: 10485761 })
+    await expect(uploadImage(png, alpha, false, upload)).rejects.toThrow('10 MiB')
+    await expect(uploadImage(new File([''], 'a.svg', { type: 'image/svg+xml' }), alpha, false, upload)).rejects.toThrow('PNG')
+    expect(upload).not.toHaveBeenCalled()
+  })
+})
+
+it('restores unequal newline runs after changing the final chapter twice', () => {
+  const source = '# A\na\n\n# B\nb\n# C\nc'
+  const a = moveSection(source, 'markdown', 2, 0)!
+  const b = moveSection(a.text, 'markdown', 2, 1, a.prefs)!
+  expect(restoreOrder(b.text, 'markdown', b.prefs)?.text).toBe(source)
+})

@@ -1,0 +1,163 @@
+use crate::{FolioError as Error, Result, workspace::Root};
+use percent_encoding::percent_decode_str;
+use std::{
+    fs,
+    path::{Component, Path, PathBuf},
+};
+
+pub fn component(name: &str) -> Result<()> {
+    let decoded = percent_decode_str(name)
+        .decode_utf8()
+        .map_err(|_| Error::invalid("路径编码无效"))?;
+    if name.trim().is_empty()
+        || name.len() > 255
+        || decoded.starts_with('.')
+        || decoded.contains(['\\', '/', ':'])
+        || decoded.chars().any(char::is_control)
+        || (decoded != name && decoded.contains('%'))
+    {
+        return Err(Error::invalid("名称包含隐藏前缀、路径跳转或非法字符"));
+    }
+    Ok(())
+}
+pub fn allowed(name: &str, repository: bool) -> bool {
+    let key = name.to_ascii_lowercase();
+    component(name).is_ok()
+        && !matches!(key.as_str(), "node_modules" | "__pycache__" | "venv")
+        && !(repository
+            && matches!(
+                key.as_str(),
+                "web"
+                    | "src-tauri"
+                    | "scripts"
+                    | "cargo.toml"
+                    | "cargo.lock"
+                    | "package.json"
+                    | "package-lock.json"
+                    | "app"
+                    | "data"
+                    | "backups"
+                    | "tests"
+                    | "target"
+                    | "crates"
+                    | "start_folio.sh"
+                    | "start_kiwear.sh"
+                    | "打开知识库.command"
+            ))
+}
+
+pub fn safe_root(path: &Path) -> Result<()> {
+    let key = path.to_string_lossy().trim_end_matches('/').to_lowercase();
+    if path
+        .ancestors()
+        .any(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("app")))
+    {
+        return Err(Error::invalid("禁止挂载应用包或其内部目录"));
+    }
+    if !path.is_absolute()
+        || path.components().any(|x| matches!(x, Component::ParentDir))
+        || matches!(
+            key.as_str(),
+            "" | "/private"
+                | "/private/var"
+                | "/var"
+                | "/users"
+                | "/home"
+                | "/volumes"
+                | "/applications"
+                | "/tmp"
+                | "/private/tmp"
+                | "/opt"
+        )
+        || [
+            "/system",
+            "/library",
+            "/usr",
+            "/sbin",
+            "/bin",
+            "/etc",
+            "/private/etc",
+            "/dev",
+            "/proc",
+            "/sys",
+            "/boot",
+        ]
+        .iter()
+        .any(|x| Path::new(&key).starts_with(x))
+    {
+        return Err(Error::invalid("禁止挂载系统目录或相对路径"));
+    }
+    Ok(())
+}
+
+pub fn mount(path: &Path) -> Result<PathBuf> {
+    safe_root(path)?;
+    for ancestor in path.ancestors() {
+        if ancestor.is_symlink()
+            && !(cfg!(target_os = "macos") && matches!(ancestor.to_str(), Some("/var" | "/tmp")))
+        {
+            return Err(Error::invalid("不能挂载符号链接"));
+        }
+    }
+    let p = path.canonicalize()?;
+    safe_root(&p)?;
+    fs::read_dir(&p)?;
+    Ok(p)
+}
+
+pub fn online(path: &Path) -> bool {
+    path.canonicalize().is_ok_and(|p| p == path) && path.is_dir() && fs::read_dir(path).is_ok()
+}
+
+// A missing final component is allowed for create. Existing components must
+// match directory entries verbatim, including on case-insensitive volumes.
+pub fn resolve(base: &Path, rel: &str, repository: bool) -> Result<PathBuf> {
+    if !online(base) {
+        return Err(Error::missing("目录离线"));
+    }
+    let mut path = base.to_owned();
+    for part in rel.split('/') {
+        if !allowed(part, repository && path == base) {
+            return Err(Error::invalid("路径包含非法或保留名称"));
+        }
+        let next = path.join(part);
+        if next.is_symlink() {
+            return Err(Error::invalid("禁止访问符号链接"));
+        }
+        if next.try_exists()?
+            && !fs::read_dir(&path)?
+                .filter_map(|e| e.ok())
+                .any(|e| e.file_name() == part)
+        {
+            return Err(Error::invalid("路径大小写不符"));
+        }
+        path = next;
+    }
+    Ok(path)
+}
+
+pub fn folder(root: &Root, rel: &str, allow_top: bool) -> Result<PathBuf> {
+    let path = if rel.is_empty() && allow_top {
+        root.path.clone()
+    } else {
+        resolve(&root.path, rel, root.repository)?
+    };
+    if !online(&path) {
+        return Err(Error::missing("找不到目录"));
+    }
+    Ok(path)
+}
+
+pub fn ensure_dir(base: &Path, rel: &str) -> Result<PathBuf> {
+    let mut dir = base.to_owned();
+    for name in rel.split('/') {
+        dir = resolve(&dir, name, false)?;
+        if !dir.try_exists()? {
+            fs::create_dir(&dir)?
+        }
+        if !online(&dir) {
+            return Err(Error::invalid("内部目录无效"));
+        }
+    }
+    Ok(dir)
+}

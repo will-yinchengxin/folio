@@ -1,0 +1,201 @@
+export type Json = null | boolean | number | string | Json[] | { [key: string]: Json }
+export type Fields = { [key: string]: Json }
+export type Empty = Record<string, never>
+export type ErrorCode = 'VALIDATION_ERROR' | 'FORBIDDEN' | 'NOT_FOUND' | 'CONFLICT' | 'IO_ERROR'
+
+export interface ApiProblem {
+  error: string
+  code: ErrorCode
+  details: Json
+}
+
+export type DocKind = 'markdown' | 'structured-txt' | 'code'
+export interface DocType {
+  kind: DocKind
+  label: string
+  extensions: string[]
+  editable: boolean
+  supportsSections: boolean
+  supportsReorder: boolean
+  defaultTemplate: string
+}
+
+export interface Root {
+  [key: string]: unknown
+  id: string
+  name: string
+  path: string
+  builtin: boolean
+  readOnly: boolean
+}
+export interface IndexedRoot extends Root { exists: boolean }
+
+export interface FileNode {
+  type: 'file'
+  rootId: string
+  relPath: string
+  name: string
+  docId: string
+  kind: DocKind
+  ext: string
+}
+export interface FolderNode {
+  type: 'folder'
+  rootId: string
+  relPath: string
+  name: string
+  children: TreeNode[]
+}
+export type TreeNode = FileNode | FolderNode
+export interface RootNode extends IndexedRoot {
+  type: 'root'
+  rootId: string
+  children: TreeNode[]
+  fileCount: number
+  folderCount: number
+  truncated: boolean
+}
+
+export type WorkspaceTheme = 'native' | 'paper' | 'pro' | 'graphite' | 'auto'
+export type WorkspacePreferences = Fields & {
+  theme?: WorkspaceTheme
+  sidebarWidth?: number
+  inspectorWidth?: number
+  outlineOpen?: boolean
+}
+
+export interface Workspace<R extends Root = Root> {
+  [key: string]: unknown
+  schemaVersion: number
+  separateNotes: boolean
+  roots: R[]
+  preferences: WorkspacePreferences
+  starredDocs: string[]
+  recentDocs: string[]
+  docPrefs: Record<string, Fields>
+}
+
+export interface Tag { tag: string; count: number; docIds: string[] }
+export interface Capabilities { nativePicker: boolean; revealInFinder: boolean }
+export interface Bootstrap {
+  workspace: Workspace<IndexedRoot>
+  tree: RootNode[]
+  docTypes: DocType[]
+  defaultDocId: string | null
+  tags: Tag[]
+  trashCount: number
+  capabilities: Capabilities
+}
+export interface TreeResult { roots: IndexedRoot[]; tree: RootNode[] }
+export interface SearchQuery {
+  query: string
+  rootId?: string | null
+  kind?: string | null
+  ext?: string | null
+  tag?: string | null
+}
+export interface SearchMatch { lineNumber: number; line: string; sectionTitle: string }
+export interface SearchHit extends FileNode {
+  rootName: string
+  filenameMatch: boolean
+  matchCount: number
+  matches: SearchMatch[]
+}
+export interface SearchResult {
+  query: string
+  totalDocs: number
+  totalMatches: number
+  truncated: boolean
+  results: SearchHit[]
+}
+export interface DocId { docId: string }
+export interface DocumentDto extends DocId {
+  rootId: string
+  rootName: string
+  relPath: string
+  name: string | null
+  ext: string
+  kind: DocKind
+  readOnly: boolean
+  version: string
+  text: string
+  size: number
+  mtimeMs: number
+}
+export interface Link { target: string; alias: string | null; section: string | null; lineNumber: number }
+export interface Metadata { frontmatter: Fields; tags: string[]; links: Link[] }
+export interface LinkCandidate extends DocId { name: string; rootName: string; relPath: string }
+export interface Backlink extends LinkCandidate { lineNumber: number; line: string }
+export interface DocumentResult { doc: DocumentDto; docPrefs: Fields; metadata: Metadata; backlinks: Backlink[] }
+export interface Snapshot { snapshotId: string; name: string; original: boolean; size: number; mtimeMs: number }
+export interface DiffLine { type: 'context' | 'del' | 'add'; oldLine: number | null; newLine: number | null; text: string }
+export interface Diff { raw: string; hasChanges: boolean; added: number; removed: number; hunks: { header: string; lines: DiffLine[] }[] }
+export interface TrashItem {
+  id: string
+  kind: 'file' | 'folder'
+  name: string
+  originalRootId: string | null
+  originalRelPath: string | null
+  deletedAtMs: number
+  size: number
+  fileCount: number
+}
+export interface FolderLocation { rootId: string; folderPath: string }
+export interface RemovedCount { files: number; folders: number }
+export interface PrefsPatch {
+  preferences?: Fields & { theme?: WorkspaceTheme | 'light' | 'dark' }
+  starredDocs?: string[]
+  recentDocs?: string[]
+  docId?: string
+  docPrefs?: Fields
+}
+export interface WithTree { tree: RootNode[] }
+export interface DocRelocation extends WithTree { doc: DocumentDto; oldDocId: string; moved: boolean }
+export interface FolderRelocation extends WithTree {
+  oldFolderPath: string
+  folderPath: string
+  moved: boolean
+  movedDocs: { oldDocId: string; newDocId: string | null }[]
+}
+export interface TrashRestore { id: string; targetRootId?: string | null; targetFolder?: string | null }
+export interface Health { ok: true; version: string }
+export type WorkspaceEvent =
+  | { type: 'heartbeat' }
+  | { type: 'tree_changed'; rootId?: string }
+  | { type: 'doc_changed'; rootId: string; docId: string; version: string; mtimeMs: number }
+  | { type: 'doc_deleted'; rootId: string; docId: string }
+
+export interface PostRoutes {
+  bootstrap: [Empty, Bootstrap]
+  tree: [Empty, TreeResult]
+  'roots/add': [{ path: string; name?: string | null; readOnly?: boolean }, TreeResult & { root: Root }]
+  'roots/remove': [{ rootId: string }, TreeResult]
+  'prefs/update': [PrefsPatch, { workspace: Workspace }]
+  search: [SearchQuery, SearchResult]
+  tags: [{ rootId?: string | null }, { tags: Tag[] }]
+  'doc/read': [DocId & { imagePath?: string | null }, DocumentResult | { image: string }]
+  'assets/upload': [DocId & { filename: string; contentBase64: string }, { relPath: string; markdownPath: string }]
+  'doc/check': [DocId, DocId & ({ exists: true; version: string; mtimeMs: number } | { exists: false; version: null; mtimeMs: null })]
+  'doc/save': [DocId & { version: string; text: string; confirmEmpty?: boolean }, DocumentResult]
+  'doc/create': [{ rootId: string; name: string; folderPath?: string; content?: string }, WithTree & { doc: DocumentDto }]
+  'doc/folder': [{ rootId: string; name: string; parentPath?: string }, WithTree & { folderPath: string }]
+  'doc/rename': [DocId & { newName: string }, DocRelocation]
+  'doc/move': [DocId & { targetFolder: string }, DocRelocation]
+  'doc/delete': [DocId & { version: string }, WithTree & { deletedDocId: string; trashItem: TrashItem }]
+  'folder/inspect': [FolderLocation, RemovedCount & { documents: number }]
+  'folder/rename': [FolderLocation & { newName: string }, FolderRelocation]
+  'folder/move': [FolderLocation & { targetFolder: string }, FolderRelocation]
+  'folder/delete': [FolderLocation, WithTree & { deletedFolderPath: string; deletedDocIds: string[]; trashItem: TrashItem; removedCount: RemovedCount }]
+  'doc/history': [DocId, DocId & { snapshots: Snapshot[] }]
+  'doc/preview': [DocId & { snapshotId: string }, { snapshotId: string; version: string; text: string; diff: Diff }]
+  'doc/diff': [DocId & { draftText: string }, DocId & { version: string; diff: Diff }]
+  'doc/restore': [DocId & { version: string; snapshotId: string; confirmEmpty?: boolean }, DocumentResult]
+  'doc/backlinks': [DocId, DocId & { backlinks: Backlink[] }]
+  'doc/resolve-link': [{ target: string; fromDocId?: string | null }, { resolvedDocId: string | null; candidates: LinkCandidate[] }]
+  'trash/list': [Empty, { items: TrashItem[] }]
+  'trash/restore': [TrashRestore, WithTree & { restoredPath: string; restoredDocId: string | null; trashCount: number }]
+  'trash/delete': [{ id: string }, { deletedId: string; trashCount: number }]
+  'trash/empty': [Empty, { removedCount: number; trashCount: number }]
+  'dialog/pick-folder': [Empty, { path: string | null }]
+  'system/reveal': [{ docId?: string | null; rootId?: string | null; folderPath?: string | null }, { ok: true }]
+}
