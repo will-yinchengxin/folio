@@ -24,6 +24,11 @@ pub enum Command {
         #[serde(default)]
         read_only: bool,
     },
+    UpdateRoot {
+        root_id: String,
+        name: Option<String>,
+        read_only: Option<bool>,
+    },
     RemoveRoot {
         root_id: String,
     },
@@ -347,6 +352,24 @@ impl FolioService {
                 let mut v = s.view();
                 v["root"] = json!(root);
                 Ok(v)
+            }
+            UpdateRoot {
+                root_id,
+                name,
+                read_only,
+            } => {
+                let mut cfg = s.cfg.clone();
+                let root = cfg.update_root(&root_id, name, read_only)?;
+                cfg.persist(&self.paths)?;
+                s.cfg = cfg;
+                s.index.update_root_name(&root);
+                let _ = self
+                    .shared
+                    .events
+                    .send(WorkspaceEvent::tree(Some(&root_id)));
+                let mut result = s.view();
+                result["root"] = json!(root);
+                Ok(result)
             }
             RemoveRoot { root_id } => {
                 let mut cfg = s.cfg.clone();

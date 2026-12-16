@@ -38,11 +38,11 @@ export function App() {
     [doc?.docId, text, doc?.kind, doc?.ext, doc?.readOnly])
   const [deferred, setDeferred] = useState(source)
   useEffect(() => {
-    if (source.id !== deferred.id || view === 'read' || !tab?.dirty) { setDeferred(source); return }
+    if (source.id !== deferred.id || view === 'read' || !tab?.dirty || tab.saving) { setDeferred(source); return }
     const timer = setTimeout(() => setDeferred(source), 120)
     return () => clearTimeout(timer)
-  }, [source, deferred.id, view, tab?.dirty])
-  const preview = deferred.id === source.id && view !== 'read' && tab?.dirty && deferred.readOnly === source.readOnly ? deferred : source
+  }, [source, deferred.id, view, tab?.dirty, tab?.saving])
+  const preview = deferred.id === source.id && view !== 'read' && tab?.dirty && !tab.saving && deferred.readOnly === source.readOnly ? deferred : source
   const content = useMemo(() => renderDocument(preview.text, preview.kind ?? 'markdown', {
     interactive: true, ext: preview.ext, readOnly: preview.readOnly,
     assetUrl: preview.id ? path => store.getState().assetUrl(preview.id!, path) : undefined,

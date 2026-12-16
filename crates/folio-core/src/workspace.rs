@@ -281,6 +281,44 @@ impl WorkspaceConfig {
         self.insert_root(root.clone(), base)?;
         Ok(root)
     }
+    pub fn update_root(
+        &mut self,
+        id: &str,
+        name: Option<String>,
+        read_only: Option<bool>,
+    ) -> Result<Root> {
+        let i = self
+            .roots
+            .iter()
+            .position(|r| r.id == id)
+            .ok_or_else(|| Error::missing("挂载目录不存在"))?;
+        let mut root = self.roots[i].clone();
+        if name.is_none() && read_only.is_none() {
+            return Err(Error::invalid("请提供显示名或只读设置"));
+        }
+        if let Some(name) = name {
+            let name = name.trim();
+            if name.is_empty() || name.chars().count() > 255 || name.contains(char::is_control) {
+                return Err(Error::invalid("挂载显示名无效"));
+            }
+            root.name = name.to_owned();
+        }
+        if let Some(value) = read_only {
+            if root.builtin {
+                return Err(Error::forbidden("内置目录仅允许修改显示名"));
+            }
+            if self.roots.iter().any(|other| {
+                other.id != id
+                    && other.read_only != value
+                    && (other.path.starts_with(&root.path) || root.path.starts_with(&other.path))
+            }) {
+                return Err(Error::forbidden("挂载目录权限重叠"));
+            }
+            root.read_only = value;
+        }
+        self.roots[i] = root.clone();
+        Ok(root)
+    }
     pub fn remove(&mut self, id: &str) -> Result<()> {
         let i = self
             .roots

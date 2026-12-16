@@ -3,6 +3,10 @@ import { EditorView } from '@codemirror/view'
 import { tags } from '@lezer/highlight'
 
 function makeTheme(dark: boolean) {
+  const focusedSelection = {
+    backgroundColor_fallback: dark ? 'rgba(145, 175, 216, 0.34)' : 'rgba(82, 110, 155, 0.28)',
+    backgroundColor: 'color-mix(in srgb, var(--accent) 32%, transparent)',
+  }
   return [EditorView.theme({
     '&': { height: '100%', color: 'var(--ink)', backgroundColor: 'var(--canvas)', fontSize: 'calc(var(--read-size) - 2px)' },
     '&.cm-focused': { outline: 'none' },
@@ -10,8 +14,18 @@ function makeTheme(dark: boolean) {
     '.cm-content': { padding: '16px 12px 60px', caretColor: 'var(--accent)' },
     '.cm-cursor': { borderLeftColor: 'var(--accent)' },
     '.cm-gutters, .cm-panels, .cm-tooltip': { backgroundColor: 'var(--panel)', borderColor: 'var(--border)', color: 'var(--secondary)' },
-    '.cm-activeLineGutter, .cm-activeLine': { backgroundColor: 'var(--selected)' },
-    '&.cm-focused .cm-selectionBackground, .cm-selectionBackground': { backgroundColor: dark ? '#414954' : '#dce2e8' },
+    '.cm-activeLineGutter': { backgroundColor: 'var(--selected)' },
+    // CodeMirror paints its selection layer behind the text and line backgrounds.
+    '.cm-activeLine': {
+      backgroundColor_fallback: dark ? 'rgba(255, 255, 255, 0.045)' : 'rgba(0, 0, 0, 0.035)',
+      backgroundColor: 'color-mix(in srgb, var(--accent) 7%, transparent)',
+    },
+    '.cm-selectionBackground': {
+      backgroundColor_fallback: dark ? 'rgba(145, 175, 216, 0.18)' : 'rgba(82, 110, 155, 0.18)',
+      backgroundColor: 'color-mix(in srgb, var(--accent) 18%, transparent)',
+    },
+    '&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground': focusedSelection,
+    '.cm-content::selection, .cm-content ::selection': focusedSelection,
     '.cm-panel input, .cm-button': { background: 'var(--canvas)', color: 'var(--ink)', border: '1px solid var(--border-strong)' },
     '.cm-tooltip-autocomplete ul li[aria-selected]': { backgroundColor: 'var(--accent)', color: 'var(--ink-on-button)' },
   }, { dark }), syntaxHighlighting(HighlightStyle.define([

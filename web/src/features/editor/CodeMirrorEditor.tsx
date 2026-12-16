@@ -37,7 +37,8 @@ export function CodeMirrorEditor({ doc, value, jump, view, onView }: {
     const eol = value.match(/\r\n?|\n/)?.[0] ?? '\n'
     const editor = new EditorView({
       parent: host.current!, doc: value,
-      extensions: [basicSetup, EditorView.lineWrapping, theme.of(cmTheme(dark)), language.of([]),
+      extensions: [basicSetup, EditorState.allowMultipleSelections.of(true), EditorView.lineWrapping,
+        theme.of(cmTheme(dark)), language.of([]),
         access.of(permissions(readOnly)), EditorView.updateListener.of(update => {
           if (update.docChanged) {
             for (const mark of pending) mark.pos = update.changes.mapPos(mark.pos, 1)

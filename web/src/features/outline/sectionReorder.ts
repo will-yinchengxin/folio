@@ -16,22 +16,29 @@ function permute(text: string, kind: DocKind, before: Section[], order: number[]
   if (kind === 'code' || !before.length || new Set(order).size !== before.length) return null
   const original = keys(prefs.originalOrder)
   const slices = order.map(i => text.slice(before[i].start, before[i + 1]?.start))
-  if (!/[\r\n]$/.test(text)) {
-    // The original final chapter borrows the gap of the new final chapter.
-    // Return any previous loan first so repeated moves remain exactly reversible.
-    const last = order.indexOf(before.length - 1)
-    const origin = order.findIndex(i => before[i].key === original.at(-1))
-    const home = origin < 0 ? last : origin
-    function transfer(from: number, to: number) {
-      if (from === to) return
-      const gap = slices[from].match(/[\r\n]+$/)?.[0]
-      if (!gap) return
-      slices[to] += gap
-      slices[from] = slices[from].slice(0, -gap.length)
+  // Keep the EOF separator at EOF, including a single final newline. Undo the
+  // previous swap first so multiple moves with unequal gaps are reversible.
+  const last = order.indexOf(before.length - 1)
+  const origin = order.findIndex(i => before[i].key === original.at(-1))
+  const home = origin < 0 ? last : origin
+  function gapStart(slice: string) {
+    // Spaces on the last content line may be a Markdown hard break.
+    let start = slice.length
+    for (let i = start - 1; i >= 0; i--) {
+      if (slice[i] === '\n' || slice[i] === '\r') start = i
+      else if (slice[i] !== ' ' && slice[i] !== '\t') break
     }
-    transfer(home, last)
-    transfer(order.length - 1, home)
+    return start
   }
+  function swapGaps(a: number, b: number) {
+    if (a === b) return
+    const left = slices[a], right = slices[b]
+    const x = gapStart(left), y = gapStart(right)
+    slices[a] = left.slice(0, x) + right.slice(y)
+    slices[b] = right.slice(0, y) + left.slice(x)
+  }
+  swapGaps(home, last)
+  swapGaps(home, order.length - 1)
   const next = text.slice(0, before[0].start) + slices.join('')
   const after = parseOutline(next, kind)
   if (after.length !== before.length) return null

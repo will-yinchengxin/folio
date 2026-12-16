@@ -223,6 +223,62 @@ mod tests {
         response
     }
     #[tokio::test]
+    async fn update_root_and_inspect_before_trash() {
+        use serde_json::{Value, json};
+        use tempfile::TempDir;
+        let dir = TempDir::new().unwrap();
+        let paths = WorkspacePaths::resolve(Some(dir.path()), None).unwrap();
+        let app = build_router(
+            Arc::new(FolioService::open(paths).unwrap()),
+            8765,
+            "secret".into(),
+            None,
+            watch::channel(false).1,
+        );
+        let post = async |route: &str, body: Value| {
+            let body = body.to_string();
+            let headers = format!(
+                "X-Workspace-Token: secret\r\nOrigin: tauri://localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let response = request(&app, "POST", &format!("/api/v1/{route}"), &headers).await;
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            serde_json::from_str::<Value>(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+        };
+        let ext = TempDir::new().unwrap();
+        let root = post("roots/add", json!({"path":ext.path(),"readOnly":true})).await;
+        let id = &root["root"]["id"];
+        let updated = post(
+            "roots/update",
+            json!({"rootId":id,"name":"示例","readOnly":false}),
+        )
+        .await;
+        assert_eq!(updated["tree"][1]["name"], "示例");
+        assert_eq!(updated["roots"][1]["readOnly"], false);
+        assert_eq!(updated["root"]["id"], *id);
+        post("doc/folder", json!({"rootId":id,"name":"章节"})).await;
+        post(
+            "doc/folder",
+            json!({"rootId":id,"parentPath":"章节","name":"子目录"}),
+        )
+        .await;
+        post(
+            "doc/create",
+            json!({"rootId":id,"folderPath":"章节/子目录","name":"备注.txt"}),
+        )
+        .await;
+        std::fs::write(ext.path().join("章节/示例.bin"), b"demo").unwrap();
+        let folder = json!({"rootId":id,"folderPath":"章节"});
+        assert_eq!(
+            post("folder/inspect", folder.clone()).await,
+            json!({"files":2,"documents":1,"folders":1})
+        );
+        let deleted = post("folder/delete", folder).await;
+        assert_eq!(deleted["removedCount"], json!({"files":2,"folders":1}));
+        assert!(!ext.path().join("章节").exists());
+    }
+
+    #[tokio::test]
     async fn static_bootstrap_is_single_use_and_origin_matches_host() {
         let dir = tempfile::tempdir().unwrap();
         let web = dir.path().join("web");

@@ -17,6 +17,11 @@
 .document-body mark { background: var(--selected); color: inherit; }
 .document-body .current-hit { background: var(--accent); color: var(--ink-on-button); }
 .document-body { line-break: auto; text-spacing-trim: trim-start; }
+:where(.document-body) {
+  -webkit-user-select: text;
+  user-select: text;
+  -webkit-app-region: no-drag;
+}
 .view-split .document-body { padding-inline: clamp(14px, 2.3vw, 36px); }
 .document-body :is(h4,h5,h6) { font-size: 1em; }
 .document-body :is(h5,h6) { color: var(--secondary); }
@@ -72,10 +77,17 @@
 .outline-list li:has([aria-current]), .toolbar button[aria-pressed=true] { background: var(--selected); }
 .outline-link { min-width: 0; }
 .outline-link[aria-current], .toolbar button[aria-pressed=true] { color: var(--accent); font-weight: 560; }
-.outline-list li.drop-target { box-shadow: inset 0 -2px var(--accent); }
-.drag-handle { cursor: grab; display: flex; color: var(--muted); padding: 5px 1px; }
+.outline-list li.insert-below { box-shadow: inset 0 -2px var(--accent); }
+.outline-list li.insert-above { box-shadow: inset 0 2px var(--accent); }
+.outline-list li.drag-source { background: var(--selected); opacity: .65; }
+.drag-handle { cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none; display: flex; color: var(--muted); padding: 6px 3px; }
+.drag-handle:active { cursor: grabbing; }
+.drag-handle[aria-disabled=true] { cursor: default; opacity: .35; }
+.outline-step { display: flex; flex: none; }
+.outline-step .icon-button { width: 22px; height: 24px; }
 .outline-list .icon-button[aria-pressed=true] svg { fill: currentColor; }
 @media (hover: hover) {
+  .outline-list li:not(:hover,:focus-within) .outline-step { position: absolute; width: 1px; overflow: hidden; opacity: 0; pointer-events: none; }
   .outline-list li:not(:hover,:focus-within) .icon-button[aria-pressed=false] { opacity: 0; }
   .outline-list li:not(:hover,:focus-within) .drag-handle { opacity: .45; }
 }
@@ -133,3 +145,38 @@
 .document-body { --syntax-value: light-dark(#746f87, #b4a9c5); --syntax-string: light-dark(#647c6a, #9db9a4); }
 .editor-writing .cm-heading-one { font-size: 1.75em; color: var(--ink); }
 .editor-writing .cm-heading-two { font-size: 1.35em; color: var(--ink); }
+
+/* Reader controls are siblings of sanitized content, never part of the source. */
+.reader-heading, .reader-entry { position: relative; }
+.document-body > .reader-heading:first-child > :first-child { margin-block-start: 0; }
+.reader-controls { font: var(--size-ui)/1.45 var(--font-ui); color: var(--secondary); }
+.reader-tools {
+  position: absolute; inset: 0 0 auto auto; gap: 1px; padding: 1px;
+  border-radius: var(--radius-menu); background: var(--surface); box-shadow: 0 0 0 1px var(--border);
+}
+.reader-entry .reader-tools .icon-button { width: 23px; height: 23px; }
+.reader-entry .reader-tools svg { width: 13px; height: 13px; }
+.reader-body-tools { display: flex; justify-content: flex-end; margin-block: 4px 10px; }
+.reader-body-tools .reader-tools { position: static; }
+.reader-controls:has(.inline-editor) > .reader-tools { display: none; }
+.reader-body-tools:has(.inline-editor) { display: block; }
+.reader-add:not(:empty) { margin-block-start: 26px; border-top: 1px solid var(--border); padding-block-start: 12px; }
+.reader-add > button { display: inline-flex; gap: 4px; align-items: center; }
+.inline-editor { display: grid; gap: 8px; padding: 10px; margin-block: 8px 14px; background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius-menu); }
+.inline-editor :is(input, textarea) { width: 100%; color: var(--ink); }
+.inline-editor textarea { padding: 10px; resize: vertical; font: 14px/1.6 var(--font-code); }
+.inline-editor .toolbar { justify-content: flex-end; gap: 8px; }
+.inline-editor .button { min-height: 28px; padding: 3px 9px; }
+@media screen { .reader-entry:has(.inline-line) > :first-child { display: none; } }
+.inline-editor.inline-line { display: flex; align-items: center; flex-wrap: wrap; margin-block: 3px; padding: 4px; }
+.inline-line input { flex: 1 1 140px; font-family: var(--font-code); }
+.inline-line .toolbar { margin-inline-start: auto; }
+@media (hover: hover) {
+  :is(.reader-heading, .reader-entry):not(:hover,:focus-within) .reader-tools { opacity: 0; pointer-events: none; }
+}
+@media (hover: none) {
+  .reader-tools { position: static; width: max-content; margin-inline-start: auto; margin-block: 4px; }
+}
+@media print {
+  .reader-controls, .tree-menu { display: none; }
+}

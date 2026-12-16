@@ -48,7 +48,7 @@ export function StageCanvas({ tab, view, content, previewText, newTarget }: {
     {view !== 'read' && <Suspense fallback={<div className="canvas-editor panel-empty" role="status">正在打开编辑器…</div>}>
       <CodeMirrorEditor key={tab.id} doc={tab.document.doc} value={tab.text} jump={target} view={editor} onView={setEditor} />
     </Suspense>}
-    {view !== 'edit' && <MarkdownReader key={'reader-' + tab.id} docId={tab.id} html={content.html}
+    {view !== 'edit' && <MarkdownReader key={'reader-' + tab.id} docId={tab.id} content={content}
       text={previewText} jump={target} onReader={setReader} />}
     {view === 'edit' && <article className="document-body print-only" dangerouslySetInnerHTML={{ __html: content.html }} />}
   </section>

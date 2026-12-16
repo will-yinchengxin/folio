@@ -1,5 +1,6 @@
 import { ChevronRight, FileCode2, FileText, Folder, FolderOpen, HardDrive, Lock, MoreHorizontal, Search, Star } from 'lucide-react'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import type { CSSProperties, DragEvent as ReactDragEvent, MouseEvent as ReactMouseEvent } from 'react'
 import { errorMessage, parentPath, useWorkbench, useWorkbenchStore } from '../store/workbenchStore'
 import type { FileNode, FolderLocation, RootNode, TreeNode } from '../types/api'
@@ -52,6 +53,7 @@ export function FileTree() {
   const [query, setQuery] = useState('')
   const [expanded, setExpanded] = useState<Record<string, boolean>>({})
   const [menu, setMenu] = useState<Menu | null>(null)
+  const popup = useRef<HTMLDivElement>(null)
   const [drag, setDrag] = useState<TreeTarget | null>(null)
   const [drop, setDrop] = useState<string | null>(null)
   const index = useMemo(() => fileIndex(tree), [tree])
@@ -89,13 +91,13 @@ export function FileTree() {
   useEffect(() => {
     if (!menu) return
     function close(event: PointerEvent) {
-      if (!(event.target instanceof Element) || !event.target.closest('.tree-menu')) setMenu(null)
+      if (popup.current && !event.composedPath().includes(popup.current)) setMenu(null)
     }
     function escape(event: KeyboardEvent) { if (event.key === 'Escape') setMenu(null) }
-    document.addEventListener('pointerdown', close)
+    document.addEventListener('pointerdown', close, true)
     document.addEventListener('keydown', escape)
     return () => {
-      document.removeEventListener('pointerdown', close)
+      document.removeEventListener('pointerdown', close, true)
       document.removeEventListener('keydown', escape)
     }
   }, [menu])
@@ -148,6 +150,7 @@ export function FileTree() {
         draggable={!isRoot && !!root?.exists && !root.readOnly}
         onDragStart={event => {
           event.dataTransfer.setData('application/x-folio-node', key)
+          event.dataTransfer.setData('text/plain', target.name)
           event.dataTransfer.effectAllowed = 'move'
           setDrag(target)
         }}
@@ -202,7 +205,8 @@ export function FileTree() {
       </ul>
       {(filter === 'all' ? !visibleRoots.length : !visibleFiles.length) && <p className="panel-empty">{term ? '没有匹配的文件' : filter === 'stars' ? '暂无收藏' : filter === 'recent' ? '暂无最近文档' : '尚未挂载目录'}</p>}
     </div>
-    {menu && <div className="tree-menu popup" aria-label={`${menu.target.name} 的操作`} style={{ left: menu.x, top: menu.y }}>
+    {menu && menuRoot && createPortal(<div ref={popup} className="tree-menu popup" aria-label={`${menu.target.name} 的操作`}
+      onContextMenu={event => event.preventDefault()} style={{ left: menu.x, top: menu.y }}>
       {writable && !menu.target.docId && <>
         <button type="button" onClick={() => modal('create', menu.target)}>新建文档</button>
         <button type="button" onClick={() => modal('create-folder', menu.target)}>新建文件夹</button>
@@ -214,12 +218,21 @@ export function FileTree() {
         <button type="button" onClick={() => modal('rename', menu.target)}>重命名</button>
         <button type="button" onClick={() => modal('move', menu.target)}>移动到…</button>
       </>}
+      {menu.target.root && <>
+        <button type="button" onClick={() => modal('rename', menu.target)}>重命名挂载显示名</button>
+        {!menuRoot.builtin && <button type="button" onClick={() => {
+          setMenu(null)
+          void actions.updateRoot({ rootId: menuRoot.id, readOnly: !menuRoot.readOnly })
+            .catch(error => actions.notify(errorMessage(error)))
+        }}>{menuRoot.readOnly ? '切换为可写' : '切换为只读'}</button>}
+      </>}
       {revealInFinder && menuRoot?.exists && <button type="button" onClick={() => {
         void actions.reveal(menu.target).catch(error => actions.notify(errorMessage(error))); setMenu(null)
       }}>在 Finder 中显示</button>}
-      {writable && !menu.target.root && <button type="button" className="danger-text" onClick={() => modal('delete', menu.target)}>移入回收站</button>}
+      {writable && !menu.target.root && <button type="button" className="danger-text" onClick={() => modal('delete', menu.target)}>
+        {menu.target.docId ? '移入回收站' : '删除文件夹'}</button>}
       {menu.target.root && !menuRoot?.builtin && <button type="button" onClick={() => modal('unmount', menu.target)}>移除挂载</button>}
-      {!writable && !menu.target.docId && !(revealInFinder && menuRoot?.exists) && (!menu.target.root || menuRoot?.builtin) && <span className="menu-empty">无可用操作</span>}
-    </div>}
+      {!writable && !menu.target.docId && !menu.target.root && !(revealInFinder && menuRoot.exists) && <span className="menu-empty">{menuRoot.exists ? '只读挂载' : '目录离线'}</span>}
+    </div>, document.body)}
   </>
 }

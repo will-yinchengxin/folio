@@ -66,6 +66,7 @@ export function createClient(runtime: Runtime, request: typeof fetch = globalThi
   }
   return {
     post,
+    updateRoot: (body: PostRoutes['roots/update'][0]) => post('roots/update', body),
     uploadAsset: (docId: string, filename: string, contentBase64: string) =>
       post('assets/upload', { docId, filename, contentBase64 }),
     diffText: (docId: string, draftText: string, signal?: AbortSignal) => post('doc/diff', { docId, draftText }, signal),

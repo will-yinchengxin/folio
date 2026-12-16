@@ -78,6 +78,7 @@ async fn command(
         "bootstrap" => "Bootstrap",
         "tree" => "Tree",
         "roots/add" => "AddRoot",
+        "roots/update" => "UpdateRoot",
         "roots/remove" => "RemoveRoot",
         "prefs/update" => "Preferences",
         "search" => "Search",

@@ -1,0 +1,173 @@
+import { Copy, Pencil, Plus, Trash2 } from 'lucide-react'
+import { memo, useLayoutEffect, useMemo, useState, type KeyboardEvent } from 'react'
+import { createPortal } from 'react-dom'
+import { Dialog } from '../../components/Dialog'
+import { useWorkbench, useWorkbenchStore } from '../../store/workbenchStore'
+import type { InlineEdit } from '../../types/ui'
+import { copyText } from '../../utils/clipboard'
+import type { RenderedDocument } from '../../utils/document'
+import { entryValue } from './TxtReader'
+import {
+  appendNewSection, appendToSectionRange, deleteSectionRange, deleteSingleLine,
+  replaceSectionRange, replaceSingleLine, sectionText,
+} from './sectionOps'
+
+interface Target {
+  start: number
+  end: number
+  entry?: HTMLElement
+  label: string
+  host: HTMLElement
+}
+
+// Attach controls beside sanitized blocks. Keep buttons out of headings, links,
+// code and the exported HTML, and keep the original source-line anchors intact.
+function attach(article: HTMLElement, content: RenderedDocument, text: string) {
+  const targets: Target[] = []
+  const cleanup: (() => void)[] = []
+  const headings = new Map(content.headings.map(h => [h.line, h]))
+  for (const node of Array.from(article.children)) {
+    if (!(node instanceof HTMLElement)) continue
+    const start = Number(node.dataset.sourceLine)
+    const heading = headings.get(start)
+    if (!heading && !node.dataset.entryEnd) continue
+    const row = document.createElement('div')
+    row.className = heading ? 'reader-heading' : 'reader-entry'
+    const host = document.createElement('div')
+    host.className = 'reader-controls'
+    node.before(row)
+    row.append(node, host)
+    cleanup.push(() => row.replaceWith(node))
+    targets.push({ start, end: heading?.endLine ?? Number(node.dataset.entryEnd), host,
+      entry: heading ? undefined : node, label: heading?.text ?? '第 ' + start + ' 行' })
+  }
+  if (!headings.size) {
+    const end = text.split(/\r\n?|\n/).length - Number(/[\r\n]$/.test(text))
+    if (end >= content.bodyLine && text) {
+      const host = document.createElement('div')
+      host.className = 'reader-controls reader-body-tools'
+      const front = content.bodyLine > 1 && article.querySelector(':scope > [data-source-line="1"]')
+      if (front) front.after(host)
+      else article.prepend(host)
+      cleanup.push(() => host.remove())
+      targets.push({ start: content.bodyLine, end, host, label: '正文' })
+    }
+  }
+  const footer = document.createElement('div')
+  footer.className = 'reader-controls reader-add'
+  article.append(footer)
+  cleanup.push(() => footer.remove())
+  return { targets, footer, destroy: () => cleanup.forEach(fn => fn()) }
+}
+
+export function ReaderActions({ article, content, docId, text }: {
+  article: HTMLElement; content: RenderedDocument; docId: string; text: string
+}) {
+  const store = useWorkbenchStore()
+  const tab = useWorkbench(state => state.tabs.find(t => t.id === docId))
+  const changing = useWorkbench(state => state.changingTree)
+  const kind = tab?.document?.doc.kind
+  const [slots, setSlots] = useState<ReturnType<typeof attach>>()
+  const [deletion, setDeletion] = useState<{ target: Target; source: string }>()
+  useLayoutEffect(() => {
+    if (!kind || kind === 'code') return
+    const result = attach(article, content, text)
+    setSlots(result)
+    return result.destroy
+  }, [article, content, kind, text])
+  const inline = tab?.inline
+  const locked = !tab?.document || tab.document.doc.readOnly || tab.externalChanged || tab.saving || changing || tab.text !== text
+  const { setInline, commitText, notify } = store.getState()
+  const actions = useMemo(() => ({
+    open(target: Target, append = false) {
+      const { start, end, entry } = target
+      const mode = append ? 'append' : entry ? 'line' : 'edit'
+      const raw = sectionText(text, start, end)
+      setInline(docId, { start, end, source: text, mode, title: '',
+        value: append ? '' : entry && start === end ? raw.replace(/(?:\r\n?|\n)$/, '') : raw })
+    },
+    copy(target: Target) {
+      void copyText(target.entry ? entryValue(target.entry) : sectionText(text, target.start, target.end), notify)
+    },
+    remove(target: Target) { setDeletion({ target, source: text }) },
+  }), [docId, text, notify, setInline])
+  if (!slots || !kind || kind === 'code') return null
+  const newLabel = kind === 'markdown' ? '新建章节' : '新建文本段'
+  const stale = inline && inline.source !== text
+  const editorHost = inline && !stale && slots.targets.find(t => t.start === inline.start && !!t.entry === (inline.mode === 'line'))?.host
+  function submit(edit: InlineEdit) {
+    if (!kind || locked || stale) return
+    const { start, end, mode, value, title } = edit
+    const next = mode === 'new' ? appendNewSection(text, kind, title, value) :
+      mode === 'append' ? appendToSectionRange(text, start, end, value) :
+      mode === 'line' && start === end ? replaceSingleLine(text, start, value) : replaceSectionRange(text, start, end, value)
+    void commitText(docId, text, next, '已保存段落', { inline: edit })
+  }
+  function remove(target: Target) {
+    const { start, end, entry } = target
+    const next = entry && start === end ? deleteSingleLine(text, start) : deleteSectionRange(text, start, end)
+    setDeletion(undefined)
+    void commitText(docId, text, next, entry ? '已删除该行' : '已删除段落', { confirmEmpty: !next.trim() || undefined })
+  }
+  return <>
+    {slots.targets.map(t => createPortal(<Tools target={t} actions={actions} locked={locked || !!inline} />,
+      t.host, (t.entry ? 'line' : 'section') + t.start))}
+    {!locked && !inline && createPortal(<button type="button" className="text-button" onClick={() =>
+      setInline(docId, { mode: 'new', start: 0, end: 0, value: '', title: '', source: text })}>
+      <Plus />{newLabel}</button>, slots.footer)}
+    {inline && createPortal(<InlineEditor edit={inline} locked={locked || !!stale}
+      change={edit => setInline(docId, edit)} save={() => submit(inline)} />, editorHost || slots.footer)}
+    {deletion && <Dialog title={deletion.target.entry ? '删除该行' : '删除本段'} close={() => setDeletion(undefined)}>
+      <div className="dialog-body"><p>确定从原文件删除「{deletion.target.label}」
+        {deletion.target.entry ? '' : '及其全部内容（包含子章节）'}？保存前将创建历史快照。</p></div>
+      <footer className="dialog-actions">
+        <button className="button" data-initial-focus onClick={() => setDeletion(undefined)}>取消</button>
+        <button className="button danger" disabled={locked || deletion.source !== text} onClick={() => remove(deletion.target)}>确认删除</button>
+      </footer>
+    </Dialog>}
+  </>
+}
+
+type Actions = { open(t: Target, append?: boolean): void; copy(t: Target): void; remove(t: Target): void }
+const Tools = memo(function Tools({ target, actions, locked }: { target: Target; actions: Actions; locked: boolean }) {
+  const { entry, label } = target
+  return <div className="reader-tools toolbar" role="group" aria-label={label + ' 的操作'}>
+    {!locked && <>
+      <button className="icon-button" title={entry ? '编辑该行' : '编辑本段'} onClick={() => actions.open(target)}><Pencil /></button>
+      {!entry && <button className="icon-button" title="追加内容" onClick={() => actions.open(target, true)}><Plus /></button>}
+    </>}
+    <button className="icon-button" title={entry ? '复制值' : '复制本段'} onClick={() => actions.copy(target)}><Copy /></button>
+    {!locked && <button className="icon-button danger-text" title={entry ? '删除该行' : '删除本段'} onClick={() => actions.remove(target)}><Trash2 /></button>}
+  </div>
+})
+
+function InlineEditor({ edit, locked, change, save }: {
+  edit: InlineEdit; locked: boolean; change(value?: InlineEdit): void; save(): void
+}) {
+  const { mode, value, title } = edit
+  const single = mode === 'line' && edit.start === edit.end
+  const invalid = locked || (mode === 'new' && !title.trim()) || (mode === 'append' && !value.trim())
+  function keyDown(e: KeyboardEvent) {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return
+    if (e.key === 'Escape') { e.preventDefault(); change(); return }
+    if (((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') ||
+        (e.key === 'Enter' && !e.shiftKey && (single || mode === 'append'))) {
+      e.preventDefault()
+      if (!invalid) save()
+    }
+  }
+  return <div className={single && !locked ? 'inline-editor inline-line' : 'inline-editor'} onKeyDown={keyDown}>
+    {locked && <span role="status">原文或权限已变化，请复制编辑内容后取消。</span>}
+    {mode === 'new' && <input autoFocus aria-label="标题" placeholder="标题" value={title}
+      onChange={e => change({ ...edit, title: e.target.value })} />}
+    {single ? <input autoFocus aria-label="编辑该行" value={value} onChange={e => change({ ...edit, value: e.target.value })} /> :
+      <textarea autoFocus={mode !== 'new'} aria-label={mode === 'append' ? '追加内容' : '段落原文'} value={value}
+        rows={mode === 'append' ? 2 : Math.min(18, Math.max(5, edit.end - edit.start + 2))}
+        placeholder={mode === 'append' ? '输入内容，回车保存，Shift + 回车换行' : '正文'}
+        onChange={e => change({ ...edit, value: e.target.value })} />}
+    <div className="toolbar">
+      <button className="text-button" onClick={() => change()}>取消 <kbd>Esc</kbd></button>
+      <button className="button primary" disabled={invalid} onClick={save}>保存 {single || mode === 'append' ? '↵' : '⌘S'}</button>
+    </div>
+  </div>
+}

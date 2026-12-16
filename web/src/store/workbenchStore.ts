@@ -7,10 +7,10 @@ import type { ApiClient } from '../api/client'
 import type { Connection } from '../api/events'
 import type {
   Capabilities, DocType, DocumentDto, DocumentResult, Fields, FolderLocation, IndexedRoot, PrefsPatch,
-  RootNode, SearchQuery, SearchResult, Tag, TrashItem, TrashRestore, WorkspaceEvent,
+  PostRoutes, RootNode, SearchQuery, SearchResult, Tag, TrashItem, TrashRestore, WorkspaceEvent,
 } from '../types/api'
 import type {
-  ContentTarget, Cursor, ModalState, Preferences, RailView, Tab, TreeTarget, ViewMode,
+  ContentTarget, Cursor, InlineEdit, ModalState, Preferences, RailView, Tab, TreeTarget, ViewMode,
 } from '../types/ui'
 import { createDraftStore } from './drafts'
 import type { Draft, DraftResult, DraftStore } from './drafts'
@@ -91,7 +91,10 @@ interface Workbench {
   edit(id: string, text: string): void
   setCursor(id: string, cursor: Cursor): void
   jumpTo(id: string, line: number): void
-  save(id: string, confirmEmpty?: boolean, comparedVersion?: string): Promise<void>
+  save(id: string, confirmEmpty?: boolean, comparedVersion?: string): Promise<boolean>
+  setInline(id: string, inline?: InlineEdit): void
+  commitText(id: string, source: string, next: string, message: string,
+    options?: { inline?: InlineEdit; order?: Fields; confirmEmpty?: boolean }): Promise<boolean>
   reload(id: string, keepDraft?: boolean): Promise<void>
   onEvent(event: WorkspaceEvent): Promise<void>
   setConnection(connection: Connection): void
@@ -113,6 +116,7 @@ interface Workbench {
   refreshBacklinks(id: string): Promise<void>
   resolveLink(id: string, target: string): Promise<void>
   mount(path: string, name: string, readOnly: boolean): Promise<void>
+  updateRoot(patch: PostRoutes['roots/update'][0]): Promise<void>
   unmount(rootId: string): Promise<void>
   pickFolder(): Promise<string | null>
   reveal(target: TreeTarget): Promise<void>
@@ -176,7 +180,7 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
     function fromDocument(result: DocumentResult, tab: Tab, draft = drafts.get(draftKey(tab.id))): Tab {
       const dirty = draft !== null && draft.text !== result.doc.text
       return {
-        ...tab, document: result, text: dirty ? draft.text : result.doc.text,
+        ...tab, pendingOrder: undefined, document: result, text: dirty ? draft.text : result.doc.text,
         baseVersion: dirty ? draft.baseVersion : result.doc.version,
         dirty, externalChanged: dirty && draft.baseVersion !== result.doc.version, error: undefined,
       }
@@ -206,12 +210,17 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
 
     async function load(id: string) {
       if (requests.has(id)) return
+      const roots = get().roots
       const request = Symbol()
       requests.set(id, request)
       try {
         const result = await api.read(id)
         const tab = find(id)
         if (requests.get(id) !== request || !tab || tab.document) return
+        if (roots !== get().roots) {
+          const root = get().roots.find(item => item.id === result.doc.rootId)
+          if (root) result.doc = { ...result.doc, rootName: root.name, readOnly: root.readOnly }
+        }
         updateTab(id, fromDocument(result, tab))
       } catch (error) {
         if (requests.get(id) === request && find(id)) updateTab(id, { error: errorMessage(error) })
@@ -319,6 +328,20 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
         throw new Error('目标路径已有草稿，请先处理该草稿')
       }
     }
+    function writable(rootId: string) {
+      const root = get().tree.find(item => item.id === rootId)
+      if (!root?.exists || root.readOnly) throw new Error('挂载目录只读或离线')
+    }
+    function syncRoots(roots: IndexedRoot[], tree: RootNode[]) {
+      set(state => ({ roots, tree, tabs: state.tabs.map(tab => {
+        const document = tab.document
+        if (!document) return tab
+        const doc = document.doc
+        const root = roots.find(item => item.id === doc.rootId)
+        if (!root || (doc.rootName === root.name && doc.readOnly === root.readOnly)) return tab
+        return { ...tab, document: { ...document, doc: { ...doc, rootName: root.name, readOnly: root.readOnly } } }
+      }) }))
+    }
     async function changeTree(action: () => Promise<void>) {
       if (get().changingTree || get().tabs.some(tab => tab.saving)) throw new Error('请等待当前文件操作完成')
       set({ changingTree: true })
@@ -346,7 +369,8 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
           api.post('tree', {}), api.post('tags', {}), api.post('trash/list', {}),
         ])
         if (revision !== workspaceRevision) return
-        set({ ...result, tags: tags.tags, trash: trash.items, trashCount: trash.items.length })
+        syncRoots(result.roots, result.tree)
+        set({ tags: tags.tags, trash: trash.items, trashCount: trash.items.length })
         const active = get().activeDocId
         if (active && find(active)?.document) await get().refreshBacklinks(active)
       } catch (error) {
@@ -441,6 +465,7 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
         const position = tabs.findIndex(tab => tab.id === id)
         if (position < 0) return
         if (tabs[position].saving) { get().notify('正在保存，请稍候'); return }
+        if (tabs[position].inline) { get().notify('请先保存或取消段落编辑'); return }
         requests.delete(id)
         reloadRequests.delete(id)
         backlinksRequests.delete(id)
@@ -469,7 +494,8 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
         if (!tab?.document || tab.document.doc.readOnly) return
         const { doc } = tab.document
         const dirty = text !== doc.text
-        const next = { ...tab, text, dirty, baseVersion: dirty ? tab.baseVersion : doc.version }
+        const next = { ...tab, text, dirty, baseVersion: dirty ? tab.baseVersion : doc.version,
+          pendingOrder: dirty ? tab.pendingOrder : undefined }
         updateTab(id, next)
         persistDraft(next, dirty ? null : submittedDraft(tab))
       },
@@ -478,31 +504,61 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
         if (old && (old.line !== cursor.line || old.column !== cursor.column)) updateTab(id, { cursor })
       },
       jumpTo: (id, line) => set({ visibleLine: line, jump: { docId: id, line, sequence: ++sequence } }),
+      setInline(id, inline) {
+        updateTab(id, { inline })
+        if (!inline) finishWrite(id)
+      },
+      async commitText(id, source, next, message, options = {}) {
+        const tab = find(id)
+        if (!tab?.document || tab.document.doc.readOnly || tab.externalChanged || tab.saving ||
+          get().changingTree || tab.text !== source || tab.inline !== options.inline) {
+          get().notify('文档状态已变化，请检查正文后重试')
+          return false
+        }
+        if (options.inline) updateTab(id, { inline: undefined })
+        if (next === source) { finishWrite(id); return false }
+        get().edit(id, next)
+        if (!find(id)?.dirty) {
+          if (options.order) get().setDocPrefs(id, options.order)
+          finishWrite(id)
+          return false
+        }
+        if (options.order) updateTab(id, { pendingOrder: options.order })
+        const saved = await get().save(id, options.confirmEmpty)
+        if (saved && !find(id)?.externalChanged) get().notify(message)
+        return saved
+      },
       async save(id, confirmEmpty, comparedVersion) {
         const tab = find(id)
-        if (!tab?.document || tab.document.doc.readOnly) return
-        if (tab.saving) { queuedSaves.add(id); return }
-        if (!tab.dirty) return
-        if (get().changingTree) { get().notify('请等待当前文件操作完成'); return }
-        if (!tab.text.trim() && tab.document.doc.text.trim() && !confirmEmpty) { get().setModal({ type: 'save-empty', docId: id }); return }
+        if (!tab?.document || tab.document.doc.readOnly) return false
+        if (tab.saving) { queuedSaves.add(id); return false }
+        if (!tab.dirty) return false
+        if (get().changingTree) { get().notify('请等待当前文件操作完成'); return false }
+        if (!tab.text.trim() && tab.document.doc.text.trim() && !confirmEmpty) { get().setModal({ type: 'save-empty', docId: id }); return false }
         const submitted = submittedDraft(tab)
         updateTab(id, { saving: true, error: undefined })
         try {
           const saved = await api.post('doc/save', { docId: id, text: tab.text, version: comparedVersion ?? tab.baseVersion, confirmEmpty })
+          if (saved.doc.docId !== id || saved.doc.text.replace(/\r\n?/g, '\n') !== tab.text.replace(/\r\n?/g, '\n')) {
+            throw new Error('保存结果与提交内容不一致，请检查磁盘版本。草稿已保留。')
+          }
           const current = find(id)
-          if (!current) return
+          if (!current) return false
           const text = current.text === tab.text ? saved.doc.text : current.text
           const next = {
             ...current, document: { ...saved, docPrefs: { ...saved.docPrefs, ...current.document?.docPrefs } }, text, dirty: text !== saved.doc.text,
-            baseVersion: saved.doc.version, externalChanged: false, saving: false,
+            baseVersion: saved.doc.version, externalChanged: false, saving: false, pendingOrder: undefined,
           }
           updateTab(id, next)
           persistDraft(next, submitted, true)
+          if (tab.pendingOrder) get().setDocPrefs(id, tab.pendingOrder)
           scheduleRefresh()
+          return true
         } catch (error) {
           const conflict = error instanceof ApiError && error.isConflict
           updateTab(id, { saving: false, ...(conflict ? { externalChanged: true } : {}) })
-          get().notify(errorMessage(error))
+          get().notify(conflict ? '磁盘版本已变更，草稿已保留，请对比差异。' : errorMessage(error))
+          return false
         } finally { finishWrite(id) }
       },
       async reload(id, keepDraft = true) {
@@ -543,7 +599,7 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
           }
           return
         }
-        if (tab.saving || requests.has(docId)) { pendingEvents.set(docId, event); return }
+        if (tab.saving || tab.inline || requests.has(docId)) { pendingEvents.set(docId, event); return }
         if (event.type === 'doc_deleted') {
           if (tab.dirty) get().notify('文件已从磁盘移除，草稿已保留。')
           remap(id => id === docId ? null : id, true)
@@ -668,6 +724,12 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
           get().setRail('files')
         })
       },
+      async updateRoot(patch) {
+        await changeTree(async () => {
+          const { roots, tree } = await api.updateRoot(patch)
+          syncRoots(roots, tree)
+        })
+      },
       async unmount(rootId) {
         await changeTree(async () => {
           set(await api.post('roots/remove', { rootId }))
@@ -682,10 +744,11 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
           { rootId: target.rootId, folderPath: target.folderPath })
       },
       async create(target, name, folder) {
+        writable(target.rootId)
         await changeTree(async () => {
           if (folder) {
             const { tree } = await api.post('doc/folder', { rootId: target.rootId, parentPath: target.folderPath, name })
-            set({ tree })
+            set({ tree, treeFocus: { rootId: target.rootId, folderPath: target.folderPath } })
           } else {
             const { doc, tree } = await api.post('doc/create', { rootId: target.rootId, folderPath: target.folderPath, name })
             set({ tree })
@@ -695,6 +758,8 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
         })
       },
       async rename(target, name) {
+        if (target.root) return get().updateRoot({ rootId: target.rootId, name })
+        writable(target.rootId)
         await changeTree(async () => {
           const prefix = `${target.rootId}:`
           if (target.docId) {
@@ -715,7 +780,10 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
         })
       },
       async move(target, destination) {
+        writable(target.rootId)
         if (target.rootId !== destination.rootId) throw new Error('只能在同一挂载目录内移动')
+        if (!target.docId && (destination.folderPath === target.folderPath ||
+          destination.folderPath.startsWith(target.folderPath + '/'))) throw new Error('不能移动到自身或子目录')
         await changeTree(async () => {
           const prefix = `${target.rootId}:`
           const next = prefix + joinPath(destination.folderPath, target.name)
@@ -736,6 +804,7 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
         })
       },
       async remove(target) {
+        writable(target.rootId)
         await changeTree(async () => {
           if (target.docId) {
             const version = find(target.docId)?.document?.doc.version ?? (await api.read(target.docId)).doc.version

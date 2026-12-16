@@ -5,12 +5,15 @@ import type { ContentTarget } from '../../types/ui'
 import { toggleTask } from './markdownPipeline'
 import { MermaidBlock } from './MermaidBlock'
 import { ReaderFind } from './ReaderFind'
+import { ReaderActions } from './ReaderActions'
+import type { RenderedDocument } from '../../utils/document'
 import { interpolate, previewAnchors } from './scrollSync'
 import { copyText } from '../../utils/clipboard'
 
-export const MarkdownReader = memo(function MarkdownReader({ html, text, docId, jump, onReader }: {
-  html: string; text: string; docId: string; jump: ContentTarget | null; onReader(el: HTMLDivElement | null): void
+export const MarkdownReader = memo(function MarkdownReader({ content, text, docId, jump, onReader }: {
+  content: RenderedDocument; text: string; docId: string; jump: ContentTarget | null; onReader(el: HTMLDivElement | null): void
 }) {
+  const { html } = content
   const store = useWorkbenchStore()
   const [article, setArticle] = useState<HTMLElement | null>(null)
   const [charts, setCharts] = useState<{ node: HTMLElement; code: string }[]>([])
@@ -37,19 +40,20 @@ export const MarkdownReader = memo(function MarkdownReader({ html, text, docId, 
     const input = e.target.closest<HTMLInputElement>('input[data-task-line]')
     if (!input) return
     const tab = state.tabs.find(t => t.id === docId)
-    if (!tab?.document || tab.document.doc.readOnly || tab.text !== text || state.changingTree) {
+    if (!tab?.document || tab.document.doc.readOnly || tab.text !== text || tab.externalChanged ||
+      tab.saving || tab.inline || state.changingTree) {
       e.preventDefault()
       return
     }
     const next = toggleTask(text, Number(input.dataset.taskLine))
     if (next === text) { e.preventDefault(); return }
-    state.edit(docId, next)
-    void state.save(docId)
+    void state.commitText(docId, text, next, '已保存任务')
   }
   return <div className="reader-pane">
     <ReaderFind article={article} html={html} />
     <div className="canvas-reader" ref={onReader}>
       <article className="document-body" ref={setArticle} onClick={click} dangerouslySetInnerHTML={markup} />
+      {article && <ReaderActions article={article} content={content} docId={docId} text={text} />}
       {charts.map(({ node, code }, i) => createPortal(<MermaidBlock code={code} />, node, String(i)))}
     </div>
   </div>

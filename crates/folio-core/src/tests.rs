@@ -1001,3 +1001,119 @@ fn permanent_deletion_removes_only_its_own_archived_history() {
         b"second"
     );
 }
+
+#[test]
+fn root_alias_and_write_policy_are_persistent_and_scoped() {
+    let t = TempDir::new().unwrap();
+    let ext = TempDir::new().unwrap();
+    let s = open(&t);
+    let root = run(&s, json!({"AddRoot":{"path":ext.path()}}));
+    let id = &root["root"]["id"];
+    run(&s, json!({"CreateFolder":{"rootId":id,"name":"示例"}}));
+    let doc = run(
+        &s,
+        json!({"Create":{"rootId":id,"folderPath":"示例","name":"章节.md","content":"# 章节一"}}),
+    );
+    let result = run(
+        &s,
+        json!({"UpdateRoot":{"rootId":id,"name":"  参考  ","readOnly":true}}),
+    );
+    assert_eq!(result["root"]["path"], root["root"]["path"]);
+    assert_eq!(result["tree"][1]["name"], "参考");
+    assert_eq!(result["roots"][1]["readOnly"], true);
+    let read = run(&s, json!({"Read":{"docId":doc["doc"]["docId"]}}));
+    assert_eq!(read["doc"]["readOnly"], true);
+    assert_eq!(
+        run(&s, json!({"Search":{"query":"章节一"}}))["results"][0]["rootName"],
+        "参考"
+    );
+    for cmd in [
+        json!({"Save":{"docId":doc["doc"]["docId"],"version":doc["doc"]["version"],"text":"改写"}}),
+        json!({"CreateFolder":{"rootId":id,"name":"其他"}}),
+        json!({"RenameFolder":{"rootId":id,"folderPath":"示例","newName":"其他"}}),
+        json!({"MoveFolder":{"rootId":id,"folderPath":"示例","targetFolder":""}}),
+        json!({"DeleteFolder":{"rootId":id,"folderPath":"示例"}}),
+    ] {
+        fail(&s, cmd, 403);
+    }
+    fail(
+        &s,
+        json!({"UpdateRoot":{"rootId":"default","readOnly":true}}),
+        403,
+    );
+    fail(
+        &s,
+        json!({"UpdateRoot":{"rootId":id,"name":"  ","readOnly":false}}),
+        400,
+    );
+    fail(&s, json!({"UpdateRoot":{"rootId":id}}), 400);
+    fail(
+        &s,
+        json!({"UpdateRoot":{"rootId":"missing","name":"其他"}}),
+        404,
+    );
+    run(&s, json!({"UpdateRoot":{"rootId":"default","name":"笔记"}}));
+    drop(s);
+    let s = open(&t);
+    let roots = run(&s, json!({"Tree":{}}));
+    assert_eq!(roots["roots"][0]["name"], "笔记");
+    assert_eq!(roots["roots"][1]["readOnly"], true);
+    run(&s, json!({"UpdateRoot":{"rootId":id,"readOnly":false}}));
+    run(
+        &s,
+        json!({"RenameFolder":{"rootId":id,"folderPath":"示例","newName":"其他"}}),
+    );
+    assert!(ext.path().join("其他/章节.md").is_file());
+}
+
+#[test]
+fn root_policy_cannot_bypass_overlapping_mounts() {
+    let t = TempDir::new().unwrap();
+    let ext = TempDir::new().unwrap();
+    let child = ext.path().join("子目录");
+    fs::create_dir(&child).unwrap();
+    let s = open(&t);
+    let parent = run(&s, json!({"AddRoot":{"path":ext.path()}}));
+    let sub = run(&s, json!({"AddRoot":{"path":child}}));
+    for mount in [parent, sub] {
+        fail(
+            &s,
+            json!({"UpdateRoot":{"rootId":mount["root"]["id"],"readOnly":true}}),
+            403,
+        );
+    }
+}
+
+#[test]
+fn section_edits_and_reorders_snapshot_each_revision_and_reject_stale_writes() {
+    let t = TempDir::new().unwrap();
+    let s = open(&t);
+    for name in ["示例.md", "示例.txt"] {
+        let path = t.path().join("notes").join(name);
+        let id = format!("default:{name}");
+        let first = "序言\n# 一\n内容\n\n# 二\n末行";
+        let edit = first.replace("内容", "备注");
+        let moved = "序言\n# 二\n末行\n\n# 一\n备注";
+        let bytes = |text: &str| format!("\u{feff}{}", text.replace('\n', "\r\n")).into_bytes();
+        fs::write(&path, bytes(first)).unwrap();
+        let save = |v: Value, text: &str| json!({"Save":{"docId":id,"version":v,"text":text}});
+        let edited = run(&s, save(version(&s, &id), &edit));
+        assert_eq!(fs::read(&path).unwrap(), bytes(&edit));
+        let reordered = run(&s, save(edited["doc"]["version"].clone(), moved));
+        assert_eq!(fs::read(&path).unwrap(), bytes(moved));
+        let history = run(&s, json!({"History":{"docId":id}}));
+        let snapshots = &history["snapshots"];
+        let store = SnapshotStore(t.path().canonicalize().unwrap());
+        assert_eq!(store.read(&id, "original.bak").unwrap(), bytes(first));
+        assert_eq!(
+            store
+                .read(&id, snapshots[0]["snapshotId"].as_str().unwrap())
+                .unwrap(),
+            bytes(&edit)
+        );
+        fs::write(&path, "外部版本").unwrap();
+        fail(&s, save(reordered["doc"]["version"].clone(), first), 409);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "外部版本");
+        assert_eq!(run(&s, json!({"History":{"docId":id}})), history);
+    }
+}

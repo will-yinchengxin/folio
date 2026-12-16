@@ -27,7 +27,7 @@ export function ReaderFind({ article, html }: { article: HTMLElement | null; htm
       const nodes: Text[] = []
       const walker = document.createTreeWalker(article, NodeFilter.SHOW_TEXT)
       for (let n = walker.nextNode(); n; n = walker.nextNode()) {
-        if (!n.parentElement?.closest('svg,button,.katex-mathml,.mermaid-block')) nodes.push(n as Text)
+        if (!n.parentElement?.closest('svg,button,.katex-mathml,.mermaid-block,.reader-controls')) nodes.push(n as Text)
       }
       const pattern = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'giu')
       for (const node of nodes) {

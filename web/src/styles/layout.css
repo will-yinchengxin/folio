@@ -75,6 +75,11 @@ ul { margin: 0; padding: 0; list-style: none; }
 .inspector .resize-handle { left: -4px; }
 .resize-handle::after { content: ""; position: absolute; inset-block: 0; left: 3px; width: 2px; }
 .resize-handle:is(:hover, :focus-visible)::after, .resizing .resize-handle:hover::after { background: var(--accent); }
+.canvas-editor, .cm-editor, .cm-scroller, .cm-content, .cm-line {
+  -webkit-user-select: text;
+  user-select: text;
+  -webkit-app-region: no-drag;
+}
 .resizing, .resizing * { cursor: col-resize !important; user-select: none; }
 .stage-canvas {
   display: grid;

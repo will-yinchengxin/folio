@@ -124,7 +124,8 @@ kbd {
 .tree-main .tree-star { color: var(--accent); }
 .tree-more { width: 23px; height: 23px; margin-inline-end: 2px; opacity: 0; }
 .tree-row:hover .tree-more, .tree-row:focus-within .tree-more { opacity: 1; }
-.tree-menu { z-index: var(--z-popup); position: fixed; width: 178px; padding: 4px; }
+.tree-menu { z-index: var(--z-popup); position: fixed; width: 178px; padding: 4px; max-height: calc(100dvh - 12px); overflow: auto; -webkit-app-region: no-drag; }
+.tree-row[draggable=true] { -webkit-user-drag: element; user-select: none; }
 .tree-menu button {
   display: block; width: 100%; text-align: left; border: 0; background: none;
   border-radius: var(--radius-control); min-height: 28px; padding: 4px 8px;

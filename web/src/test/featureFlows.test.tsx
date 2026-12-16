@@ -1,4 +1,5 @@
 import { currentCompletions } from '@codemirror/autocomplete'
+import { EditorSelection } from '@codemirror/state'
 import { EditorView } from '@codemirror/view'
 import { undo, undoDepth } from '@codemirror/commands'
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
@@ -57,6 +58,43 @@ describe('editor and interactive reader', () => {
     await act(() => store.getState().openDoc(alpha))
     expect(editor().state.doc.toString()).toBe('# First\n新Body')
     expect(undoDepth(editor().state)).toBe(0)
+  })
+  it('keeps text ranges and multiple cursors while the workbench records the main cursor', async () => {
+    const { store } = await start('First line\nSecond line')
+    click('编辑')
+    await screen.findByLabelText('文档编辑器')
+    const cm = editor()
+
+    const range = EditorSelection.single(2, 14)
+    act(() => cm.dispatch({ selection: range }))
+    expect(cm.state.selection.eq(range)).toBe(true)
+    expect(store.getState().tabs[0].cursor).toEqual({ line: 2, column: 4 })
+
+    const multiple = EditorSelection.create([
+      EditorSelection.cursor(0), EditorSelection.range(7, 4), EditorSelection.cursor(17),
+    ], 2)
+    act(() => cm.dispatch({ selection: multiple }))
+    expect(cm.state.selection.eq(multiple)).toBe(true)
+    expect(store.getState().tabs[0].cursor).toEqual({ line: 2, column: 7 })
+
+    act(() => store.getState().setCursor(alpha, { line: 1, column: 3 }))
+    for (const theme of ['native', 'paper', 'pro', 'graphite'] as const) {
+      act(() => store.getState().setPrefs({ theme }))
+      expect(editor()).toBe(cm)
+      expect(cm.state.selection.eq(multiple)).toBe(true)
+    }
+  })
+  it.each(['native', 'graphite'] as const)('keeps the active line translucent in the %s theme', async theme => {
+    const { store } = await start('Text on the active line')
+    act(() => store.getState().setPrefs({ theme }))
+    click('编辑')
+    await screen.findByLabelText('文档编辑器')
+    const cm = editor()
+    act(() => cm.dispatch({ selection: { anchor: 1, head: 5 } }))
+    const line = cm.contentDOM.querySelector('.cm-activeLine')!
+    expect(line).toBeInTheDocument()
+    const background = getComputedStyle(line).backgroundColor
+    expect(background).toMatch(/^(color-mix\(in srgb, var\(--accent\) 7%, transparent\)|rgba\(\d+, \d+, \d+, 0\.0(?:35|45)\))$/)
   })
   it('continues checked tasks unchecked, formats text and opens replace controls', async () => {
     await start('- [x] Start')
@@ -280,10 +318,19 @@ describe('concurrent changes and drag targets', () => {
     const { store, backend } = await start('# A\n## Detail\nbody\n# B')
     const handle = document.querySelector('.drag-handle')!
     const target = screen.getByRole('button', { name: 'B' })
-    const dataTransfer = { setData: vi.fn() }
-    fireEvent.dragStart(handle, { dataTransfer })
-    fireEvent.dragOver(target, { dataTransfer })
-    fireEvent.drop(target, { dataTransfer })
+    const capture = vi.fn(), release = vi.fn()
+    Object.assign(handle, { setPointerCapture: capture, hasPointerCapture: () => true, releasePointerCapture: release })
+    Object.defineProperty(document, 'elementFromPoint', { configurable: true, value: () => target })
+    try {
+      fireEvent.pointerDown(handle, { button: 0, pointerId: 3, clientY: 1 })
+      expect(capture).toHaveBeenCalledWith(3)
+      fireEvent.pointerMove(handle, { pointerId: 3, clientY: 5 })
+      expect(document.querySelector('.drag-source')).toBeNull()
+      fireEvent.pointerMove(handle, { pointerId: 3, clientY: 80 })
+      expect(target.closest('li')).toHaveClass('insert-below')
+      fireEvent.pointerUp(handle, { pointerId: 3, clientY: 80 })
+      expect(release).toHaveBeenCalledWith(3)
+    } finally { Reflect.deleteProperty(document, 'elementFromPoint') }
     await waitFor(() => expect(store.getState().tabs[0].document?.doc.text).toBe('# B\n# A\n## Detail\nbody'))
     expect(backend.requests('doc/save')).toHaveLength(1)
     expect(store.getState().tabs[0].document?.docPrefs.originalOrder).toEqual(['A|1', 'Detail|1', 'B|1'])

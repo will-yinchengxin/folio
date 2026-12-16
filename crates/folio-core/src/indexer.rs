@@ -137,6 +137,11 @@ impl WorkspaceIndex {
             self.drop_doc(&id)
         }
     }
+    pub fn update_root_name(&mut self, root: &Root) {
+        for entry in self.docs.values_mut().filter(|e| e.root == root.id) {
+            entry.root_name.clone_from(&root.name);
+        }
+    }
     // Walk only the affected subtree. Do not follow symlinks (including
     // the start of a walk), and compare content hashes before emitting.
     pub fn refresh(&mut self, r: &Root, rel: &str) -> Vec<WorkspaceEvent> {

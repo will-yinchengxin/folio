@@ -2,6 +2,7 @@ import { X } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { errorMessage, parentPath, useWorkbench, useWorkbenchStore } from '../store/workbenchStore'
 import type { ModalState, Preferences } from '../types/ui'
+import type { PostRoutes } from '../types/api'
 import { Dialog } from './Dialog'
 import { folderOptions } from './FileTree'
 
@@ -22,12 +23,26 @@ export function ConfirmDialogs({ modal, close }: { modal: ConfirmModal; close: (
   const [folder, setFolder] = useState(modal.type === 'move' ? (modal.target.docId ? modal.target.folderPath : parentPath(modal.target.folderPath)) :
     rootId === item?.originalRootId ? parentPath(item.originalRelPath ?? '') : '')
   const [error, setError] = useState('')
+  const [manualPath, setManualPath] = useState(false)
   const [busy, setBusy] = useState(false)
+  const inspect = modal.type === 'delete' && !modal.target.docId ? modal.target : null
+  const [inventory, setInventory] = useState<PostRoutes['folder/inspect'][1]>()
+  useEffect(() => {
+    if (!inspect) return
+    const { rootId, folderPath } = inspect
+    const controller = new AbortController()
+    const { signal } = controller
+    void store.getState().api.post('folder/inspect', { rootId, folderPath }, signal)
+      .then(count => { if (!signal.aborted) setInventory(count) })
+      .catch(reason => { if (!signal.aborted) setError(errorMessage(reason)) })
+    return () => controller.abort()
+  }, [inspect, store])
+  const alias = modal.type === 'rename' && modal.target.root
   const naming = modal.type === 'rename' || modal.type === 'create' || modal.type === 'create-folder'
   const relocating = modal.type === 'move' || modal.type === 'restore'
   const dangerous = ['delete', 'trash-delete', 'empty-trash', 'discard'].includes(modal.type)
   const locations = modal.type === 'move' ? folderOptions(tree, modal.target.rootId, modal.target.docId ? '' : modal.target.folderPath) : folderOptions(tree, rootId)
-  const destination = locations.some(entry => entry.value === folder) ? folder : locations[0]?.value ?? ''
+  const destination = manualPath ? folder.trim() : locations.some(entry => entry.value === folder) ? folder : locations[0]?.value ?? ''
   const explanation = (() => {
     switch (modal.type) {
       case 'delete': return `将「${modal.target.name}」移入回收站。此路径下的草稿也会移除。`
@@ -57,9 +72,11 @@ export function ConfirmDialogs({ modal, close }: { modal: ConfirmModal; close: (
       case 'save-empty': await state.save(modal.docId, true); break
     }
   }
-  return <Dialog title={titles[modal.type]} close={close}>
+  const disabled = busy || (naming && !value.trim()) || (relocating && !locations.length) || (!!inspect && !inventory)
+  return <Dialog title={alias ? '重命名挂载显示名' : titles[modal.type]} close={close}>
     <form onSubmit={async event => {
       event.preventDefault()
+      if (disabled) return
       setBusy(true)
       setError('')
       try { await run(); close() }
@@ -68,20 +85,28 @@ export function ConfirmDialogs({ modal, close }: { modal: ConfirmModal; close: (
     }}>
       <div className="dialog-body">
         {explanation && <p>{explanation}</p>}
+        {alias && <p>仅更改工作区显示名，磁盘目录名保持不变。</p>}
+        {inspect && <p role="status">{inventory ?
+          `包含 ${inventory.files} 个文件（其中 ${inventory.documents} 篇文档）和 ${inventory.folders} 个子目录。` :
+          error ? '无法确认内容，已阻止删除。' : '正在统计目录内容…'}</p>}
         {naming && <label>名称<input data-initial-focus required maxLength={255} value={value} onChange={event => setValue(event.target.value)}
           placeholder={modal.type === 'create' ? '新笔记.md' : undefined} /></label>}
         {modal.type === 'restore' && <label>挂载目录<select value={rootId} onChange={event => { setRootId(event.target.value); setFolder('') }}>
           {!availableRoots.length && <option value="">没有可写目录</option>}
           {availableRoots.map(root => <option value={root.id} key={root.id}>{root.name}</option>)}
         </select></label>}
-        {relocating && <label>目标文件夹<select data-initial-focus value={destination} onChange={event => setFolder(event.target.value)}>
+        {relocating && !manualPath && <label>目标文件夹<select data-initial-focus value={destination} onChange={event => setFolder(event.target.value)}>
           {locations.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
         </select></label>}
+        {manualPath && <label>同一挂载内的相对路径<input autoFocus placeholder="留空移至根目录" value={folder}
+          onChange={event => setFolder(event.target.value)} /></label>}
+        {modal.type === 'move' && <button className="text-button" type="button" onClick={() => setManualPath(!manualPath)}>
+          {manualPath ? '从列表选择' : '输入目标路径…'}</button>}
         {error && <p className="form-error" role="alert">{error}</p>}
       </div>
       <footer className="dialog-actions">
         <button type="button" className="button" data-initial-focus={!naming && !relocating ? '' : undefined} onClick={close}>取消</button>
-        <button type="submit" className={`button ${dangerous ? 'danger' : 'primary'}`} disabled={busy || (naming && !value.trim()) || (relocating && !locations.length)}>
+        <button type="submit" className={`button ${dangerous ? 'danger' : 'primary'}`} disabled={disabled}>
           {busy ? '处理中…' : modal.type === 'restore' ? '恢复' : modal.type === 'move' ? '移动' : titles[modal.type]}
         </button>
       </footer>

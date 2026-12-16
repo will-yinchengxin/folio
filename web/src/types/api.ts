@@ -169,6 +169,7 @@ export interface PostRoutes {
   bootstrap: [Empty, Bootstrap]
   tree: [Empty, TreeResult]
   'roots/add': [{ path: string; name?: string | null; readOnly?: boolean }, TreeResult & { root: Root }]
+  'roots/update': [{ rootId: string; name?: string; readOnly?: boolean }, TreeResult & { root: Root }]
   'roots/remove': [{ rootId: string }, TreeResult]
   'prefs/update': [PrefsPatch, { workspace: Workspace }]
   search: [SearchQuery, SearchResult]

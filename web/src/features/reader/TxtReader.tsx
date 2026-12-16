@@ -21,17 +21,24 @@ function splitComment(raw: string) {
 export function txtHtml(text: string, interactive = false) {
   return txtBlocks(text.replace(/^\uFEFF/, '').split(/\r\n?|\n/)).map(block => {
     const { raw, line, title } = block
-    const attr = ' data-source-line="' + line + '"'
+    const attr = ' data-source-line="' + line + '"' + (interactive && raw.trim() && !title && !divider.test(raw.trim())
+      ? ' data-entry-end="' + (line + raw.split('\n').length - 1) + '"' : '')
     if (title) return '<h2' + attr + '>' + escapeHtml(title) + '</h2>'
     if (block.fence) return '<pre' + attr + '><code>' + escapeHtml(raw) + '</code></pre>'
     if (divider.test(raw.trim())) return '<hr' + attr + '>'
     const [value, comment] = splitComment(raw.trim())
     const note = comment ? ' <small>' + escapeHtml(comment) + '</small>' : ''
-    const copy = interactive ? '<button class="copy-code" type="button">复制</button>' : ''
-    if (block.command) return '<pre' + attr + '>' + copy + '<code>' + escapeHtml(value.replace(/^\$\s+/, '')) + '</code>' + note + '</pre>'
+    if (block.command) return '<pre' + attr + '><code>' + escapeHtml(value.replace(/^\$\s+/, '')) + '</code>' + note + '</pre>'
     const pair = !/^https?:/i.test(value) && (/^([\p{L}_][\p{L}\p{N} _.\-()/（）]{0,47})\s*[:：]\s*(.*)$/u.exec(value)
       || /^(主账号|用户名|登录密码|SecretId|SecretKey|快捷登录|地址|账号|密码|端口|区域)\s+(.+)$/i.exec(value))
     if (pair) return '<div class="txt-field"' + attr + '><b>' + escapeHtml(pair[1]) + '</b><span>' + valueHtml(pair[2]) + note + '</span></div>'
     return '<div class="txt-line"' + attr + '>' + (value ? valueHtml(value) + note : '<br>') + '</div>'
   }).join('')
+}
+
+export function entryValue(node: HTMLElement) {
+  const content = node.querySelector('code, :scope > span') ?? node
+  const copy = content.cloneNode(true) as HTMLElement
+  copy.querySelector('small')?.remove()
+  return (copy.textContent ?? '').trimEnd()
 }
