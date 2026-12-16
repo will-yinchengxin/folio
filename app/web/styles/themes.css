@@ -1,0 +1,69 @@
+:root {
+  color-scheme: light;
+  --bg-canvas: #F6F4EF;
+  --bg-sidebar: #EFECE5;
+  --bg-paper: #FFFEFC;
+  --bg-subtle: #F8F6F0;
+  --bg-code: #F3EFE7;
+  --bg-code-header: #EAE4D9;
+  --ink-primary: #1C1917;
+  --ink-secondary: #57534E;
+  --ink-muted: #8C857B;
+  --accent: #B54D35;
+  --accent-hover: #993E29;
+  --accent-soft: rgba(181, 77, 53, 0.10);
+  --on-accent: #FFFEFC;
+  --ok: #2D6A4F;
+  --warn: #B7791F;
+  --danger: #B83232;
+  --danger-soft: rgba(184, 50, 50, 0.09);
+  --diff-add: rgba(45, 106, 79, 0.11);
+  --diff-del: rgba(184, 50, 50, 0.10);
+  --mark-bg: #FDE68A;
+  --mark-ink: #451A03;
+  --edge: rgba(28, 25, 23, 0.07);
+  --edge-code: rgba(28, 25, 23, 0.09);
+  --hover: rgba(53, 44, 34, .055);
+  --scrim: rgba(37, 31, 23, .25);
+  --shadow: 0 1px 2px rgba(28, 25, 23, 0.04), 0 10px 28px rgba(28, 25, 23, 0.035);
+  --raised: 0 4px 14px rgba(28, 25, 23, .08), 0 18px 58px rgba(28, 25, 23, .12);
+  --body-size: 15.5px;
+  --content-width: 780px;
+}
+
+:root[data-theme="dark"], :root[data-theme="auto"].system-dark {
+  color-scheme: dark;
+  --bg-canvas: #131417;
+  --bg-sidebar: #181A1F;
+  --bg-paper: #1C1E24;
+  --bg-subtle: #23262E;
+  --bg-code: #15171C;
+  --bg-code-header: #1E2129;
+  --ink-primary: #ECEAE4;
+  --ink-secondary: #A6A299;
+  --ink-muted: #747068;
+  --accent: #E07A5F;
+  --accent-hover: #F08F75;
+  --accent-soft: rgba(224, 122, 95, 0.15);
+  --on-accent: #1C1917;
+  --ok: #52B788;
+  --warn: #E9B949;
+  --danger: #E05A5A;
+  --danger-soft: rgba(224, 90, 90, .13);
+  --diff-add: rgba(82, 183, 136, .13);
+  --diff-del: rgba(224, 90, 90, .13);
+  --mark-bg: rgba(233, 185, 73, 0.28);
+  --mark-ink: #FFF4DA;
+  --edge: rgba(255, 255, 255, 0.08);
+  --edge-code: var(--edge);
+  --hover: rgba(250, 241, 228, .065);
+  --scrim: rgba(3, 4, 7, .58);
+  --shadow: 0 3px 20px rgba(0, 0, 0, .14);
+  --raised: 0 12px 48px rgba(0, 0, 0, .38);
+}
+
+:root[data-font-size="sm"] { --body-size: 14px }
+:root[data-font-size="md"] { --body-size: 15.5px }
+:root[data-font-size="lg"] { --body-size: 17px }
+:root[data-width="comfortable"] { --content-width: 780px }
+:root[data-width="wide"] { --content-width: 1040px }
