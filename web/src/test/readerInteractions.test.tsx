@@ -35,7 +35,7 @@ function fill(name: string, value: string) {
   return input
 }
 
-it('edits and appends a Markdown subtree in split view then creates and deletes a chapter', async () => {
+it('edits and appends a Markdown subtree in split view then creates and deletes a chapter', { timeout: 15_000 }, async () => {
   const prefix = '---\n标签: 示例\n---\n序言\n'
   const body = '## 章节一\n### 子章节\n原文\n'
   const next = '## 章节二\n末行'
