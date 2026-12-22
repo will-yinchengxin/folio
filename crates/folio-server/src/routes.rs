@@ -2,7 +2,10 @@ use crate::{ApiError, ApiResult, AppState, auth};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, OriginalUri, State, rejection::JsonRejection},
-    http::{Method, Uri, header::CONTENT_TYPE},
+    http::{
+        Method, Uri,
+        header::{CACHE_CONTROL, CONTENT_TYPE},
+    },
     middleware,
     response::{Html, IntoResponse, Response, Sse, sse::Event},
     routing::{get, post},
@@ -85,6 +88,11 @@ async fn command(
         "tags" => "Tags",
         "doc/read" => "Read",
         "assets/upload" => "Upload",
+        "assets/list" => "AssetsList",
+        "assets/trash" => "AssetsTrash",
+        "assets/restore" => "AssetsRestore",
+        "assets/delete" => "AssetsDelete",
+        "assets/cleanup" => "AssetsCleanup",
         "doc/check" => "Check",
         "doc/save" => "Save",
         "doc/create" => "Create",
@@ -162,14 +170,42 @@ async fn command(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Image {
-    doc_id: String,
-    path: String,
+    doc_id: Option<String>,
+    path: Option<String>,
+    asset_id: Option<String>,
+    #[serde(default)]
+    trashed: bool,
 }
 async fn raw(State(s): State<AppState>, uri: Uri) -> ApiResult<Response> {
     let q: Image = serde_urlencoded::from_str(uri.query().unwrap_or(""))
-        .map_err(|_| Error::invalid("缺少 docId 或 path"))?;
-    let (mime, bytes) = blocking(move || s.service.image(&q.doc_id, &q.path)).await?;
-    Ok(([(CONTENT_TYPE, mime)], bytes).into_response())
+        .map_err(|_| Error::invalid("缺少图片参数"))?;
+    if let Some(asset_id) = q.asset_id {
+        let trashed = q.trashed;
+        let (mime, bytes) = blocking(move || s.service.asset(&asset_id, trashed)).await?;
+        let cache = if trashed {
+            "private, no-store"
+        } else {
+            "private, max-age=31536000, immutable"
+        };
+        return Ok(([(CONTENT_TYPE, mime), (CACHE_CONTROL, cache)], bytes).into_response());
+    }
+    let (Some(doc_id), Some(path)) = (q.doc_id, q.path) else {
+        return Err(Error::invalid("缺少 docId 或 path").into());
+    };
+    let immutable = path.starts_with("folio-asset://");
+    let (mime, bytes) = blocking(move || s.service.image(&doc_id, &path)).await?;
+    if immutable {
+        Ok((
+            [
+                (CONTENT_TYPE, mime),
+                (CACHE_CONTROL, "private, max-age=31536000, immutable"),
+            ],
+            bytes,
+        )
+            .into_response())
+    } else {
+        Ok(([(CONTENT_TYPE, mime)], bytes).into_response())
+    }
 }
 
 async fn events(State(mut s): State<AppState>) -> impl IntoResponse {

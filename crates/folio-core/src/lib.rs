@@ -1,3 +1,4 @@
+pub mod assets;
 pub mod error;
 pub mod fileio;
 pub mod history;

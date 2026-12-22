@@ -1,6 +1,6 @@
-import type { DocumentResult, Fields, FolderLocation, TrashItem } from './api'
+import type { AssetItem, DocumentResult, Fields, FolderLocation, TrashItem } from './api'
 
-export type RailView = 'files' | 'tags' | 'trash'
+export type RailView = 'files' | 'tags' | 'assets' | 'trash'
 export type InspectorTab = 'outline' | 'backlinks' | 'info'
 export type ViewMode = 'read' | 'edit' | 'split'
 export type Theme = 'auto' | 'native' | 'paper' | 'pro' | 'graphite'
@@ -45,6 +45,8 @@ export type ModalState =
   | { type: 'prefs' }
   | { type: 'palette' }
   | { type: 'empty-trash' }
+  | { type: 'asset-trash' | 'asset-delete'; item: AssetItem }
+  | { type: 'empty-asset-trash'; count: number; bytes: number }
   | { type: 'create' | 'create-folder' | 'rename' | 'move' | 'delete' | 'unmount'; target: TreeTarget; suggestedName?: string }
   | { type: 'restore' | 'trash-delete'; item: TrashItem }
   | { type: 'history'; docId: string }

@@ -35,6 +35,7 @@ pub fn allowed(name: &str, repository: bool) -> bool {
                     | "package.json"
                     | "package-lock.json"
                     | "app"
+                    | "assets"
                     | "data"
                     | "backups"
                     | "tests"

@@ -396,7 +396,7 @@ fn boundaries_and_readonly_mount() {
             400,
         );
         create(&s, "pic", "");
-        symlink(ext.path(), t.path().join("notes/assets")).unwrap();
+        symlink(ext.path(), t.path().join("assets")).unwrap();
         fail(
             &s,
             json!({"Upload":{"docId":"default:pic.md","filename":"x.png","contentBase64":"iVBORw0KGgo="}}),
@@ -490,7 +490,7 @@ fn trash_legacy_conflicts_and_permanent_removal() {
     );
     assert_eq!(
         run(&s, json!({"TrashEmpty":{}})),
-        json!({"removedCount":1,"trashCount":0})
+        json!({"removedCount":1,"trashCount":0,"recycledAssets":0})
     );
 }
 
@@ -584,8 +584,14 @@ fn image_signatures_limits_and_exact_spelling() {
             json!({"Upload":{"docId":id,"filename":name,"contentBase64":STANDARD.encode(bytes)}});
         let first = run(&s, cmd.clone());
         let second = run(&s, cmd);
-        assert_ne!(first["relPath"], second["relPath"]);
-        let (ty, data) = s.image(id, first["relPath"].as_str().unwrap()).unwrap();
+        // Content-addressed deduplication reuses the same asset ID.
+        assert_eq!(first["assetId"], second["assetId"]);
+        assert_eq!(first["markdownPath"], second["markdownPath"]);
+        assert_eq!(first["deduplicated"], false);
+        assert_eq!(second["deduplicated"], true);
+        let uri = first["markdownPath"].as_str().unwrap();
+        assert!(uri.starts_with("folio-asset://"));
+        let (ty, data) = s.image(id, uri).unwrap();
         assert_eq!(ty, mime);
         assert_eq!(data, bytes);
     }
@@ -598,14 +604,145 @@ fn image_signatures_limits_and_exact_spelling() {
                 doc_id: id.into(),
                 filename: "bad.webp".into(),
                 content_base64: STANDARD.encode(raw),
+                original_size: None,
             })
             .unwrap_err();
         assert_eq!(err.status(), 400);
     }
-    assert_eq!(
-        fs::read_dir(t.path().join("notes/assets")).unwrap().count(),
-        8
+    // Centralized under <workspace>/assets/YYYY-MM/, never polluting notes/.
+    assert!(!t.path().join("notes/assets").exists());
+    let listed = run(&s, json!({"AssetsList":{}}));
+    assert_eq!(listed["summary"]["totalCount"], 4);
+    // Legacy relative image paths still resolve cleanly.
+    fs::create_dir_all(t.path().join("notes/assets")).unwrap();
+    fs::write(
+        t.path().join("notes/assets/legacy.png"),
+        b"\x89PNG\r\n\x1a\n",
+    )
+    .unwrap();
+    let (ty, data) = s.image(id, "assets/legacy.png").unwrap();
+    assert_eq!(ty, "image/png");
+    assert_eq!(data, b"\x89PNG\r\n\x1a\n");
+}
+
+#[test]
+fn centralized_assets_dedup_txt_references_and_recycling() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let t = TempDir::new().unwrap();
+    let s = open(&t);
+
+    // 1x2 PNG with valid IHDR header so dimensions are parsed.
+    let mut png = Vec::new();
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    png.extend_from_slice(&13u32.to_be_bytes());
+    png.extend_from_slice(b"IHDR");
+    png.extend_from_slice(&320u32.to_be_bytes());
+    png.extend_from_slice(&200u32.to_be_bytes());
+    png.extend_from_slice(&[8, 6, 0, 0, 0]);
+
+    let txt = create(&s, "notes.txt", "# 记录\n");
+    let txt_id = txt["docId"].as_str().unwrap().to_owned();
+    let code = create(&s, "cfg.json", "{}");
+    fail(
+        &s,
+        json!({"Upload":{"docId":code["docId"],"filename":"a.png","contentBase64":STANDARD.encode(&png)}}),
+        400,
     );
+
+    // Upload to .txt succeeds and records original_size + dimensions.
+    let up = run(
+        &s,
+        json!({"Upload":{"docId":txt_id,"filename":"截屏.png","contentBase64":STANDARD.encode(&png),"originalSize":4096}}),
+    );
+    let asset_id = up["assetId"].as_str().unwrap().to_owned();
+    let uri = up["markdownPath"].as_str().unwrap().to_owned();
+    assert_eq!(up["width"], 320);
+    assert_eq!(up["height"], 200);
+    assert_eq!(up["originalSize"], 4096);
+
+    // Upload a second unreferenced orphan image.
+    let mut png2 = png.clone();
+    png2.push(1);
+    let orphan = run(
+        &s,
+        json!({"Upload":{"docId":txt_id,"filename":"orphan.png","contentBase64":STANDARD.encode(&png2)}}),
+    );
+    let orphan_id = orphan["assetId"].as_str().unwrap().to_owned();
+
+    // Save txt referencing the first asset.
+    let saved = run(
+        &s,
+        json!({"Save":{"docId":txt_id,"version":txt["version"],"text":format!("# 记录\n![关键截图]({uri})\n")}}),
+    );
+    let list = run(&s, json!({"AssetsList":{}}));
+    assert_eq!(list["summary"]["totalCount"], 2);
+    assert_eq!(list["summary"]["referencedCount"], 1);
+    assert_eq!(list["summary"]["unreferencedCount"], 1);
+
+    // Trashing a referenced asset without force fails with 409.
+    fail(
+        &s,
+        json!({"AssetsTrash":{"ids":[asset_id],"force":false}}),
+        409,
+    );
+
+    // Cleanup unreferenced respects excludeIds (e.g. unsaved drafts).
+    let skipped = run(
+        &s,
+        json!({"AssetsCleanup":{"mode":"trash_unreferenced","excludeIds":[orphan_id]}}),
+    );
+    assert_eq!(skipped["affectedCount"], 0);
+
+    // Cleanup unreferenced moves orphan to asset-trash, keeping referenced asset intact.
+    let cleaned = run(
+        &s,
+        json!({"AssetsCleanup":{"mode":"trash_unreferenced"}}),
+    );
+    assert_eq!(cleaned["affectedCount"], 1);
+    assert_eq!(cleaned["summary"]["trashedCount"], 1);
+    assert!(s.asset(&orphan_id, false).is_err());
+    assert!(s.asset(&orphan_id, true).is_ok());
+
+    // Re-uploading the same bytes auto-restores from asset-trash!
+    let restored_up = run(
+        &s,
+        json!({"Upload":{"docId":txt_id,"filename":"orphan.png","contentBase64":STANDARD.encode(&png2)}}),
+    );
+    assert_eq!(restored_up["deduplicated"], true);
+    assert_eq!(restored_up["restored"], true);
+    assert!(s.asset(&orphan_id, false).is_ok());
+
+    // Trash the orphan again and empty asset-trash permanently.
+    run(&s, json!({"AssetsTrash":{"ids":[orphan_id]}}));
+    let emptied = run(&s, json!({"AssetsCleanup":{"mode":"empty_trash"}}));
+    assert_eq!(emptied["affectedCount"], 1);
+    assert!(s.asset(&orphan_id, true).is_err());
+
+    // Moving the doc to Document Trash protects its image (status = trash_referenced).
+    let deleted = run(
+        &s,
+        json!({"Delete":{"docId":txt_id,"version":saved["doc"]["version"]}}),
+    );
+    let trash_id = deleted["trashItem"]["id"].as_str().unwrap().to_owned();
+    let list_during_trash = run(&s, json!({"AssetsList":{}}));
+    assert_eq!(list_during_trash["items"][0]["status"], "trash_referenced");
+    assert_eq!(list_during_trash["summary"]["unreferencedCount"], 0);
+
+    // Deleting index.json self-heals on next read/list.
+    fs::remove_file(t.path().join("assets/index.json")).unwrap();
+    let healed = run(&s, json!({"AssetsList":{}}));
+    assert_eq!(healed["summary"]["totalCount"], 1);
+
+    // Permanently deleting the doc from Trash automatically recycles its now-orphaned asset!
+    let purged = run(&s, json!({"TrashDelete":{"id":trash_id}}));
+    assert_eq!(purged["recycledAssets"], 1);
+    let after_purge = run(&s, json!({"AssetsList":{}}));
+    assert_eq!(after_purge["summary"]["trashedCount"], 1);
+    assert_eq!(after_purge["items"][0]["status"], "trashed");
+
+    // Restoring from asset-trash brings it back active.
+    run(&s, json!({"AssetsRestore":{"ids":[asset_id]}}));
+    assert!(s.asset(&asset_id, false).is_ok());
 }
 
 #[test]

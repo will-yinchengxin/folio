@@ -1,12 +1,13 @@
 import { FilePlus2, FolderPlus, PanelLeftClose, Search } from 'lucide-react'
 import { useWorkbench } from '../store/workbenchStore'
 import type { TreeTarget } from '../types/ui'
+import { AssetsPanel } from './AssetsPanel'
 import { FileTree } from './FileTree'
 import { ResizeHandle } from './ResizeHandle'
 import { TagExplorer } from './TagExplorer'
 import { TrashPanel } from './TrashPanel'
 
-const titles = { files: '文件', tags: '标签', trash: '回收站' }
+const titles = { files: '文件', tags: '标签', assets: '图片库', trash: '回收站' }
 export function Sidebar({ newTarget }: { newTarget: TreeTarget | null }) {
   const rail = useWorkbench(state => state.rail)
   const width = useWorkbench(state => state.prefs.sidebarWidth)
@@ -29,7 +30,7 @@ export function Sidebar({ newTarget }: { newTarget: TreeTarget | null }) {
       </div>
     </div>
     {rail === 'files' && <button type="button" className="sidebar-search" onClick={() => setModal({ type: 'palette' })}><Search /><span>搜索文档</span><kbd>⌘ K</kbd></button>}
-    {rail === 'files' ? <FileTree /> : rail === 'tags' ? <TagExplorer /> : <TrashPanel />}
+    {rail === 'files' ? <FileTree /> : rail === 'tags' ? <TagExplorer /> : rail === 'assets' ? <AssetsPanel /> : <TrashPanel />}
     <ResizeHandle panel="sidebar" width={width} onCommit={sidebarWidth => setPrefs({ sidebarWidth })} />
   </aside>
 }

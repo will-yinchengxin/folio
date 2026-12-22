@@ -67,14 +67,16 @@ export function createClient(runtime: Runtime, request: typeof fetch = globalThi
   return {
     post,
     updateRoot: (body: PostRoutes['roots/update'][0]) => post('roots/update', body),
-    uploadAsset: (docId: string, filename: string, contentBase64: string) =>
-      post('assets/upload', { docId, filename, contentBase64 }),
+    uploadAsset: (docId: string, filename: string, contentBase64: string, originalSize?: number) =>
+      post('assets/upload', originalSize !== undefined ? { docId, filename, contentBase64, originalSize } : { docId, filename, contentBase64 }),
     diffText: (docId: string, draftText: string, signal?: AbortSignal) => post('doc/diff', { docId, draftText }, signal),
     read: (docId: string, signal?: AbortSignal) => post('doc/read', { docId }, signal) as Promise<DocumentResult>,
     readImage: (docId: string, imagePath: string, signal?: AbortSignal) =>
       post('doc/read', { docId, imagePath }, signal) as Promise<{ image: string }>,
     health: (signal?: AbortSignal) => send(endpoint('health'), { signal }) as Promise<Health>,
     assetUrl: (docId: string, path: string) => queryUrl('assets/raw', { docId, path }),
+    assetRawUrl: (assetId: string, trashed = false) =>
+      queryUrl('assets/raw', trashed ? { assetId, trashed: '1' } : { assetId }),
     rawAsset: (docId: string, path: string, signal?: AbortSignal) =>
       send(queryUrl('assets/raw', { docId, path }), { signal }, true) as Promise<Blob>,
     eventsUrl: () => queryUrl('events'),

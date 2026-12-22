@@ -11,7 +11,7 @@ import type { DocumentDto } from '../../types/api'
 import { cmTheme } from './cmTheme'
 import { useDark } from '../../utils/useDark'
 import { wikilinkCompletion } from './wikilinkCompletion'
-import { uploadImage, imageFiles } from './imageUpload'
+import { uploadImageDetailed, uploadNotice, imageFiles, supportsImages } from './imageUpload'
 import { EditorToolbar } from './EditorToolbar'
 
 const theme = new Compartment(), language = new Compartment(), access = new Compartment()
@@ -23,6 +23,7 @@ export function CodeMirrorEditor({ doc, value, jump, view, onView }: {
   view: EditorView | null; onView(view: EditorView | null): void
 }) {
   const host = useRef<HTMLDivElement>(null)
+  const insertImagesRef = useRef<(files: File[], pos?: number) => void>(() => {})
   const dark = useDark()
   const preference = useWorkbench(state => state.prefs.theme)
   const [mode, setMode] = useState<'writing' | 'source'>(() => doc.kind !== 'markdown' || preference === 'pro' ? 'source' : 'writing')
@@ -58,30 +59,45 @@ export function CodeMirrorEditor({ doc, value, jump, view, onView }: {
       const line = editor.state.doc.line(Math.min(cursor.line, editor.state.doc.lines))
       editor.dispatch({ selection: { anchor: Math.min(line.to, line.from + cursor.column - 1) }, scrollIntoView: true })
     }
+    function insertImages(files: File[], pos?: number) {
+      if (!files.length) return
+      if (editor.state.readOnly) return notify('当前挂载为只读，无法上传图片')
+      if (!supportsImages(kind)) return notify('仅 Markdown 和文本笔记支持图片')
+      const mark = { pos: pos ?? editor.state.selection.main.head }
+      pending.add(mark)
+      void (async () => {
+        let lastNotice: string | null = null
+        let insertedCount = 0
+        for (const file of files) {
+          if (!pending.has(mark) || editor.state.readOnly) break
+          try {
+            const uploaded = await uploadImageDetailed(file, docId, editor.state.readOnly, api.uploadAsset)
+            if (!pending.has(mark) || editor.state.readOnly) break
+            const prefix = insertedCount > 0 ? '\n' : ''
+            const insert = prefix + uploaded.markdown
+            const follow = editor.state.selection.main.head === mark.pos
+            editor.dispatch({ changes: { from: mark.pos, insert },
+              selection: follow ? { anchor: mark.pos + insert.length } : undefined, scrollIntoView: follow })
+            insertedCount++
+            lastNotice = uploadNotice(uploaded) ?? lastNotice
+          } catch (error) { notify(errorMessage(error)) }
+        }
+        pending.delete(mark)
+        if (insertedCount > 0) {
+          if (lastNotice) notify(lastNotice)
+          if (store.getState().rail === 'assets') void store.getState().refreshAssets()
+        }
+      })()
+    }
+    insertImagesRef.current = insertImages
     function receive(event: ClipboardEvent | DragEvent) {
       const files = imageFiles('clipboardData' in event ? event.clipboardData : event.dataTransfer)
       if (!files.length) return
       event.preventDefault()
       event.stopPropagation()
-      if (editor.state.readOnly) return notify('当前挂载为只读，无法上传图片')
-      if (kind !== 'markdown') return notify('仅 Markdown 支持图片')
       const at = 'clientX' in event && editor.scrollDOM.clientHeight ?
         editor.posAtCoords({ x: event.clientX, y: event.clientY }) : null
-      const mark = { pos: at ?? editor.state.selection.main.head }
-      pending.add(mark)
-      void (async () => {
-        for (const file of files) {
-          if (!pending.has(mark) || editor.state.readOnly) break
-          try {
-            const insert = await uploadImage(file, docId, editor.state.readOnly, api.uploadAsset)
-            if (!pending.has(mark) || editor.state.readOnly) break
-            const follow = editor.state.selection.main.head === mark.pos
-            editor.dispatch({ changes: { from: mark.pos, insert },
-              selection: follow ? { anchor: mark.pos + insert.length } : undefined, scrollIntoView: follow })
-          } catch (error) { notify(errorMessage(error)) }
-        }
-        pending.delete(mark)
-      })()
+      insertImages(files, at ?? undefined)
     }
     function allowDrop(event: DragEvent) {
       if (event.dataTransfer?.types.includes('Files')) event.preventDefault()
@@ -135,7 +151,8 @@ export function CodeMirrorEditor({ doc, value, jump, view, onView }: {
     view.dispatch({ selection: { anchor }, effects: EditorView.scrollIntoView(anchor, { y: 'start', yMargin: 0 }) })
   }, [view, jump])
   return <div className={`canvas-editor editor-${mode}`}>
-    {!readOnly && view && <EditorToolbar view={view} mode={mode} onMode={setMode} markdown={kind === 'markdown'} />}
+    {!readOnly && view && <EditorToolbar view={view} mode={mode} onMode={setMode} markdown={kind === 'markdown'}
+      allowImages={supportsImages(kind)} onPickImages={files => insertImagesRef.current(files)} />}
     <div className="cm-host" ref={host} />
   </div>
 }

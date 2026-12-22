@@ -67,6 +67,10 @@ export function fakeBackend(preferences?: Fields) {
         Response.json({ error: '文件不存在', code: 'NOT_FOUND', details: {} }, { status: 404 })
       case 'doc/backlinks': return Response.json({ docId: body.docId, backlinks: docs.get(body.docId)?.backlinks ?? [] })
       case 'trash/list': return Response.json({ items: trash })
+      case 'assets/list': return Response.json({
+        items: [],
+        summary: { totalCount: 0, totalBytes: 0, savedBytes: 0, referencedCount: 0, unreferencedCount: 0, unreferencedBytes: 0, trashedCount: 0, trashedBytes: 0, offlineRoots: false },
+      })
       case 'trash/restore':
         trash = []
         tree = [{ ...tree[0], children: [...tree[0].children, file(removed)] }]

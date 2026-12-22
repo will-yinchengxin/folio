@@ -77,6 +77,62 @@ export interface Workspace<R extends Root = Root> {
 
 export interface Tag { tag: string; count: number; docIds: string[] }
 export interface Capabilities { nativePicker: boolean; revealInFinder: boolean }
+export interface AssetRef {
+  docId: string
+  name: string
+  rootName: string
+  relPath: string
+}
+export type AssetStatus = 'referenced' | 'unreferenced' | 'trash_referenced' | 'trashed'
+export interface AssetItem {
+  id: string
+  relPath: string
+  markdownPath: string
+  originalName: string
+  mime: string
+  size: number
+  originalSize: number
+  width?: number | null
+  height?: number | null
+  createdAtMs: number
+  trashedAtMs?: number | null
+  status: AssetStatus
+  references: AssetRef[]
+  trashRefCount: number
+}
+export interface AssetSummary {
+  totalCount: number
+  totalBytes: number
+  savedBytes: number
+  referencedCount: number
+  unreferencedCount: number
+  unreferencedBytes: number
+  trashedCount: number
+  trashedBytes: number
+  offlineRoots: boolean
+}
+export interface AssetsListResult {
+  items: AssetItem[]
+  summary: AssetSummary
+}
+export interface UploadAssetResult {
+  assetId?: string
+  relPath: string
+  markdownPath: string
+  mime?: string
+  size?: number
+  originalSize?: number
+  width?: number | null
+  height?: number | null
+  deduplicated?: boolean
+  restored?: boolean
+}
+export interface AssetMutationResult {
+  affectedCount: number
+  affectedBytes?: number
+  freedBytes?: number
+  summary: AssetSummary
+}
 export interface Bootstrap {
   workspace: Workspace<IndexedRoot>
   tree: RootNode[]
@@ -84,6 +140,7 @@ export interface Bootstrap {
   defaultDocId: string | null
   tags: Tag[]
   trashCount: number
+  assetSummary?: AssetSummary
   capabilities: Capabilities
 }
 export interface TreeResult { roots: IndexedRoot[]; tree: RootNode[] }
@@ -175,7 +232,12 @@ export interface PostRoutes {
   search: [SearchQuery, SearchResult]
   tags: [{ rootId?: string | null }, { tags: Tag[] }]
   'doc/read': [DocId & { imagePath?: string | null }, DocumentResult | { image: string }]
-  'assets/upload': [DocId & { filename: string; contentBase64: string }, { relPath: string; markdownPath: string }]
+  'assets/upload': [DocId & { filename: string; contentBase64: string; originalSize?: number }, UploadAssetResult]
+  'assets/list': [Empty, AssetsListResult]
+  'assets/trash': [{ ids: string[]; force?: boolean }, AssetMutationResult]
+  'assets/restore': [{ ids: string[] }, AssetMutationResult]
+  'assets/delete': [{ ids: string[] }, AssetMutationResult]
+  'assets/cleanup': [{ mode: 'trash_unreferenced' | 'empty_trash'; excludeIds?: string[] }, AssetMutationResult]
   'doc/check': [DocId, DocId & ({ exists: true; version: string; mtimeMs: number } | { exists: false; version: null; mtimeMs: null })]
   'doc/save': [DocId & { version: string; text: string; confirmEmpty?: boolean }, DocumentResult]
   'doc/create': [{ rootId: string; name: string; folderPath?: string; content?: string }, WithTree & { doc: DocumentDto }]
@@ -195,8 +257,8 @@ export interface PostRoutes {
   'doc/resolve-link': [{ target: string; fromDocId?: string | null }, { resolvedDocId: string | null; candidates: LinkCandidate[] }]
   'trash/list': [Empty, { items: TrashItem[] }]
   'trash/restore': [TrashRestore, WithTree & { restoredPath: string; restoredDocId: string | null; trashCount: number }]
-  'trash/delete': [{ id: string }, { deletedId: string; trashCount: number }]
-  'trash/empty': [Empty, { removedCount: number; trashCount: number }]
+  'trash/delete': [{ id: string }, { deletedId: string; trashCount: number; recycledAssets?: number }]
+  'trash/empty': [Empty, { removedCount: number; trashCount: number; recycledAssets?: number }]
   'dialog/pick-folder': [Empty, { path: string | null }]
   'system/reveal': [{ docId?: string | null; rootId?: string | null; folderPath?: string | null }, { ok: true }]
 }

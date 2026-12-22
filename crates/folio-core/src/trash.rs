@@ -1,13 +1,15 @@
 use crate::{
     FolioError as Error, Result,
+    assets,
     fileio::{self, MAX_BYTES, Publish},
-    history, security,
+    history, registry, security,
     storage::{self, inventory},
     workspace::{Changes, WorkspaceConfig, WorkspacePaths},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs, io,
     path::{Path, PathBuf},
 };
@@ -406,6 +408,40 @@ impl TrashStore {
             fs::remove_file(meta)?
         }
         Ok(())
+    }
+    pub fn item_asset_references(&self, id: &str) -> Result<BTreeSet<String>> {
+        let (payload, _) = self.paths(id)?;
+        let mut ids = BTreeSet::new();
+        if !payload.try_exists()? {
+            return Ok(ids);
+        }
+        for entry in WalkDir::new(&payload).follow_root_links(false) {
+            let entry = entry.map_err(|e| Error::io(e.to_string()))?;
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str() else {
+                continue;
+            };
+            if registry::lookup(name).is_none() {
+                continue;
+            }
+            if let Ok(raw) = fileio::read(entry.path(), MAX_BYTES)
+                && let Ok(text) = fileio::decode(&raw)
+            {
+                ids.extend(assets::extract_asset_ids(&text));
+            }
+        }
+        Ok(ids)
+    }
+    pub fn asset_references(&self) -> Result<BTreeMap<String, usize>> {
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for item in self.list()? {
+            for asset_id in self.item_asset_references(&item.id)? {
+                *counts.entry(asset_id).or_default() += 1;
+            }
+        }
+        Ok(counts)
     }
     pub fn empty(&self) -> Result<usize> {
         let items = self.list()?;

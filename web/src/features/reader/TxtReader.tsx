@@ -1,9 +1,34 @@
 import { divider, txtBlocks } from '../outline/outlineParser'
 import { escapeHtml } from './markdownPipeline'
 
+const IMAGE_TOKEN = /!\[((?:\\.|[^\]\n])*)\]\((?:<([^>\n]+)>|([^\s)\n]+))\)/g
+const STANDALONE_IMAGE = /^!\[((?:\\.|[^\]\n])*)\]\((?:<([^>\n]+)>|([^\s)\n]+))\)$/
+
+function unescapeAlt(raw: string) {
+  return raw.replace(/\\([\\[\]])/g, '$1')
+}
+
+function renderImageTag(altRaw: string, src: string, className = '') {
+  const alt = unescapeAlt(altRaw)
+  const cls = className ? ` class="${className}"` : ''
+  return `<img${cls} src="${escapeHtml(src)}" alt="${escapeHtml(alt)}">`
+}
+
 function valueHtml(value: string) {
-  const safe = escapeHtml(value)
-  return /^https?:\/\/\S+$/i.test(value) ? '<a href="' + safe + '">' + safe + '</a>' : safe
+  if (/^https?:\/\/\S+$/i.test(value)) {
+    const safe = escapeHtml(value)
+    return '<a href="' + safe + '">' + safe + '</a>'
+  }
+  if (!value.includes('![')) return escapeHtml(value)
+  let out = ''
+  let last = 0
+  for (const match of value.matchAll(IMAGE_TOKEN)) {
+    out += escapeHtml(value.slice(last, match.index))
+    out += renderImageTag(match[1], match[2] ?? match[3], 'txt-inline-image')
+    last = (match.index ?? 0) + match[0].length
+  }
+  out += escapeHtml(value.slice(last))
+  return out
 }
 
 function splitComment(raw: string) {
@@ -26,7 +51,15 @@ export function txtHtml(text: string, interactive = false) {
     if (title) return '<h2' + attr + '>' + escapeHtml(title) + '</h2>'
     if (block.fence) return '<pre' + attr + '><code>' + escapeHtml(raw) + '</code></pre>'
     if (divider.test(raw.trim())) return '<hr' + attr + '>'
-    const [value, comment] = splitComment(raw.trim())
+    const trimmed = raw.trim()
+    const solo = STANDALONE_IMAGE.exec(trimmed)
+    if (solo) {
+      const alt = unescapeAlt(solo[1])
+      const src = solo[2] ?? solo[3]
+      const caption = alt && alt !== '截图' ? `<figcaption>${escapeHtml(alt)}</figcaption>` : ''
+      return `<figure class="txt-image"${attr}>${renderImageTag(solo[1], src)}${caption}</figure>`
+    }
+    const [value, comment] = splitComment(trimmed)
     const note = comment ? ' <small>' + escapeHtml(comment) + '</small>' : ''
     if (block.command) return '<pre' + attr + '><code>' + escapeHtml(value.replace(/^\$\s+/, '')) + '</code>' + note + '</pre>'
     const pair = !/^https?:/i.test(value) && (/^([\p{L}_][\p{L}\p{N} _.\-()/（）]{0,47})\s*[:：]\s*(.*)$/u.exec(value)

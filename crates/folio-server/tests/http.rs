@@ -367,11 +367,11 @@ async fn http_folders_roots_images_trash() {
             json!({"docId":id,"filename":"a b.png","contentBase64":"iVBORw0KGgo="}),
         )
         .await;
-    let rel = image["relPath"].as_str().unwrap();
-    assert!(rel.starts_with("assets/") && !rel.contains(' '));
-    assert_eq!(image["markdownPath"], rel);
+    let uri = image["markdownPath"].as_str().unwrap();
+    let asset_id = image["assetId"].as_str().unwrap();
+    assert!(uri.starts_with("folio-asset://") && !uri.contains(' '));
     assert_eq!(
-        s.post("doc/read", json!({"docId":id,"imagePath":rel}))
+        s.post("doc/read", json!({"docId":id,"imagePath":uri}))
             .await["image"],
         "data:image/png;base64,iVBORw0KGgo="
     );
@@ -386,7 +386,7 @@ async fn http_folders_roots_images_trash() {
         .get(s.url("assets/raw"))
         .query(&[
             ("docId", id.as_str().unwrap()),
-            ("path", rel),
+            ("path", uri),
             ("token", s.handle.token.as_str()),
         ])
         .send()
@@ -394,14 +394,23 @@ async fn http_folders_roots_images_trash() {
         .unwrap();
     assert_eq!(raw.headers()["content-type"], "image/png");
     assert_eq!(raw.bytes().await.unwrap().as_ref(), b"\x89PNG\r\n\x1a\n");
+    let direct = s
+        .client
+        .get(s.url("assets/raw"))
+        .query(&[("assetId", asset_id), ("token", s.handle.token.as_str())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(direct.headers()["content-type"], "image/png");
+    assert_eq!(direct.bytes().await.unwrap().as_ref(), b"\x89PNG\r\n\x1a\n");
     assert_eq!(
         s.post("folder/inspect", json!({"rootId":rid,"folderPath":"a"}))
             .await,
-        json!({"documents":1,"files":2,"folders":1})
+        json!({"documents":1,"files":1,"folders":0})
     );
     s.send(
         "folder/move",
-        json!({"rootId":rid,"folderPath":"a","targetFolder":"a/assets"}),
+        json!({"rootId":rid,"folderPath":"a","targetFolder":"a/sub"}),
         400,
     )
     .await;
@@ -421,12 +430,23 @@ async fn http_folders_roots_images_trash() {
     assert_eq!(moved["folderPath"], "b/photos");
     let delete = json!({"rootId":rid,"folderPath":"b/photos"});
     let deleted = s.post("folder/delete", delete.clone()).await;
-    assert_eq!(deleted["removedCount"], json!({"files":2,"folders":1}));
+    assert_eq!(deleted["removedCount"], json!({"files":1,"folders":0}));
     let restored = s
         .post("trash/restore", json!({"id":deleted["trashItem"]["id"]}))
         .await;
     assert_eq!(restored["restoredPath"], "b/photos");
-    assert!(ext.path().join("b/photos").join(rel).is_file());
+    assert!(ext.path().join("b/photos/photo.md").is_file());
+    // Centralized asset remains accessible after folder moves, deletes, and restores.
+    let listed = s.post("assets/list", json!({})).await;
+    assert_eq!(listed["summary"]["totalCount"], 1);
+    let cleaned = s
+        .post("assets/cleanup", json!({"mode":"trash_unreferenced"}))
+        .await;
+    assert_eq!(cleaned["affectedCount"], 1);
+    let restored_asset = s
+        .post("assets/restore", json!({"ids":[asset_id]}))
+        .await;
+    assert_eq!(restored_asset["affectedCount"], 1);
     let item = s.post("folder/delete", delete).await;
     assert_eq!(
         s.post("trash/delete", json!({"id":item["trashItem"]["id"]}))

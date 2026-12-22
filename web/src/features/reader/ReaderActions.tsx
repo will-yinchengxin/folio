@@ -1,11 +1,13 @@
-import { Copy, Pencil, Plus, Trash2 } from 'lucide-react'
-import { memo, useLayoutEffect, useMemo, useState, type KeyboardEvent } from 'react'
+import { Copy, ImagePlus, Pencil, Plus, Trash2 } from 'lucide-react'
+import { memo, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type KeyboardEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { Dialog } from '../../components/Dialog'
-import { useWorkbench, useWorkbenchStore } from '../../store/workbenchStore'
+import { errorMessage, useWorkbench, useWorkbenchStore } from '../../store/workbenchStore'
+import type { DocKind } from '../../types/api'
 import type { InlineEdit } from '../../types/ui'
 import { copyText } from '../../utils/clipboard'
 import type { RenderedDocument } from '../../utils/document'
+import { imageFiles, supportsImages, uploadImageDetailed, uploadNotice } from '../editor/imageUpload'
 import { entryValue } from './TxtReader'
 import {
   appendNewSection, appendToSectionRange, deleteSectionRange, deleteSingleLine,
@@ -115,7 +117,7 @@ export function ReaderActions({ article, content, docId, text }: {
     {!locked && !inline && createPortal(<button type="button" className="text-button" onClick={() =>
       setInline(docId, { mode: 'new', start: 0, end: 0, value: '', title: '', source: text })}>
       <Plus />{newLabel}</button>, slots.footer)}
-    {inline && createPortal(<InlineEditor edit={inline} locked={locked || !!stale}
+    {inline && createPortal(<InlineEditor docId={docId} kind={kind} edit={inline} locked={locked || !!stale}
       change={edit => setInline(docId, edit)} save={() => submit(inline)} />, editorHost || slots.footer)}
     {deletion && <Dialog title={deletion.target.entry ? '删除该行' : '删除本段'} close={() => setDeletion(undefined)}>
       <div className="dialog-body"><p>确定从原文件删除「{deletion.target.label}」
@@ -141,12 +143,82 @@ const Tools = memo(function Tools({ target, actions, locked }: { target: Target;
   </div>
 })
 
-function InlineEditor({ edit, locked, change, save }: {
-  edit: InlineEdit; locked: boolean; change(value?: InlineEdit): void; save(): void
+function InlineEditor({ docId, kind, edit, locked, change, save }: {
+  docId: string; kind: DocKind; edit: InlineEdit; locked: boolean; change(value?: InlineEdit): void; save(): void
 }) {
+  const store = useWorkbenchStore()
+  const fieldRef = useRef<HTMLInputElement | HTMLTextAreaElement | null>(null)
+  const fileRef = useRef<HTMLInputElement>(null)
+  const latestEdit = useRef(edit)
+  latestEdit.current = edit
+  const [uploading, setUploading] = useState(false)
   const { mode, value, title } = edit
   const single = mode === 'line' && edit.start === edit.end
-  const invalid = locked || (mode === 'new' && !title.trim()) || (mode === 'append' && !value.trim())
+  const canImage = !locked && supportsImages(kind)
+  const invalid = locked || uploading || (mode === 'new' && !title.trim()) || (mode === 'append' && !value.trim())
+
+  async function attachImages(files: File[]) {
+    if (!files.length || !canImage) return
+    const { api, notify } = store.getState()
+    const el = fieldRef.current
+    const start = el?.selectionStart ?? latestEdit.current.value.length
+    const end = el?.selectionEnd ?? start
+    setUploading(true)
+    const snippets: string[] = []
+    let notice: string | null = null
+    try {
+      for (const file of files) {
+        try {
+          const uploaded = await uploadImageDetailed(file, docId, false, api.uploadAsset)
+          snippets.push(uploaded.markdown)
+          notice = uploadNotice(uploaded) ?? notice
+        } catch (error) {
+          notify(errorMessage(error))
+        }
+      }
+      if (snippets.length) {
+        const current = latestEdit.current
+        const insert = snippets.join(single ? ' ' : '\n')
+        const pos = Math.min(start, current.value.length)
+        const stop = Math.min(Math.max(end, pos), current.value.length)
+        const nextValue = current.value.slice(0, pos) + insert + current.value.slice(stop)
+        change({ ...current, value: nextValue })
+        if (notice) notify(notice)
+        if (store.getState().rail === 'assets') void store.getState().refreshAssets()
+        requestAnimationFrame(() => {
+          const target = fieldRef.current
+          if (target) {
+            const caret = pos + insert.length
+            target.focus()
+            target.setSelectionRange(caret, caret)
+          }
+        })
+      }
+    } finally {
+      setUploading(false)
+    }
+  }
+
+  function handlePaste(e: ClipboardEvent) {
+    const files = imageFiles(e.clipboardData)
+    if (!files.length) return
+    e.preventDefault()
+    e.stopPropagation()
+    void attachImages(files)
+  }
+
+  function handleDrop(e: DragEvent) {
+    const files = imageFiles(e.dataTransfer)
+    if (!files.length) return
+    e.preventDefault()
+    e.stopPropagation()
+    void attachImages(files)
+  }
+
+  function handleDragOver(e: DragEvent) {
+    if (canImage && e.dataTransfer?.types.includes('Files')) e.preventDefault()
+  }
+
   function keyDown(e: KeyboardEvent) {
     if (e.nativeEvent.isComposing || e.keyCode === 229) return
     if (e.key === 'Escape') { e.preventDefault(); change(); return }
@@ -156,16 +228,29 @@ function InlineEditor({ edit, locked, change, save }: {
       if (!invalid) save()
     }
   }
-  return <div className={single && !locked ? 'inline-editor inline-line' : 'inline-editor'} onKeyDown={keyDown}>
+  return <div className={single && !locked ? 'inline-editor inline-line' : 'inline-editor'}
+    onKeyDown={keyDown} onPaste={handlePaste} onDragOver={handleDragOver} onDrop={handleDrop}>
     {locked && <span role="status">原文或权限已变化，请复制编辑内容后取消。</span>}
     {mode === 'new' && <input autoFocus aria-label="标题" placeholder="标题" value={title}
       onChange={e => change({ ...edit, title: e.target.value })} />}
-    {single ? <input autoFocus aria-label="编辑该行" value={value} onChange={e => change({ ...edit, value: e.target.value })} /> :
-      <textarea autoFocus={mode !== 'new'} aria-label={mode === 'append' ? '追加内容' : '段落原文'} value={value}
+    {single ? <input ref={node => { fieldRef.current = node }} autoFocus aria-label="编辑该行" value={value}
+      onChange={e => change({ ...edit, value: e.target.value })} /> :
+      <textarea ref={node => { fieldRef.current = node }} autoFocus={mode !== 'new'} aria-label={mode === 'append' ? '追加内容' : '段落原文'} value={value}
         rows={mode === 'append' ? 2 : Math.min(18, Math.max(5, edit.end - edit.start + 2))}
-        placeholder={mode === 'append' ? '输入内容，回车保存，Shift + 回车换行' : '正文'}
+        placeholder={mode === 'append' ? '输入内容或直接粘贴截图，回车保存，Shift + 回车换行' : '正文（支持直接粘贴或拖入截图）'}
         onChange={e => change({ ...edit, value: e.target.value })} />}
     <div className="toolbar">
+      {canImage && <>
+        <input ref={fileRef} type="file" accept="image/*" multiple hidden aria-label="选择图片文件"
+          onChange={e => {
+            const files = Array.from(e.target.files ?? [])
+            e.target.value = ''
+            if (files.length) void attachImages(files)
+          }} />
+        <button type="button" className="text-button inline-image-btn" disabled={uploading}
+          title="插入图片（支持直接 ⌘V 粘贴截图）" aria-label="插入图片"
+          onClick={() => fileRef.current?.click()}><ImagePlus />{uploading ? '上传中…' : '贴图'}</button>
+      </>}
       <button className="text-button" onClick={() => change()}>取消 <kbd>Esc</kbd></button>
       <button className="button primary" disabled={invalid} onClick={save}>保存 {single || mode === 'append' ? '↵' : '⌘S'}</button>
     </div>

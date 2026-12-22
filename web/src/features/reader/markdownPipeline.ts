@@ -76,6 +76,8 @@ export function escapeHtml(text: string) {
   return text.replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]!)
 }
 export const isEmbeddedImage = (url: string) => /^data:image\/(png|jpeg|gif|webp);base64,[a-z0-9+/=]+$/i.test(url)
+export const isCentralizedAsset = (url: string) => /^folio-asset:\/\/[0-9a-f]{16}\.(?:png|jpe?g|gif|webp)$/i.test(url)
+const ALLOWED_URI = /^(?:(?:(?:f|ht)tps?|mailto|tel|callto|sms|cid|xmpp|folio-asset):|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i
 
 export function toggleTask(text: string, line: number) {
   const lines = text.split(/(\r\n?|\n)/)
@@ -122,6 +124,7 @@ export function cleanHtml(raw: string, markdown: boolean, options: RenderOptions
   const fragment = DOMPurify.sanitize(raw, {
     RETURN_DOM_FRAGMENT: true, FORBID_TAGS: ['style', 'form', 'iframe', 'object', 'embed', 'foreignObject'],
     ADD_TAGS: ['annotation', 'semantics'], ALLOW_DATA_ATTR: true,
+    ALLOWED_URI_REGEXP: ALLOWED_URI,
   })
   if (!fragment) return { html: '', assetPaths: [] }
   for (const anchor of fragment.querySelectorAll('a')) {
@@ -138,18 +141,28 @@ export function cleanHtml(raw: string, markdown: boolean, options: RenderOptions
     if (isEmbeddedImage(src)) continue
     if (options.interactive && /^https?:\/\//i.test(src)) {
       image.setAttribute('referrerpolicy', 'no-referrer')
+      image.setAttribute('loading', 'lazy')
       continue
     }
     let url: string | undefined
-    try {
-      const relative = decodeURIComponent(src)
-      if (relative && !/^(?:[a-z][a-z\d+.-]*:|\/)|[\\\x00-\x1f]/i.test(relative) && !relative.split('/').includes('..')) {
-        assetPaths.add(relative)
-        url = options.assetUrl?.(relative)
-      }
-    } catch { /* unavailable image */ }
-    if (url) image.src = url
-    else image.replaceWith(image.alt)
+    if (isCentralizedAsset(src)) {
+      assetPaths.add(src)
+      url = options.assetUrl?.(src)
+      if (url) image.dataset.assetSrc = src
+    } else {
+      try {
+        const relative = decodeURIComponent(src)
+        if (relative && !/^(?:[a-z][a-z\d+.-]*:|\/)|[\\\x00-\x1f]/i.test(relative) && !relative.split('/').includes('..')) {
+          assetPaths.add(relative)
+          url = options.assetUrl?.(relative)
+          if (url) image.dataset.assetSrc = relative
+        }
+      } catch { /* unavailable image */ }
+    }
+    if (url) {
+      image.src = url
+      if (options.interactive) image.setAttribute('loading', 'lazy')
+    } else image.replaceWith(image.alt)
   }
   if (options.interactive && markdown) {
     wikiLinks(fragment)

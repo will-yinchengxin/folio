@@ -21,6 +21,7 @@ pub struct WorkspacePaths {
     pub data: PathBuf,
     pub backups: PathBuf,
     pub notes: PathBuf,
+    pub assets: PathBuf,
 }
 impl WorkspacePaths {
     pub fn resolve(
@@ -62,6 +63,7 @@ impl WorkspacePaths {
             data: base.join("data"),
             backups: base.join("backups"),
             notes: base.join("notes"),
+            assets: base.join("assets"),
             base,
         })
     }

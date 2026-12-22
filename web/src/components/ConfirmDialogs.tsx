@@ -1,5 +1,6 @@
 import { X } from 'lucide-react'
 import { useEffect, useState } from 'react'
+import { formatBytes } from '../features/editor/imageUpload'
 import { errorMessage, parentPath, useWorkbench, useWorkbenchStore } from '../store/workbenchStore'
 import type { ModalState, Preferences } from '../types/ui'
 import type { PostRoutes } from '../types/api'
@@ -11,6 +12,7 @@ const titles: Record<ConfirmModal['type'], string> = {
   create: '新建文档', 'create-folder': '新建文件夹', rename: '重命名', move: '移动到',
   delete: '移入回收站', unmount: '移除挂载', restore: '选择恢复位置',
   'trash-delete': '彻底删除', 'empty-trash': '清空回收站', discard: '放弃草稿', 'save-empty': '保存空文档',
+  'asset-trash': '移入图片回收站', 'asset-delete': '彻底删除图片', 'empty-asset-trash': '清空图片回收站',
 }
 
 export function ConfirmDialogs({ modal, close }: { modal: ConfirmModal; close: () => void }) {
@@ -18,7 +20,7 @@ export function ConfirmDialogs({ modal, close }: { modal: ConfirmModal; close: (
   const store = useWorkbenchStore()
   const [value, setValue] = useState(modal.type === 'rename' ? modal.target.name : modal.type === 'create' ? modal.suggestedName ?? '' : '')
   const availableRoots = tree.filter(root => root.exists && !root.readOnly)
-  const item = 'item' in modal ? modal.item : null
+  const item = modal.type === 'restore' || modal.type === 'trash-delete' ? modal.item : null
   const [rootId, setRootId] = useState(availableRoots.find(root => root.id === item?.originalRootId)?.id ?? availableRoots.at(0)?.id ?? '')
   const [folder, setFolder] = useState(modal.type === 'move' ? (modal.target.docId ? modal.target.folderPath : parentPath(modal.target.folderPath)) :
     rootId === item?.originalRootId ? parentPath(item.originalRelPath ?? '') : '')
@@ -40,7 +42,7 @@ export function ConfirmDialogs({ modal, close }: { modal: ConfirmModal; close: (
   const alias = modal.type === 'rename' && modal.target.root
   const naming = modal.type === 'rename' || modal.type === 'create' || modal.type === 'create-folder'
   const relocating = modal.type === 'move' || modal.type === 'restore'
-  const dangerous = ['delete', 'trash-delete', 'empty-trash', 'discard'].includes(modal.type)
+  const dangerous = ['delete', 'trash-delete', 'empty-trash', 'discard', 'asset-trash', 'asset-delete', 'empty-asset-trash'].includes(modal.type)
   const locations = modal.type === 'move' ? folderOptions(tree, modal.target.rootId, modal.target.docId ? '' : modal.target.folderPath) : folderOptions(tree, rootId)
   const destination = manualPath ? folder.trim() : locations.some(entry => entry.value === folder) ? folder : locations[0]?.value ?? ''
   const explanation = (() => {
@@ -52,6 +54,18 @@ export function ConfirmDialogs({ modal, close }: { modal: ConfirmModal; close: (
       case 'empty-trash': return '永久删除回收站内的所有项目。该操作无法撤销。'
       case 'discard': return '删除未保存的草稿，并重新读取磁盘版本。'
       case 'save-empty': return '将磁盘中的正文替换为空白。'
+      case 'asset-trash': {
+        const refNames = modal.item.references.map(r => r.name).slice(0, 3).join('、')
+        if (modal.item.references.length > 0) {
+          return `「${modal.item.originalName}」正被 ${refNames}${modal.item.references.length > 3 ? ` 等 ${modal.item.references.length} 篇文档` : ''} 引用。移入图片回收站后这些文档中的图片将暂时无法显示（随时可恢复）。`
+        }
+        if (modal.item.trashRefCount > 0) {
+          return `「${modal.item.originalName}」仍被回收站中的文档引用。移入图片回收站后随时可恢复。`
+        }
+        return `「${modal.item.originalName}」可能仍在未保存草稿中引用，确定移入图片回收站？`
+      }
+      case 'asset-delete': return `永久删除图片「${modal.item.originalName}」（${formatBytes(modal.item.size)}）。该操作无法撤销。`
+      case 'empty-asset-trash': return `永久删除图片回收站中的 ${modal.count} 张图片，释放 ${formatBytes(modal.bytes)} 空间。该操作无法撤销。`
       default: return null
     }
   })()
@@ -70,6 +84,9 @@ export function ConfirmDialogs({ modal, close }: { modal: ConfirmModal; close: (
       case 'empty-trash': await state.purgeTrash(); break
       case 'discard': await state.reload(modal.docId, false); break
       case 'save-empty': await state.save(modal.docId, true); break
+      case 'asset-trash': await state.trashAssets([modal.item.id], true); break
+      case 'asset-delete': await state.deleteAssets([modal.item.id]); break
+      case 'empty-asset-trash': await state.cleanupAssets('empty_trash'); break
     }
   }
   const disabled = busy || (naming && !value.trim()) || (relocating && !locations.length) || (!!inspect && !inventory)

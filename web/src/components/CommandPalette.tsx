@@ -67,6 +67,8 @@ export function CommandPalette({ close, newTarget }: { close: () => void; newTar
     { label: '打印或保存 PDF', alias: 'print pdf', enabled: !!activeDoc, run: printPdf },
     { label: '切换文件侧栏', alias: 'toggle sidebar', key: '⌘B', enabled: true, run: () => state.togglePanel('sidebar') },
     { label: '切换检查器', alias: 'toggle inspector', key: '⌘\\', enabled: true, run: () => state.togglePanel('inspector') },
+    { label: '打开图片库', alias: 'assets images gallery', enabled: true, run: () => state.setRail('assets') },
+    { label: '清理未引用图片', alias: 'cleanup unused images assets', enabled: true, run: () => { void state.cleanupAssets('trash_unreferenced').catch(error => state.notify(errorMessage(error))) } },
     { label: '打开回收站', alias: 'trash', enabled: true, run: () => state.setRail('trash') },
     ...([['native', '现代原生'], ['paper', '暖白纸张'], ['pro', '专业效率'], ['graphite', '石墨深色']] as const).map(([theme, name]) => ({ label: `切换主题：${name}`, alias: `theme ${theme}`, enabled: true, run: () => state.setPrefs({ theme }) })),
     { label: '偏好设置', alias: 'preferences settings', enabled: true, run: () => state.setModal({ type: 'prefs' }) },

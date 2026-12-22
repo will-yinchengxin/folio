@@ -1,0 +1,872 @@
+use crate::{
+    FolioError as Error, Result,
+    fileio::{self, MAX_BYTES, Publish},
+    registry, security,
+    storage::IMAGE_LIMIT,
+};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use chrono::Local;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::PathBuf,
+    sync::LazyLock,
+};
+
+pub const ASSET_URI_PREFIX: &str = "folio-asset://";
+const ASSETS_DIR: &str = "assets";
+const ASSET_TRASH_DIR: &str = "backups/asset-trash";
+const INDEX_FILE: &str = "assets/index.json";
+
+static ASSET_URI_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"folio-asset://([0-9a-f]{16}\.(?:png|jpe?g|gif|webp))").unwrap());
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssetRef {
+    pub doc_id: String,
+    pub name: String,
+    pub root_name: String,
+    pub rel_path: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssetRecord {
+    pub id: String,
+    pub sha256: String,
+    pub rel_path: String,
+    pub original_name: String,
+    pub mime: String,
+    pub size: u64,
+    pub original_size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    pub created_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trashed_at_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AssetIndex {
+    version: u32,
+    items: BTreeMap<String, AssetRecord>,
+}
+
+impl Default for AssetIndex {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            items: BTreeMap::new(),
+        }
+    }
+}
+
+pub fn is_valid_asset_id(id: &str) -> bool {
+    let Some((stem, ext)) = id.split_once('.') else {
+        return false;
+    };
+    stem.len() == 16
+        && stem
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && matches!(ext, "png" | "jpg" | "jpeg" | "gif" | "webp")
+}
+
+pub fn parse_asset_uri(path: &str) -> Option<&str> {
+    let id = path.strip_prefix(ASSET_URI_PREFIX)?;
+    is_valid_asset_id(id).then_some(id)
+}
+
+pub fn extract_asset_ids(text: &str) -> BTreeSet<String> {
+    ASSET_URI_RE
+        .captures_iter(text)
+        .map(|cap| cap[1].to_owned())
+        .collect()
+}
+
+pub fn sniff_mime_and_ext(name: &str, bytes: &[u8]) -> Result<(&'static str, &'static str)> {
+    match registry::extension(name).as_str() {
+        ".png" if bytes.starts_with(b"\x89PNG\r\n\x1a\n") => Ok(("image/png", "png")),
+        ".jpeg" | ".jpg" if bytes.starts_with(b"\xff\xd8\xff") => Ok(("image/jpeg", "jpg")),
+        ".gif" if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") => {
+            Ok(("image/gif", "gif"))
+        }
+        ".webp" if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") => {
+            Ok(("image/webp", "webp"))
+        }
+        _ => Err(Error::invalid("图片格式无效")),
+    }
+}
+
+pub fn image_dimensions(mime: &str, bytes: &[u8]) -> Option<(u32, u32)> {
+    match mime {
+        "image/png" => {
+            if bytes.len() >= 24 && &bytes[12..16] == b"IHDR" {
+                let w = u32::from_be_bytes(bytes[16..20].try_into().ok()?);
+                let h = u32::from_be_bytes(bytes[20..24].try_into().ok()?);
+                return (w > 0 && h > 0).then_some((w, h));
+            }
+            None
+        }
+        "image/gif" => {
+            if bytes.len() >= 10 {
+                let w = u16::from_le_bytes(bytes[6..8].try_into().ok()?) as u32;
+                let h = u16::from_le_bytes(bytes[8..10].try_into().ok()?) as u32;
+                return (w > 0 && h > 0).then_some((w, h));
+            }
+            None
+        }
+        "image/webp" => {
+            if bytes.len() < 16 {
+                return None;
+            }
+            match &bytes[12..16] {
+                b"VP8X" if bytes.len() >= 30 => {
+                    let w = 1 + (bytes[24] as u32
+                        | ((bytes[25] as u32) << 8)
+                        | ((bytes[26] as u32) << 16));
+                    let h = 1 + (bytes[27] as u32
+                        | ((bytes[28] as u32) << 8)
+                        | ((bytes[29] as u32) << 16));
+                    Some((w, h))
+                }
+                b"VP8L" if bytes.len() >= 25 && bytes[20] == 0x2f => {
+                    let bits = u32::from_le_bytes(bytes[21..25].try_into().ok()?);
+                    let w = (bits & 0x3fff) + 1;
+                    let h = ((bits >> 14) & 0x3fff) + 1;
+                    Some((w, h))
+                }
+                b"VP8 " if bytes.len() >= 30 && &bytes[23..26] == b"\x9d\x01\x2a" => {
+                    let w = (u16::from_le_bytes(bytes[26..28].try_into().ok()?) & 0x3fff) as u32;
+                    let h = (u16::from_le_bytes(bytes[28..30].try_into().ok()?) & 0x3fff) as u32;
+                    (w > 0 && h > 0).then_some((w, h))
+                }
+                _ => None,
+            }
+        }
+        "image/jpeg" => {
+            let mut i = 2usize;
+            while i + 4 <= bytes.len() {
+                if bytes[i] != 0xff {
+                    i += 1;
+                    continue;
+                }
+                while i < bytes.len() && bytes[i] == 0xff {
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    break;
+                }
+                let marker = bytes[i];
+                i += 1;
+                if matches!(marker, 0xd8 | 0xd9 | 0x01 | 0xd0..=0xd7) {
+                    continue;
+                }
+                if i + 2 > bytes.len() {
+                    break;
+                }
+                let len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+                if len < 2 || i + len > bytes.len() {
+                    break;
+                }
+                if matches!(
+                    marker,
+                    0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf
+                ) && len >= 7
+                {
+                    let h = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]) as u32;
+                    let w = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
+                    return (w > 0 && h > 0).then_some((w, h));
+                }
+                i += len;
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn is_valid_bucket(name: &str) -> bool {
+    name.len() == 7
+        && name.as_bytes()[4] == b'-'
+        && name
+            .bytes()
+            .enumerate()
+            .all(|(i, b)| i == 4 || b.is_ascii_digit())
+}
+
+fn sanitize_original_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '/' | '\\' | ':'))
+        .take(120)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "image".into()
+    } else {
+        trimmed.into()
+    }
+}
+
+pub struct AssetStore(pub PathBuf);
+
+impl AssetStore {
+    fn assets_dir(&self) -> Result<PathBuf> {
+        security::resolve(&self.0, ASSETS_DIR, false)
+    }
+
+    fn trash_dir(&self) -> Result<PathBuf> {
+        security::resolve(&self.0, ASSET_TRASH_DIR, false)
+    }
+
+    fn index_path(&self) -> Result<PathBuf> {
+        security::resolve(&self.0, INDEX_FILE, false)
+    }
+
+    fn persist(&self, index: &AssetIndex) -> Result<()> {
+        security::ensure_dir(&self.0, ASSETS_DIR)?;
+        let path = self.index_path()?;
+        let raw = serde_json::to_vec_pretty(index)?;
+        if raw.len() > MAX_BYTES {
+            return Err(Error::invalid("图片索引过大"));
+        }
+        fileio::atomic(&path, &raw, Publish::Replace)
+    }
+
+    fn active_file_path(&self, rel_path: &str) -> Result<PathBuf> {
+        security::resolve(&self.0, &format!("{ASSETS_DIR}/{rel_path}"), false)
+    }
+
+    fn trash_file_path(&self, id: &str) -> Result<PathBuf> {
+        if !is_valid_asset_id(id) {
+            return Err(Error::invalid("图片 ID 无效"));
+        }
+        security::resolve(&self.0, &format!("{ASSET_TRASH_DIR}/{id}"), false)
+    }
+
+    fn load_synced(&self) -> Result<AssetIndex> {
+        let index_path = self.index_path()?;
+        let mut index = if index_path.try_exists()? {
+            fileio::read(&index_path, MAX_BYTES)
+                .ok()
+                .and_then(|raw| serde_json::from_slice::<AssetIndex>(&raw).ok())
+                .filter(|idx| idx.version == 1)
+                .unwrap_or_default()
+        } else {
+            AssetIndex::default()
+        };
+
+        let mut dirty = false;
+        let mut discovered_active: BTreeMap<String, (String, PathBuf)> = BTreeMap::new();
+        let assets_dir = self.assets_dir()?;
+        if assets_dir.try_exists()? {
+            if !assets_dir.symlink_metadata()?.is_dir() {
+                return Err(Error::invalid("图片目录无效"));
+            }
+            for entry in fs::read_dir(&assets_dir)? {
+                let entry = entry?;
+                let ty = entry.file_type()?;
+                if ty.is_symlink() || !ty.is_dir() {
+                    continue;
+                }
+                let Some(bucket) = entry.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                if !is_valid_bucket(&bucket) {
+                    continue;
+                }
+                for child in fs::read_dir(entry.path())? {
+                    let child = child?;
+                    let cty = child.file_type()?;
+                    if !cty.is_file() {
+                        continue;
+                    }
+                    let Some(id) = child.file_name().to_str().map(str::to_owned) else {
+                        continue;
+                    };
+                    if is_valid_asset_id(&id) {
+                        discovered_active.insert(id.clone(), (format!("{bucket}/{id}"), child.path()));
+                    }
+                }
+            }
+        }
+
+        let mut discovered_trash: BTreeMap<String, PathBuf> = BTreeMap::new();
+        let trash_dir = self.trash_dir()?;
+        if trash_dir.try_exists()? && trash_dir.symlink_metadata()?.is_dir() {
+            for entry in fs::read_dir(&trash_dir)? {
+                let entry = entry?;
+                if !entry.file_type()?.is_file() {
+                    continue;
+                }
+                let Some(id) = entry.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                if is_valid_asset_id(&id) {
+                    discovered_trash.insert(id, entry.path());
+                }
+            }
+        }
+
+        // Remove stale entries no longer on disk.
+        let before_len = index.items.len();
+        index
+            .items
+            .retain(|id, _| discovered_active.contains_key(id) || discovered_trash.contains_key(id));
+        if index.items.len() != before_len {
+            dirty = true;
+        }
+
+        // Reconcile active files.
+        for (id, (rel_path, path)) in &discovered_active {
+            let meta = path.symlink_metadata()?;
+            let size = meta.len();
+            if let Some(rec) = index.items.get_mut(id) {
+                if rec.rel_path != *rel_path || rec.size != size || rec.trashed_at_ms.is_some() {
+                    rec.rel_path.clone_from(rel_path);
+                    rec.size = size;
+                    rec.trashed_at_ms = None;
+                    dirty = true;
+                }
+            } else if let Ok(bytes) = fileio::read(path, IMAGE_LIMIT)
+                && let Ok((mime, _)) = sniff_mime_and_ext(id, &bytes)
+            {
+                let dims = image_dimensions(mime, &bytes);
+                index.items.insert(
+                    id.clone(),
+                    AssetRecord {
+                        id: id.clone(),
+                        sha256: fileio::digest(&bytes),
+                        rel_path: rel_path.clone(),
+                        original_name: id.clone(),
+                        mime: mime.into(),
+                        size,
+                        original_size: size,
+                        width: dims.map(|d| d.0),
+                        height: dims.map(|d| d.1),
+                        created_at_ms: fileio::mtime(&meta),
+                        trashed_at_ms: None,
+                    },
+                );
+                dirty = true;
+            }
+        }
+
+        // Reconcile trashed files.
+        for (id, path) in &discovered_trash {
+            if discovered_active.contains_key(id) {
+                continue;
+            }
+            let meta = path.symlink_metadata()?;
+            let size = meta.len();
+            let mtime = fileio::mtime(&meta);
+            if let Some(rec) = index.items.get_mut(id) {
+                if rec.size != size || rec.trashed_at_ms.is_none() {
+                    rec.size = size;
+                    rec.trashed_at_ms = Some(mtime);
+                    dirty = true;
+                }
+            } else if let Ok(bytes) = fileio::read(path, IMAGE_LIMIT)
+                && let Ok((mime, _)) = sniff_mime_and_ext(id, &bytes)
+            {
+                let dims = image_dimensions(mime, &bytes);
+                let bucket = Local::now().format("%Y-%m").to_string();
+                index.items.insert(
+                    id.clone(),
+                    AssetRecord {
+                        id: id.clone(),
+                        sha256: fileio::digest(&bytes),
+                        rel_path: format!("{bucket}/{id}"),
+                        original_name: id.clone(),
+                        mime: mime.into(),
+                        size,
+                        original_size: size,
+                        width: dims.map(|d| d.0),
+                        height: dims.map(|d| d.1),
+                        created_at_ms: mtime,
+                        trashed_at_ms: Some(mtime),
+                    },
+                );
+                dirty = true;
+            }
+        }
+
+        if dirty && (assets_dir.try_exists()? || !index.items.is_empty()) {
+            self.persist(&index)?;
+        }
+        Ok(index)
+    }
+
+    pub fn upload(
+        &self,
+        filename: &str,
+        encoded: &str,
+        original_size: Option<u64>,
+    ) -> Result<Value> {
+        security::component(filename)?;
+        if encoded.len() > IMAGE_LIMIT.div_ceil(3) * 4 {
+            return Err(Error::invalid("图片超过 10 MiB"));
+        }
+        let raw = STANDARD
+            .decode(encoded)
+            .map_err(|_| Error::invalid("Base64 无效"))?;
+        if raw.len() > IMAGE_LIMIT {
+            return Err(Error::invalid("图片超过 10 MiB"));
+        }
+        let (mime, ext) = sniff_mime_and_ext(filename, &raw)?;
+        let sha256 = fileio::digest(&raw);
+        let id = format!("{}.{ext}", &sha256[..16]);
+
+        let mut index = self.load_synced()?;
+        if let Some(existing) = index.items.get(&id).cloned() {
+            if existing.sha256 != sha256 {
+                return Err(Error::conflict("图片哈希冲突"));
+            }
+            let restored = if existing.trashed_at_ms.is_some() {
+                let trash_path = self.trash_file_path(&id)?;
+                let bucket = existing
+                    .rel_path
+                    .split_once('/')
+                    .map(|(b, _)| b)
+                    .filter(|b| is_valid_bucket(b))
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| Local::now().format("%Y-%m").to_string());
+                let rel_path = format!("{bucket}/{id}");
+                let dir = security::ensure_dir(&self.0, &format!("{ASSETS_DIR}/{bucket}"))?;
+                fileio::rename_new(&trash_path, &dir.join(&id))?;
+                if let Some(rec) = index.items.get_mut(&id) {
+                    rec.rel_path = rel_path;
+                    rec.trashed_at_ms = None;
+                }
+                self.persist(&index)?;
+                true
+            } else {
+                false
+            };
+            let current = &index.items[&id];
+            return Ok(json!({
+                "assetId": current.id,
+                "relPath": current.rel_path,
+                "markdownPath": format!("{ASSET_URI_PREFIX}{}", current.id),
+                "mime": current.mime,
+                "size": current.size,
+                "originalSize": current.original_size,
+                "width": current.width,
+                "height": current.height,
+                "deduplicated": true,
+                "restored": restored,
+            }));
+        }
+
+        let bucket = Local::now().format("%Y-%m").to_string();
+        let dir = security::ensure_dir(&self.0, &format!("{ASSETS_DIR}/{bucket}"))?;
+        let rel_path = format!("{bucket}/{id}");
+        fileio::atomic(&dir.join(&id), &raw, Publish::Create)?;
+
+        let size = raw.len() as u64;
+        let orig = original_size.unwrap_or(size).max(size);
+        let dims = image_dimensions(mime, &raw);
+        let record = AssetRecord {
+            id: id.clone(),
+            sha256,
+            rel_path: rel_path.clone(),
+            original_name: sanitize_original_name(filename),
+            mime: mime.into(),
+            size,
+            original_size: orig,
+            width: dims.map(|d| d.0),
+            height: dims.map(|d| d.1),
+            created_at_ms: Local::now().timestamp_millis().max(0) as u64,
+            trashed_at_ms: None,
+        };
+        index.items.insert(id.clone(), record.clone());
+        self.persist(&index)?;
+
+        Ok(json!({
+            "assetId": record.id,
+            "relPath": record.rel_path,
+            "markdownPath": format!("{ASSET_URI_PREFIX}{}", record.id),
+            "mime": record.mime,
+            "size": record.size,
+            "originalSize": record.original_size,
+            "width": record.width,
+            "height": record.height,
+            "deduplicated": false,
+            "restored": false,
+        }))
+    }
+
+    pub fn read(&self, id: &str, allow_trashed: bool) -> Result<(&'static str, Vec<u8>)> {
+        if !is_valid_asset_id(id) {
+            return Err(Error::invalid("图片 ID 无效"));
+        }
+        let index = self.load_synced()?;
+        let rec = index
+            .items
+            .get(id)
+            .ok_or_else(|| Error::missing("图片不存在"))?;
+        let path = if rec.trashed_at_ms.is_some() {
+            if !allow_trashed {
+                return Err(Error::missing("图片已移入回收站"));
+            }
+            self.trash_file_path(id)?
+        } else {
+            self.active_file_path(&rec.rel_path)?
+        };
+        let bytes = fileio::read(&path, IMAGE_LIMIT)?;
+        let (mime, _) = sniff_mime_and_ext(id, &bytes)?;
+        Ok((mime, bytes))
+    }
+
+    pub fn data_url(&self, id: &str) -> Result<Value> {
+        let (mime, data) = self.read(id, false)?;
+        Ok(json!({
+            "image": format!("data:{mime};base64,{}", STANDARD.encode(data))
+        }))
+    }
+
+    pub fn summary(
+        &self,
+        live_refs: &BTreeMap<String, Vec<AssetRef>>,
+        trash_refs: &BTreeMap<String, usize>,
+        offline_roots: bool,
+    ) -> Result<Value> {
+        let index = self.load_synced()?;
+        Ok(build_summary(&index, live_refs, trash_refs, offline_roots))
+    }
+
+    pub fn list(
+        &self,
+        live_refs: &BTreeMap<String, Vec<AssetRef>>,
+        trash_refs: &BTreeMap<String, usize>,
+        offline_roots: bool,
+    ) -> Result<Value> {
+        let index = self.load_synced()?;
+        let mut items: Vec<Value> = index
+            .items
+            .values()
+            .map(|rec| {
+                let refs = live_refs.get(&rec.id).cloned().unwrap_or_default();
+                let trash_ref_count = trash_refs.get(&rec.id).copied().unwrap_or(0);
+                let status = if rec.trashed_at_ms.is_some() {
+                    "trashed"
+                } else if !refs.is_empty() {
+                    "referenced"
+                } else if trash_ref_count > 0 {
+                    "trash_referenced"
+                } else {
+                    "unreferenced"
+                };
+                json!({
+                    "id": rec.id,
+                    "relPath": rec.rel_path,
+                    "markdownPath": format!("{ASSET_URI_PREFIX}{}", rec.id),
+                    "originalName": rec.original_name,
+                    "mime": rec.mime,
+                    "size": rec.size,
+                    "originalSize": rec.original_size,
+                    "width": rec.width,
+                    "height": rec.height,
+                    "createdAtMs": rec.created_at_ms,
+                    "trashedAtMs": rec.trashed_at_ms,
+                    "status": status,
+                    "references": refs,
+                    "trashRefCount": trash_ref_count,
+                })
+            })
+            .collect();
+        items.sort_by_key(|v| {
+            std::cmp::Reverse(
+                v["trashedAtMs"]
+                    .as_u64()
+                    .or_else(|| v["createdAtMs"].as_u64())
+                    .unwrap_or(0),
+            )
+        });
+        let summary = build_summary(&index, live_refs, trash_refs, offline_roots);
+        Ok(json!({ "items": items, "summary": summary }))
+    }
+
+    fn move_to_trash(&self, index: &mut AssetIndex, id: &str) -> Result<u64> {
+        let rec = index
+            .items
+            .get(id)
+            .ok_or_else(|| Error::missing("图片不存在"))?
+            .clone();
+        if rec.trashed_at_ms.is_some() {
+            return Ok(0);
+        }
+        let src = self.active_file_path(&rec.rel_path)?;
+        security::ensure_dir(&self.0, ASSET_TRASH_DIR)?;
+        let dst = self.trash_file_path(id)?;
+        fileio::rename_new(&src, &dst)?;
+        if let Some(parent) = src.parent() {
+            let _ = fs::remove_dir(parent);
+        }
+        if let Some(entry) = index.items.get_mut(id) {
+            entry.trashed_at_ms = Some(Local::now().timestamp_millis().max(0) as u64);
+        }
+        Ok(rec.size)
+    }
+
+    pub fn trash(
+        &self,
+        ids: &[String],
+        live_refs: &BTreeMap<String, Vec<AssetRef>>,
+        force: bool,
+    ) -> Result<(usize, u64)> {
+        if ids.is_empty() {
+            return Err(Error::invalid("请选择要移入回收站的图片"));
+        }
+        for id in ids {
+            if !is_valid_asset_id(id) {
+                return Err(Error::invalid("图片 ID 无效"));
+            }
+        }
+        let mut index = self.load_synced()?;
+        if !force {
+            for id in ids {
+                if let Some(refs) = live_refs.get(id)
+                    && !refs.is_empty()
+                {
+                    return Err(Error {
+                        details: json!({ "assetId": id, "references": refs }),
+                        ..Error::conflict("图片仍被文档引用，移入回收站会导致文档中的图片无法显示")
+                    });
+                }
+            }
+        }
+        let mut count = 0usize;
+        let mut bytes = 0u64;
+        for id in ids {
+            if let Some(rec) = index.items.get(id)
+                && rec.trashed_at_ms.is_none()
+            {
+                bytes += self.move_to_trash(&mut index, id)?;
+                count += 1;
+            }
+        }
+        if count > 0 {
+            self.persist(&index)?;
+        }
+        Ok((count, bytes))
+    }
+
+    pub fn restore(&self, ids: &[String]) -> Result<usize> {
+        if ids.is_empty() {
+            return Err(Error::invalid("请选择要恢复的图片"));
+        }
+        for id in ids {
+            if !is_valid_asset_id(id) {
+                return Err(Error::invalid("图片 ID 无效"));
+            }
+        }
+        let mut index = self.load_synced()?;
+        let mut count = 0usize;
+        for id in ids {
+            let Some(rec) = index.items.get(id).cloned() else {
+                return Err(Error::missing("图片不存在"));
+            };
+            if rec.trashed_at_ms.is_none() {
+                continue;
+            }
+            let src = self.trash_file_path(id)?;
+            let bucket = rec
+                .rel_path
+                .split_once('/')
+                .map(|(b, _)| b)
+                .filter(|b| is_valid_bucket(b))
+                .map(str::to_owned)
+                .unwrap_or_else(|| Local::now().format("%Y-%m").to_string());
+            let rel_path = format!("{bucket}/{id}");
+            let dir = security::ensure_dir(&self.0, &format!("{ASSETS_DIR}/{bucket}"))?;
+            fileio::rename_new(&src, &dir.join(id))?;
+            if let Some(entry) = index.items.get_mut(id) {
+                entry.rel_path = rel_path;
+                entry.trashed_at_ms = None;
+            }
+            count += 1;
+        }
+        if count > 0 {
+            self.persist(&index)?;
+        }
+        Ok(count)
+    }
+
+    pub fn delete(&self, ids: &[String]) -> Result<(usize, u64)> {
+        if ids.is_empty() {
+            return Err(Error::invalid("请选择要彻底删除的图片"));
+        }
+        for id in ids {
+            if !is_valid_asset_id(id) {
+                return Err(Error::invalid("图片 ID 无效"));
+            }
+        }
+        let mut index = self.load_synced()?;
+        let mut count = 0usize;
+        let mut freed = 0u64;
+        for id in ids {
+            let Some(rec) = index.items.get(id).cloned() else {
+                return Err(Error::missing("图片不存在"));
+            };
+            if rec.trashed_at_ms.is_none() {
+                return Err(Error::conflict("请先将图片移入图片回收站后再彻底删除"));
+            }
+            let path = self.trash_file_path(id)?;
+            if path.try_exists()? {
+                fs::remove_file(&path)?;
+            }
+            index.items.remove(id);
+            freed += rec.size;
+            count += 1;
+        }
+        if count > 0 {
+            self.persist(&index)?;
+        }
+        Ok((count, freed))
+    }
+
+    pub fn cleanup(
+        &self,
+        mode: &str,
+        exclude_ids: &BTreeSet<String>,
+        live_refs: &BTreeMap<String, Vec<AssetRef>>,
+        trash_refs: &BTreeMap<String, usize>,
+    ) -> Result<(usize, u64)> {
+        let mut index = self.load_synced()?;
+        match mode {
+            "trash_unreferenced" => {
+                let targets: Vec<String> = index
+                    .items
+                    .values()
+                    .filter(|rec| {
+                        rec.trashed_at_ms.is_none()
+                            && !exclude_ids.contains(&rec.id)
+                            && !live_refs.contains_key(&rec.id)
+                            && !trash_refs.contains_key(&rec.id)
+                    })
+                    .map(|rec| rec.id.clone())
+                    .collect();
+                let mut count = 0usize;
+                let mut bytes = 0u64;
+                for id in targets {
+                    bytes += self.move_to_trash(&mut index, &id)?;
+                    count += 1;
+                }
+                if count > 0 {
+                    self.persist(&index)?;
+                }
+                Ok((count, bytes))
+            }
+            "empty_trash" => {
+                let targets: Vec<String> = index
+                    .items
+                    .values()
+                    .filter(|rec| rec.trashed_at_ms.is_some())
+                    .map(|rec| rec.id.clone())
+                    .collect();
+                let mut count = 0usize;
+                let mut freed = 0u64;
+                for id in targets {
+                    if let Some(rec) = index.items.remove(&id) {
+                        let path = self.trash_file_path(&id)?;
+                        if path.try_exists()? {
+                            fs::remove_file(&path)?;
+                        }
+                        freed += rec.size;
+                        count += 1;
+                    }
+                }
+                if count > 0 {
+                    self.persist(&index)?;
+                }
+                Ok((count, freed))
+            }
+            _ => Err(Error::invalid("无效的图片清理模式")),
+        }
+    }
+
+    pub fn recycle_orphans(
+        &self,
+        candidates: &BTreeSet<String>,
+        live_refs: &BTreeMap<String, Vec<AssetRef>>,
+        trash_refs: &BTreeMap<String, usize>,
+    ) -> Result<usize> {
+        if candidates.is_empty() {
+            return Ok(0);
+        }
+        let mut index = self.load_synced()?;
+        let targets: Vec<String> = candidates
+            .iter()
+            .filter(|id| {
+                index
+                    .items
+                    .get(*id)
+                    .is_some_and(|rec| rec.trashed_at_ms.is_none())
+                    && !live_refs.contains_key(*id)
+                    && !trash_refs.contains_key(*id)
+            })
+            .cloned()
+            .collect();
+        let mut count = 0usize;
+        for id in targets {
+            self.move_to_trash(&mut index, &id)?;
+            count += 1;
+        }
+        if count > 0 {
+            self.persist(&index)?;
+        }
+        Ok(count)
+    }
+}
+
+fn build_summary(
+    index: &AssetIndex,
+    live_refs: &BTreeMap<String, Vec<AssetRef>>,
+    trash_refs: &BTreeMap<String, usize>,
+    offline_roots: bool,
+) -> Value {
+    let mut total_count = 0usize;
+    let mut total_bytes = 0u64;
+    let mut saved_bytes = 0u64;
+    let mut referenced_count = 0usize;
+    let mut unreferenced_count = 0usize;
+    let mut unreferenced_bytes = 0u64;
+    let mut trashed_count = 0usize;
+    let mut trashed_bytes = 0u64;
+
+    for rec in index.items.values() {
+        total_count += 1;
+        total_bytes += rec.size;
+        saved_bytes += rec.original_size.saturating_sub(rec.size);
+        if rec.trashed_at_ms.is_some() {
+            trashed_count += 1;
+            trashed_bytes += rec.size;
+        } else if live_refs.contains_key(&rec.id) {
+            referenced_count += 1;
+        } else if !trash_refs.contains_key(&rec.id) {
+            unreferenced_count += 1;
+            unreferenced_bytes += rec.size;
+        }
+    }
+
+    json!({
+        "totalCount": total_count,
+        "totalBytes": total_bytes,
+        "savedBytes": saved_bytes,
+        "referencedCount": referenced_count,
+        "unreferencedCount": unreferenced_count,
+        "unreferencedBytes": unreferenced_bytes,
+        "trashedCount": trashed_count,
+        "trashedBytes": trashed_bytes,
+        "offlineRoots": offline_roots,
+    })
+}

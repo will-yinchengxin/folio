@@ -3,7 +3,7 @@ import { EditorState } from '@codemirror/state'
 import { markdown } from '@codemirror/lang-markdown'
 import { describe, expect, it, vi } from 'vitest'
 import { createClient } from '../api/client'
-import { uploadImage } from '../features/editor/imageUpload'
+import { extractAssetIds, imageFiles, uploadImage } from '../features/editor/imageUpload'
 import { wikilinkCompletion } from '../features/editor/wikilinkCompletion'
 import { parseOutline } from '../features/outline/outlineParser'
 import { moveSection, restoreOrder } from '../features/outline/sectionReorder'
@@ -41,14 +41,27 @@ describe('rich document pipeline', () => {
     expect(root.querySelector('.mermaid-block')).toHaveTextContent('graph TD; A-->B')
     expect([...root.querySelectorAll('input')].map(n => n.dataset.taskLine)).toEqual(['16', '17', '19'])
   })
-  it('sends credentials only to authenticated relative raster paths', () => {
-    const { root, assetPaths } = read('![one](assets/a%20b.png) ![two](./b.jpg) ![three](https://cdn.test/img.jpg) ![no](%2e%2e/private.png) ![bad](//evil.org/a)')
-    expect(assetPaths).toEqual(['assets/a b.png', './b.jpg'])
+  it('sends credentials only to authenticated relative and centralized raster paths', () => {
+    const { root, assetPaths } = read('![one](assets/a%20b.png) ![two](./b.jpg) ![central](folio-asset://0123456789abcdef.webp) ![three](https://cdn.test/img.jpg) ![no](%2e%2e/private.png) ![bad](//evil.org/a) ![badasset](folio-asset://../evil.png)')
+    expect(assetPaths).toEqual(['assets/a b.png', './b.jpg', 'folio-asset://0123456789abcdef.webp'])
     expect([...root.querySelectorAll('img')].map(i => i.getAttribute('src'))).toEqual([
       'http://localhost:18761/api/v1/assets/raw?docId=default%3Afolder%2FAlpha.md&path=assets%2Fa%20b.png&token=a%20b%26',
       'http://localhost:18761/api/v1/assets/raw?docId=default%3Afolder%2FAlpha.md&path=.%2Fb.jpg&token=a%20b%26',
+      'http://localhost:18761/api/v1/assets/raw?docId=default%3Afolder%2FAlpha.md&path=folio-asset%3A%2F%2F0123456789abcdef.webp&token=a%20b%26',
       'https://cdn.test/img.jpg',
     ])
+  })
+  it('renders centralized and relative images in structured TXT documents', () => {
+    const client = createClient({ mode: 'browser', baseUrl: 'http://localhost:18761', token: 'tok' })
+    const txt = renderDocument('# 关键记录\n![关键截图](folio-asset://0123456789abcdef.webp)\n附图: ![报错](folio-asset://fedcba9876543210.png)', 'structured-txt', {
+      interactive: true,
+      assetUrl: path => client.assetUrl(alpha, path),
+    })
+    expect(txt.assetPaths).toEqual(['folio-asset://0123456789abcdef.webp', 'folio-asset://fedcba9876543210.png'])
+    expect(txt.html).toContain('<figure class="txt-image"')
+    expect(txt.html).toContain('folio-asset%3A%2F%2F0123456789abcdef.webp')
+    expect(txt.html).toContain('class="txt-inline-image"')
+    expect(extractAssetIds('a folio-asset://0123456789abcdef.webp b folio-asset://0123456789abcdef.webp')).toEqual(['0123456789abcdef.webp'])
   })
   it('removes scripts, event attributes, iframes and executable URLs', () => {
     const { html } = read('<script>alert(1)</script>\n\n<img onerror="x">\n\n<iframe src="evil"></iframe>\n\n[go](javascript:alert%281%29) ![x](javascript:danger)')
@@ -131,10 +144,18 @@ describe('editor and scroll primitives', () => {
     expect(run('[a')).toBeNull()
   })
   it('encodes only the base64 payload and escapes the image label', async () => {
-    const upload = vi.fn(async () => ({ relPath: 'assets/a.png', markdownPath: 'assets/a.png' }))
+    const upload = vi.fn(async () => ({ relPath: '2026-12/0123456789abcdef.webp', markdownPath: 'folio-asset://0123456789abcdef.webp' }))
     await expect(uploadImage(new File(['abc'], 'a].png', { type: 'image/png' }), alpha, false, upload))
-      .resolves.toBe('![a\\].png](<assets/a.png>)')
-    expect(upload).toHaveBeenCalledWith(alpha, 'a].png', 'YWJj')
+      .resolves.toBe('![a\\].png](folio-asset://0123456789abcdef.webp)')
+    expect(upload).toHaveBeenCalledWith(alpha, 'a].png', 'YWJj', undefined)
+    const spaced = vi.fn(async () => ({ relPath: 'assets/a b.png', markdownPath: 'assets/a b.png' }))
+    await expect(uploadImage(new File(['abc'], 'pic.png', { type: 'image/png' }), alpha, false, spaced))
+      .resolves.toBe('![pic.png](<assets/a b.png>)')
+    const transfer = {
+      files: [new File(['x'], 'note.txt', { type: 'text/plain' })],
+      items: [{ kind: 'file', getAsFile: () => new File(['img'], 'shot.png', { type: '' }) }],
+    } as unknown as DataTransfer
+    expect(imageFiles(transfer).map(f => f.name)).toEqual(['shot.png'])
   })
   it('blocks read-only, oversized and unsupported uploads before reading', async () => {
     const upload = vi.fn()

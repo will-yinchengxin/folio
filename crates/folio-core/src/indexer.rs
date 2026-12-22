@@ -1,4 +1,5 @@
 use crate::{
+    assets::{self, AssetRef},
     fileio,
     metadata::{self, Metadata},
     registry, security,
@@ -414,6 +415,23 @@ impl WorkspaceIndex {
             .map(|(_, id)| self.docs[*id].candidate(id))
             .collect();
         json!({"resolvedDocId":Self::unique(&ids),"candidates":candidates})
+    }
+    pub fn has_offline_roots(&self, roots: &[Root]) -> bool {
+        roots.iter().any(|r| !self.online.contains(&r.id))
+    }
+    pub fn asset_references(&self) -> BTreeMap<String, Vec<AssetRef>> {
+        let mut refs: BTreeMap<String, Vec<AssetRef>> = BTreeMap::new();
+        for (doc_id, entry) in &self.docs {
+            for asset_id in assets::extract_asset_ids(&entry.text) {
+                refs.entry(asset_id).or_default().push(AssetRef {
+                    doc_id: doc_id.clone(),
+                    name: entry.name.clone(),
+                    root_name: entry.root_name.clone(),
+                    rel_path: entry.rel.clone(),
+                });
+            }
+        }
+        refs
     }
     pub fn backlinks(&self, id: &str) -> Vec<Value> {
         let mut out = vec![];

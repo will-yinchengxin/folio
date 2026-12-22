@@ -2,11 +2,12 @@ import { createContext, useContext } from 'react'
 import { useStore } from 'zustand'
 import { createStore } from 'zustand/vanilla'
 import { parseOutline } from '../features/outline/outlineParser'
+import { extractAssetIds, formatBytes } from '../features/editor/imageUpload'
 import { ApiError } from '../api/client'
 import type { ApiClient } from '../api/client'
 import type { Connection } from '../api/events'
 import type {
-  Capabilities, DocType, DocumentDto, DocumentResult, Fields, FolderLocation, IndexedRoot, PrefsPatch,
+  AssetItem, AssetSummary, Capabilities, DocType, DocumentDto, DocumentResult, Fields, FolderLocation, IndexedRoot, PrefsPatch,
   PostRoutes, RootNode, SearchQuery, SearchResult, Tag, TrashItem, TrashRestore, WorkspaceEvent,
 } from '../types/api'
 import type {
@@ -46,6 +47,10 @@ export const baseName = (path: string) => path.slice(path.lastIndexOf('/') + 1)
 export const idPath = (id: string) => id.slice(id.indexOf(':') + 1)
 export const documentName = (tab: Tab) => tab.document?.doc.name ?? baseName(idPath(tab.id))
 
+const emptyAssetSummary: AssetSummary = {
+  totalCount: 0, totalBytes: 0, savedBytes: 0, referencedCount: 0,
+  unreferencedCount: 0, unreferencedBytes: 0, trashedCount: 0, trashedBytes: 0, offlineRoots: false,
+}
 const loadingTab = (id: string): Tab => ({
   id, document: null, text: '', baseVersion: '', dirty: false, saving: false, externalChanged: false, cursor: initialCursor,
 })
@@ -66,6 +71,9 @@ interface Workbench {
   tags: Tag[]
   trash: TrashItem[]
   trashCount: number
+  assets: AssetItem[]
+  assetSummary: AssetSummary
+  assetsLoading: boolean
   stars: string[]
   recent: string[]
   tabs: Tab[]
@@ -102,6 +110,7 @@ interface Workbench {
   focusFolder(folder: FolderLocation): void
   togglePanel(panel: 'sidebar' | 'inspector'): void
   assetUrl(id: string, path: string): string
+  assetRawUrl(assetId: string, trashed?: boolean): string
   readImage(id: string, path: string): Promise<string>
   readDisk(id: string, signal: AbortSignal): Promise<DocumentResult>
   useDiskVersion(id: string, result: DocumentResult): void
@@ -113,6 +122,11 @@ interface Workbench {
   toggleStar(id: string): void
   search(query: SearchQuery, signal?: AbortSignal): Promise<SearchResult>
   refreshTrash(): Promise<void>
+  refreshAssets(): Promise<void>
+  trashAssets(ids: string[], force?: boolean): Promise<void>
+  restoreAssets(ids: string[]): Promise<void>
+  deleteAssets(ids: string[]): Promise<void>
+  cleanupAssets(mode: 'trash_unreferenced' | 'empty_trash'): Promise<void>
   refreshBacklinks(id: string): Promise<void>
   resolveLink(id: string, target: string): Promise<void>
   mount(path: string, name: string, readOnly: boolean): Promise<void>
@@ -145,6 +159,16 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
     const deferredEvents: WorkspaceEvent[] = []
 
     const compact = () => globalThis.matchMedia?.('(max-width: 760px)').matches ?? false
+    const activeDraftAssetIds = () => {
+      const ids = new Set<string>()
+      for (const tab of get().tabs) {
+        if (tab.dirty) for (const id of extractAssetIds(tab.text)) ids.add(id)
+      }
+      for (const draft of drafts.list()) {
+        for (const id of extractAssetIds(draft.text)) ids.add(id)
+      }
+      return [...ids]
+    }
     const find = (id: string) => get().tabs.find(tab => tab.id === id)
     const updateTab = (id: string, patch: Partial<Tab>) =>
       set(state => ({ tabs: state.tabs.map(tab => tab.id === id ? { ...tab, ...patch } : tab) }))
@@ -373,6 +397,7 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
         set({ tags: tags.tags, trash: trash.items, trashCount: trash.items.length })
         const active = get().activeDocId
         if (active && find(active)?.document) await get().refreshBacklinks(active)
+        if (get().rail === 'assets') await get().refreshAssets()
       } catch (error) {
         if (get().connection === 'online') get().notify(errorMessage(error))
       }
@@ -420,7 +445,7 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
       },
       ready: false, startupError: null, tauri, roots: [], tree: [], docTypes: [],
       capabilities: { nativePicker: false, revealInFinder: false },
-      tags: [], trash: [], trashCount: 0, stars: [], recent: [], tabs: [],
+      tags: [], trash: [], trashCount: 0, assets: [], assetSummary: emptyAssetSummary, assetsLoading: false, stars: [], recent: [], tabs: [],
       activeDocId: null, history: [], historyIndex: -1, rail: 'files', view: 'read', modeById: {},
       prefs: defaults, modal: null, toast: null, connection: 'offline', changingTree: false, jump: null, treeFocus: null, compactPanel: null,
       bootstrap() {
@@ -428,7 +453,7 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
         set({ startupError: null })
         boot = (async () => {
           try {
-            const { workspace, tree, docTypes, tags, trashCount, defaultDocId, capabilities } = await api.post('bootstrap', {})
+            const { workspace, tree, docTypes, tags, trashCount, assetSummary, defaultDocId, capabilities } = await api.post('bootstrap', {})
             const p = workspace.preferences
             const available = new Set<string>()
             const visitNode = (node: RootNode | RootNode['children'][number]) => {
@@ -441,7 +466,7 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
               stored?.at(0) ?? (stored?.length === 0 && p.lastDocId === null ? null : defaultDocId)
             const tabs = [...new Set([...(stored ?? []), ...(active ? [active] : [])])].map(loadingTab)
             set({
-              tree, docTypes, tags, trashCount, capabilities, ready: true, roots: workspace.roots,
+              tree, docTypes, tags, trashCount, assetSummary: assetSummary ?? emptyAssetSummary, capabilities, ready: true, roots: workspace.roots,
               prefs: preferenceValues(p), stars: workspace.starredDocs, recent: workspace.recentDocs,
               tabs, activeDocId: active, history: active ? [active] : [], historyIndex: active ? 0 : -1,
             })
@@ -636,6 +661,7 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
         else if (get().prefs.sidebarClosed) get().setPrefs({ sidebarClosed: false })
         set({ rail })
         if (rail === 'trash') void get().refreshTrash().catch(error => get().notify(errorMessage(error)))
+        if (rail === 'assets') void get().refreshAssets().catch(error => get().notify(errorMessage(error)))
       },
       focusFolder(treeFocus) { get().setRail('files'); set({ treeFocus: { ...treeFocus } }) },
       togglePanel(panel) {
@@ -644,6 +670,7 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
         else get().setPrefs({ outlineOpen: !get().prefs.outlineOpen })
       },
       assetUrl: api.assetUrl,
+      assetRawUrl: api.assetRawUrl,
       async readImage(id, path) { return (await api.readImage(id, path)).image },
       readDisk: api.read,
       useDiskVersion(id, result) {
@@ -678,6 +705,50 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
         const revision = workspaceRevision
         const { items } = await api.post('trash/list', {})
         if (revision === workspaceRevision) set({ trash: items, trashCount: items.length })
+      },
+      async refreshAssets() {
+        set({ assetsLoading: true })
+        try {
+          const { items, summary } = await api.post('assets/list', {})
+          set({ assets: items, assetSummary: summary })
+        } finally {
+          set({ assetsLoading: false })
+        }
+      },
+      async trashAssets(ids, force = false) {
+        const res = await api.post('assets/trash', { ids, force })
+        set({ assetSummary: res.summary })
+        await get().refreshAssets()
+        get().notify(res.affectedCount ? `已将 ${res.affectedCount} 张图片移入图片回收站` : '没有可移入的图片')
+      },
+      async restoreAssets(ids) {
+        const res = await api.post('assets/restore', { ids })
+        set({ assetSummary: res.summary })
+        await get().refreshAssets()
+        get().notify(res.affectedCount ? `已恢复 ${res.affectedCount} 张图片` : '没有可恢复的图片')
+      },
+      async deleteAssets(ids) {
+        const res = await api.post('assets/delete', { ids })
+        set({ assetSummary: res.summary })
+        await get().refreshAssets()
+        if (res.affectedCount) {
+          get().notify(`已彻底删除 ${res.affectedCount} 张图片，释放 ${formatBytes(res.freedBytes ?? 0)}`)
+        }
+      },
+      async cleanupAssets(mode) {
+        const excludeIds = mode === 'trash_unreferenced' ? activeDraftAssetIds() : undefined
+        const res = await api.post('assets/cleanup', excludeIds?.length ? { mode, excludeIds } : { mode })
+        set({ assetSummary: res.summary })
+        await get().refreshAssets()
+        if (mode === 'trash_unreferenced') {
+          get().notify(res.affectedCount
+            ? `已将 ${res.affectedCount} 张未引用图片移入回收站（${formatBytes(res.freedBytes ?? 0)}）`
+            : '当前没有可清理的未引用图片')
+        } else {
+          get().notify(res.affectedCount
+            ? `已清空图片回收站，共删除 ${res.affectedCount} 张，释放 ${formatBytes(res.freedBytes ?? 0)}`
+            : '图片回收站已为空')
+        }
       },
       async refreshBacklinks(id) {
         const document = find(id)?.document
@@ -826,10 +897,16 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
         get().notify('已恢复')
       },
       async purgeTrash(id) {
+        let recycled = 0
         await changeTree(async () => {
-          const { trashCount } = id ? await api.post('trash/delete', { id }) : await api.post('trash/empty', {})
-          set(state => ({ trashCount, trash: id ? state.trash.filter(item => item.id !== id) : [] }))
+          const result = id ? await api.post('trash/delete', { id }) : await api.post('trash/empty', {})
+          recycled = result.recycledAssets ?? 0
+          set(state => ({ trashCount: result.trashCount, trash: id ? state.trash.filter(item => item.id !== id) : [] }))
         })
+        if (recycled > 0) {
+          get().notify(`已彻底删除，并自动将 ${recycled} 张无引用图片移入图片回收站`)
+          void get().refreshAssets().catch(() => {})
+        }
       },
     }
   })

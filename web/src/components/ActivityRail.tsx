@@ -1,4 +1,4 @@
-import { FolderOpen, FolderPlus, Search, Settings2, SunMoon, Tags, Trash2 } from 'lucide-react'
+import { FolderOpen, FolderPlus, Image, Search, Settings2, SunMoon, Tags, Trash2 } from 'lucide-react'
 import { useState } from 'react'
 import { useWorkbench } from '../store/workbenchStore'
 import type { RailView } from '../types/ui'
@@ -6,6 +6,7 @@ import type { RailView } from '../types/ui'
 const views = [
   { id: 'files', label: '文件', Icon: FolderOpen },
   { id: 'tags', label: '标签', Icon: Tags },
+  { id: 'assets', label: '图片', Icon: Image },
   { id: 'trash', label: '回收站', Icon: Trash2 },
 ] satisfies { id: RailView; label: string; Icon: typeof FolderOpen }[]
 
@@ -18,6 +19,7 @@ export function ActivityRail() {
   const setRail = useWorkbench(state => state.setRail)
   const setModal = useWorkbench(state => state.setModal)
   const trashCount = useWorkbench(state => state.trashCount)
+  const assetBadge = useWorkbench(state => state.assetSummary.unreferencedCount + state.assetSummary.trashedCount)
   return (
     <nav className="rail" aria-label="工作台导航">
       <div className="rail-brand" title="Folio"><img src="/logo.png" alt="Folio" width="26" height="26" /></div>
@@ -29,6 +31,7 @@ export function ActivityRail() {
         {views.slice(1).map(({ id, label, Icon }) => (
           <button key={id} type="button" className="rail-button" title={label} aria-label={label} aria-pressed={rail === id && !closed} onClick={() => setRail(id)}>
             <Icon />{id === 'trash' && trashCount > 0 && <span className="rail-indicator" />}
+            {id === 'assets' && assetBadge > 0 && <span className="rail-indicator" />}
           </button>
         ))}
       </div>

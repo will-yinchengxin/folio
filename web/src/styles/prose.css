@@ -29,7 +29,12 @@
 .document-body th { background: var(--panel); font-weight: 600; }
 .document-body [align=center] { text-align: center; }
 .document-body [align=right] { text-align: end; }
-.document-body img { border-radius: 4px; }
+.document-body img { border-radius: 4px; cursor: zoom-in; transition: opacity 120ms ease; }
+.document-body img:hover { opacity: .94; }
+.txt-image { margin: .8em 0; }
+.txt-image img { display: block; max-width: 100%; border: 1px solid var(--border); border-radius: 6px; }
+.txt-image figcaption { margin-top: 4px; font-size: 12px; color: var(--muted); }
+.txt-inline-image { display: block; margin-top: 6px; max-height: 360px; border: 1px solid var(--border); border-radius: 6px; }
 .document-body li.task-list-item { list-style: none; }
 .task-list-item input { margin-inline: -1.35em .45em; accent-color: var(--accent); }
 .task-list-item input:enabled { cursor: pointer; }
@@ -166,6 +171,8 @@
 .inline-editor :is(input, textarea) { width: 100%; color: var(--ink); }
 .inline-editor textarea { padding: 10px; resize: vertical; font: 14px/1.6 var(--font-code); }
 .inline-editor .toolbar { justify-content: flex-end; gap: 8px; }
+.inline-editor .inline-image-btn { display: inline-flex; align-items: center; gap: 4px; margin-inline-end: auto; }
+.inline-editor .inline-image-btn svg { width: 14px; height: 14px; }
 .inline-editor .button { min-height: 28px; padding: 3px 9px; }
 @media screen { .reader-entry:has(.inline-line) > :first-child { display: none; } }
 .inline-editor.inline-line { display: flex; align-items: center; flex-wrap: wrap; margin-block: 3px; padding: 4px; }

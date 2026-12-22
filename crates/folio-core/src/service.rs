@@ -1,5 +1,7 @@
 use crate::{
-    FolioError as Error, Result, WorkspaceConfig, WorkspaceEvent, WorkspacePaths, fileio,
+    FolioError as Error, Result, WorkspaceConfig, WorkspaceEvent, WorkspacePaths,
+    assets::{self, AssetStore},
+    fileio,
     history::{self, SnapshotStore},
     indexer::{Search, WorkspaceIndex},
     metadata, registry, security,
@@ -45,6 +47,25 @@ pub enum Command {
         doc_id: String,
         filename: String,
         content_base64: String,
+        #[serde(default)]
+        original_size: Option<u64>,
+    },
+    AssetsList {},
+    AssetsTrash {
+        ids: Vec<String>,
+        #[serde(default)]
+        force: bool,
+    },
+    AssetsRestore {
+        ids: Vec<String>,
+    },
+    AssetsDelete {
+        ids: Vec<String>,
+    },
+    AssetsCleanup {
+        mode: String,
+        #[serde(default)]
+        exclude_ids: Vec<String>,
     },
     Check {
         doc_id: String,
@@ -191,6 +212,7 @@ pub struct FolioService {
     paths: WorkspacePaths,
     history: SnapshotStore,
     trash: TrashStore,
+    assets: AssetStore,
 }
 impl FolioService {
     pub fn open(paths: WorkspacePaths) -> Result<Self> {
@@ -208,6 +230,7 @@ impl FolioService {
             monitor,
             history: SnapshotStore(paths.base.clone()),
             trash: TrashStore(paths.base.clone()),
+            assets: AssetStore(paths.base.clone()),
             paths,
         })
     }
@@ -215,7 +238,15 @@ impl FolioService {
         self.shared.events.subscribe()
     }
     pub fn image(&self, id: &str, path: &str) -> Result<(&'static str, Vec<u8>)> {
-        storage::image(&self.shared.state.read().cfg, id, path)
+        let state = self.shared.state.read();
+        if let Some(asset_id) = assets::parse_asset_uri(path) {
+            storage::image_doc_dir(&state.cfg, id, false)?;
+            return self.assets.read(asset_id, false);
+        }
+        storage::image(&state.cfg, id, path)
+    }
+    pub fn asset(&self, asset_id: &str, trashed: bool) -> Result<(&'static str, Vec<u8>)> {
+        self.assets.read(asset_id, trashed)
     }
     pub fn reveal_path(
         &self,
@@ -258,17 +289,35 @@ impl FolioService {
                     &cfg.roots,
                     cfg.preferences.get("lastDocId").and_then(Value::as_str),
                 );
+                let live_refs = idx.asset_references();
+                let trash_refs = self.trash.asset_references()?;
+                let asset_summary =
+                    self.assets
+                        .summary(&live_refs, &trash_refs, idx.has_offline_roots(&cfg.roots))?;
                 Ok(
-                    json!({"workspace":workspace,"tree":tree,"docTypes":registry::TYPES,"defaultDocId":default,"tags":idx.tags(None),"trashCount":self.trash.list()?.len()}),
+                    json!({"workspace":workspace,"tree":tree,"docTypes":registry::TYPES,"defaultDocId":default,"tags":idx.tags(None),"trashCount":self.trash.list()?.len(),"assetSummary":asset_summary}),
                 )
             }
             Tree {} => Ok(s.view()),
             Tags { root_id } => Ok(json!({"tags":idx.tags(root_id.as_deref())})),
             Search(search) => Ok(idx.search(&search)),
+            AssetsList {} => {
+                let live_refs = idx.asset_references();
+                let trash_refs = self.trash.asset_references()?;
+                self.assets
+                    .list(&live_refs, &trash_refs, idx.has_offline_roots(&cfg.roots))
+            }
             Read {
                 doc_id,
                 image_path: Some(path),
-            } => storage::image_url(cfg, &doc_id, &path),
+            } => {
+                if let Some(asset_id) = assets::parse_asset_uri(&path) {
+                    storage::image_doc_dir(cfg, &doc_id, false)?;
+                    self.assets.data_url(asset_id)
+                } else {
+                    storage::image_url(cfg, &doc_id, &path)
+                }
+            }
             Read { doc_id, .. } => self.document(&s, &doc_id, storage::read(cfg, &doc_id)?),
             Check { doc_id } => match storage::read(cfg, &doc_id) {
                 Ok(doc) => Ok(
@@ -395,15 +444,57 @@ impl FolioService {
                 doc_id,
                 filename,
                 content_base64,
+                original_size,
             } => {
-                let v = storage::upload(&s.cfg, &doc_id, &filename, &content_base64)?;
-                let (root, rel) = storage::parts(&doc_id)?;
-                self.refresh(
-                    s,
-                    root,
-                    &storage::join(rel.rsplit_once('/').map_or("", |x| x.0), "assets"),
-                );
-                Ok(v)
+                storage::image_doc_dir(&s.cfg, &doc_id, true)?;
+                self.assets.upload(&filename, &content_base64, original_size)
+            }
+            AssetsTrash { ids, force } => {
+                let live_refs = s.index.asset_references();
+                let (count, bytes) = self.assets.trash(&ids, &live_refs, force)?;
+                let trash_refs = self.trash.asset_references()?;
+                let summary = self.assets.summary(
+                    &live_refs,
+                    &trash_refs,
+                    s.index.has_offline_roots(&s.cfg.roots),
+                )?;
+                Ok(json!({"affectedCount":count,"affectedBytes":bytes,"summary":summary}))
+            }
+            AssetsRestore { ids } => {
+                let count = self.assets.restore(&ids)?;
+                let live_refs = s.index.asset_references();
+                let trash_refs = self.trash.asset_references()?;
+                let summary = self.assets.summary(
+                    &live_refs,
+                    &trash_refs,
+                    s.index.has_offline_roots(&s.cfg.roots),
+                )?;
+                Ok(json!({"affectedCount":count,"summary":summary}))
+            }
+            AssetsDelete { ids } => {
+                let (count, freed) = self.assets.delete(&ids)?;
+                let live_refs = s.index.asset_references();
+                let trash_refs = self.trash.asset_references()?;
+                let summary = self.assets.summary(
+                    &live_refs,
+                    &trash_refs,
+                    s.index.has_offline_roots(&s.cfg.roots),
+                )?;
+                Ok(json!({"affectedCount":count,"freedBytes":freed,"summary":summary}))
+            }
+            AssetsCleanup { mode, exclude_ids } => {
+                let live_refs = s.index.asset_references();
+                let trash_refs = self.trash.asset_references()?;
+                let exclude: BTreeSet<String> = exclude_ids.into_iter().collect();
+                let (count, bytes) =
+                    self.assets
+                        .cleanup(&mode, &exclude, &live_refs, &trash_refs)?;
+                let summary = self.assets.summary(
+                    &live_refs,
+                    &trash_refs,
+                    s.index.has_offline_roots(&s.cfg.roots),
+                )?;
+                Ok(json!({"affectedCount":count,"freedBytes":bytes,"summary":summary}))
             }
             Save {
                 doc_id,
@@ -499,12 +590,28 @@ impl FolioService {
                 Ok(s.with_tree(json!({"restoredPath":rel,"restoredDocId":(!folder).then(||format!("{root}:{rel}")),"trashCount":self.trash.list()?.len()})))
             }
             TrashDelete { id } => {
+                let candidates = self.trash.item_asset_references(&id)?;
                 self.trash.delete(&id)?;
-                Ok(json!({"deletedId":id,"trashCount":self.trash.list()?.len()}))
+                let live_refs = s.index.asset_references();
+                let trash_refs = self.trash.asset_references()?;
+                let recycled = self
+                    .assets
+                    .recycle_orphans(&candidates, &live_refs, &trash_refs)?;
+                Ok(json!({"deletedId":id,"trashCount":self.trash.list()?.len(),"recycledAssets":recycled}))
             }
-            TrashEmpty {} => Ok(
-                json!({"removedCount":self.trash.empty()?,"trashCount":self.trash.list()?.len()}),
-            ),
+            TrashEmpty {} => {
+                let mut candidates = BTreeSet::new();
+                for item in self.trash.list()? {
+                    candidates.extend(self.trash.item_asset_references(&item.id)?);
+                }
+                let removed = self.trash.empty()?;
+                let live_refs = s.index.asset_references();
+                let trash_refs = self.trash.asset_references()?;
+                let recycled = self
+                    .assets
+                    .recycle_orphans(&candidates, &live_refs, &trash_refs)?;
+                Ok(json!({"removedCount":removed,"trashCount":self.trash.list()?.len(),"recycledAssets":recycled}))
+            }
             _ => unreachable!("read commands handled before taking write lock"),
         }
     }

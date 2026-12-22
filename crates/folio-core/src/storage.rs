@@ -270,15 +270,18 @@ fn mime(name: &str, bytes: &[u8]) -> Result<&'static str> {
         _ => Err(Error::invalid("图片格式无效")),
     }
 }
-fn markdown_dir(cfg: &WorkspaceConfig, id: &str, write: bool) -> Result<PathBuf> {
+pub fn supports_images(id: &str) -> bool {
+    registry::lookup(id).is_some_and(|t| matches!(t.kind, "markdown" | "structured-txt"))
+}
+pub fn image_doc_dir(cfg: &WorkspaceConfig, id: &str, write: bool) -> Result<PathBuf> {
     let (_, path) = locate(cfg, id, write)?;
-    if registry::lookup(id).is_none_or(|t| t.kind != "markdown") {
-        return Err(Error::invalid("仅 Markdown 支持图片"));
+    if !supports_images(id) {
+        return Err(Error::invalid("仅 Markdown 和文本笔记支持图片"));
     }
     Ok(path.parent().unwrap().to_owned())
 }
 pub fn image(cfg: &WorkspaceConfig, id: &str, path: &str) -> Result<(&'static str, Vec<u8>)> {
-    let dir = markdown_dir(cfg, id, false)?;
+    let dir = image_doc_dir(cfg, id, false)?;
     let root = cfg.root(parts(id)?.0, false)?;
     let p = security::resolve(
         &dir,
@@ -293,7 +296,7 @@ pub fn image_url(cfg: &WorkspaceConfig, id: &str, path: &str) -> Result<Value> {
     Ok(json!({"image":format!("data:{mime};base64,{}",STANDARD.encode(data))}))
 }
 pub fn upload(cfg: &WorkspaceConfig, id: &str, filename: &str, encoded: &str) -> Result<Value> {
-    let parent = markdown_dir(cfg, id, true)?;
+    let parent = image_doc_dir(cfg, id, true)?;
     security::component(filename)?;
     if encoded.len() > IMAGE_LIMIT.div_ceil(3) * 4 {
         return Err(Error::invalid("图片超过 10 MiB"));
