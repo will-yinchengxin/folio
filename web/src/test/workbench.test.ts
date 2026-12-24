@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { createDraftStore, draftPrefix } from '../store/drafts'
+import { createDraftStore } from '../store/drafts'
 import { createWorkbenchStore } from '../store/workbenchStore'
 import { alpha, beta, docResponse, fakeBackend, rootNode, trashItem } from './fixtures'
 
@@ -175,19 +175,23 @@ describe('draft races', () => {
 
   it('preserves a newer window draft through save and storage events', async () => {
     const backend = fakeBackend()
-    const a = createWorkbenchStore(backend.client)
-    const b = createWorkbenchStore(backend.client)
+    const draftsA = createDraftStore(), draftsB = createDraftStore()
+    const a = createWorkbenchStore(backend.client, draftsA)
+    const b = createWorkbenchStore(backend.client, draftsB)
     await Promise.all([a.getState().bootstrap(), b.getState().bootstrap()])
-    const key = draftPrefix + alpha
-    const read = () => JSON.parse(localStorage.getItem(key)!)
+    const key = draftsB.keyFor(alpha)
+    const read = (session = draftsB) => JSON.parse(localStorage.getItem(session.keyFor(alpha))!)
     a.getState().edit(alpha, 'one')
-    const first = read()
+    draftsA.flush()
+    const first = read(draftsA)
     a.getState().edit(alpha, 'submitted')
-    const submitted = read()
+    draftsA.flush()
+    const submitted = read(draftsA)
     let finish!: (value: ReturnType<typeof docResponse>) => void
     backend.on('doc/save', () => new Promise(resolve => { finish = resolve }))
     const saving = a.getState().save(alpha)
     b.getState().edit(alpha, 'other draft')
+    draftsB.flush()
     const other = read()
     window.dispatchEvent(new StorageEvent('storage', { key, newValue: JSON.stringify(other) }))
     finish(docResponse(alpha, 'submitted', 'v2'))

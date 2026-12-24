@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Main Folio window with native folder selection and title-bar dragging",
+  "description": "Main Folio window with title-bar dragging and double-click maximize",
   "windows": ["main"],
-  "permissions": ["core:default", "core:window:allow-start-dragging", "dialog:allow-open"]
+  "permissions": ["core:window:allow-start-dragging", "core:window:allow-internal-toggle-maximize"]
 }

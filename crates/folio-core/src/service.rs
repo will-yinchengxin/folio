@@ -1,9 +1,9 @@
 use crate::{
     FolioError as Error, Result, WorkspaceConfig, WorkspaceEvent, WorkspacePaths,
-    assets::{self, AssetStore},
+    assets::{self, AssetReferences, AssetStore},
     fileio,
     history::{self, SnapshotStore},
-    indexer::{Search, WorkspaceIndex},
+    indexer::{Search, WorkspaceIndex, collect_strict_asset_references},
     metadata, registry, security,
     storage::{self, MoveTo, Revision},
     trash::TrashStore,
@@ -230,7 +230,7 @@ impl FolioService {
             monitor,
             history: SnapshotStore(paths.base.clone()),
             trash: TrashStore(paths.base.clone()),
-            assets: AssetStore(paths.base.clone()),
+            assets: AssetStore::new(paths.base.clone()),
             paths,
         })
     }
@@ -289,24 +289,32 @@ impl FolioService {
                     &cfg.roots,
                     cfg.preferences.get("lastDocId").and_then(Value::as_str),
                 );
-                let live_refs = idx.asset_references();
-                let trash_refs = self.trash.asset_references()?;
-                let asset_summary =
-                    self.assets
-                        .summary(&live_refs, &trash_refs, idx.has_offline_roots(&cfg.roots))?;
-                Ok(
-                    json!({"workspace":workspace,"tree":tree,"docTypes":registry::TYPES,"defaultDocId":default,"tags":idx.tags(None),"trashCount":self.trash.list()?.len(),"assetSummary":asset_summary}),
-                )
+                let trash_count = match self.trash.list() {
+                    Ok(items) => items.len(),
+                    Err(e) => {
+                        eprintln!("无法统计回收站条目：{e}");
+                        0
+                    }
+                };
+                let mut result = json!({
+                    "workspaceId": cfg.workspace_id, "workspace": workspace, "tree": tree,
+                    "docTypes": registry::TYPES, "defaultDocId": default, "tags": idx.tags(None),
+                    "trashCount": trash_count
+                });
+                // The optional badge must not prevent opening an otherwise usable workspace.
+                result["assetSummary"] = self
+                    .asset_references(&s)
+                    .and_then(|refs| self.assets.summary(&refs))
+                    .unwrap_or_else(|e| {
+                        eprintln!("无法统计图片摘要：{e}");
+                        assets::empty_summary()
+                    });
+                Ok(result)
             }
             Tree {} => Ok(s.view()),
             Tags { root_id } => Ok(json!({"tags":idx.tags(root_id.as_deref())})),
             Search(search) => Ok(idx.search(&search)),
-            AssetsList {} => {
-                let live_refs = idx.asset_references();
-                let trash_refs = self.trash.asset_references()?;
-                self.assets
-                    .list(&live_refs, &trash_refs, idx.has_offline_roots(&cfg.roots))
-            }
+            AssetsList {} => self.assets.list(&self.asset_references(&s)?),
             Read {
                 doc_id,
                 image_path: Some(path),
@@ -447,53 +455,32 @@ impl FolioService {
                 original_size,
             } => {
                 storage::image_doc_dir(&s.cfg, &doc_id, true)?;
-                self.assets.upload(&filename, &content_base64, original_size)
+                self.assets
+                    .upload(&filename, &content_base64, original_size)
             }
             AssetsTrash { ids, force } => {
-                let live_refs = s.index.asset_references();
-                let (count, bytes) = self.assets.trash(&ids, &live_refs, force)?;
-                let trash_refs = self.trash.asset_references()?;
-                let summary = self.assets.summary(
-                    &live_refs,
-                    &trash_refs,
-                    s.index.has_offline_roots(&s.cfg.roots),
-                )?;
+                let refs = self.cleanup_references(s)?;
+                let (count, bytes) = self.assets.trash(&ids, &refs, force)?;
+                let summary = self.assets.summary(&refs)?;
                 Ok(json!({"affectedCount":count,"affectedBytes":bytes,"summary":summary}))
             }
             AssetsRestore { ids } => {
+                let refs = self.asset_references(s)?;
                 let count = self.assets.restore(&ids)?;
-                let live_refs = s.index.asset_references();
-                let trash_refs = self.trash.asset_references()?;
-                let summary = self.assets.summary(
-                    &live_refs,
-                    &trash_refs,
-                    s.index.has_offline_roots(&s.cfg.roots),
-                )?;
+                let summary = self.assets.summary(&refs)?;
                 Ok(json!({"affectedCount":count,"summary":summary}))
             }
             AssetsDelete { ids } => {
-                let (count, freed) = self.assets.delete(&ids)?;
-                let live_refs = s.index.asset_references();
-                let trash_refs = self.trash.asset_references()?;
-                let summary = self.assets.summary(
-                    &live_refs,
-                    &trash_refs,
-                    s.index.has_offline_roots(&s.cfg.roots),
-                )?;
+                let refs = self.cleanup_references(s)?;
+                let (count, freed) = self.assets.delete(&ids, &refs)?;
+                let summary = self.assets.summary(&refs)?;
                 Ok(json!({"affectedCount":count,"freedBytes":freed,"summary":summary}))
             }
             AssetsCleanup { mode, exclude_ids } => {
-                let live_refs = s.index.asset_references();
-                let trash_refs = self.trash.asset_references()?;
-                let exclude: BTreeSet<String> = exclude_ids.into_iter().collect();
-                let (count, bytes) =
-                    self.assets
-                        .cleanup(&mode, &exclude, &live_refs, &trash_refs)?;
-                let summary = self.assets.summary(
-                    &live_refs,
-                    &trash_refs,
-                    s.index.has_offline_roots(&s.cfg.roots),
-                )?;
+                let refs = self.cleanup_references(s)?;
+                let exclude = exclude_ids.into_iter().collect();
+                let (count, bytes) = self.assets.cleanup(&mode, &exclude, &refs)?;
+                let summary = self.assets.summary(&refs)?;
                 Ok(json!({"affectedCount":count,"freedBytes":bytes,"summary":summary}))
             }
             Save {
@@ -592,12 +579,7 @@ impl FolioService {
             TrashDelete { id } => {
                 let candidates = self.trash.item_asset_references(&id)?;
                 self.trash.delete(&id)?;
-                let live_refs = s.index.asset_references();
-                let trash_refs = self.trash.asset_references()?;
-                let recycled = self
-                    .assets
-                    .recycle_orphans(&candidates, &live_refs, &trash_refs)?;
-                Ok(json!({"deletedId":id,"trashCount":self.trash.list()?.len(),"recycledAssets":recycled}))
+                self.after_trash_deletion(s, candidates, json!({"deletedId":id}))
             }
             TrashEmpty {} => {
                 let mut candidates = BTreeSet::new();
@@ -605,16 +587,67 @@ impl FolioService {
                     candidates.extend(self.trash.item_asset_references(&item.id)?);
                 }
                 let removed = self.trash.empty()?;
-                let live_refs = s.index.asset_references();
-                let trash_refs = self.trash.asset_references()?;
-                let recycled = self
-                    .assets
-                    .recycle_orphans(&candidates, &live_refs, &trash_refs)?;
-                Ok(json!({"removedCount":removed,"trashCount":self.trash.list()?.len(),"recycledAssets":recycled}))
+                self.after_trash_deletion(s, candidates, json!({"removedCount":removed}))
             }
             _ => unreachable!("read commands handled before taking write lock"),
         }
     }
+    fn asset_references(&self, s: &State) -> Result<AssetReferences> {
+        self.scan_references(s, false)
+    }
+
+    fn cleanup_references(&self, s: &State) -> Result<AssetReferences> {
+        self.scan_references(s, true)
+    }
+
+    fn scan_references(&self, s: &State, strict: bool) -> Result<AssetReferences> {
+        let offline = s.cfg.roots.iter().any(|root| !security::online(&root.path));
+        if strict && offline {
+            return Err(Error {
+                details: json!({"offlineRoots":true}),
+                ..Error::conflict("有挂载目录离线，无法核实图片引用，请重新连接后再清理")
+            });
+        }
+        Ok(AssetReferences {
+            live: if strict {
+                collect_strict_asset_references(&s.cfg.roots)?
+            } else {
+                s.index.asset_references()
+            },
+            trash: self
+                .trash
+                .asset_references()
+                .map_err(|e| Error::conflict(format!("无法核实回收站中的图片引用：{e}")))?,
+            snapshots: self
+                .history
+                .asset_references()
+                .map_err(|e| Error::conflict(format!("无法核实历史快照中的图片引用：{e}")))?,
+            offline_roots: offline || (!strict && s.index.has_offline_roots(&s.cfg.roots)),
+        })
+    }
+
+    fn after_trash_deletion(
+        &self,
+        s: &mut State,
+        candidates: BTreeSet<String>,
+        mut result: Value,
+    ) -> Result<Value> {
+        result["trashCount"] = json!(self.trash.list()?.len());
+        result["recycledAssets"] = json!(0);
+        if !candidates.is_empty() {
+            // Document deletion is already committed. Report any failure of
+            // the optional recycling step separately to avoid retrying it.
+            match self.cleanup_references(s).and_then(|refs| {
+                self.assets
+                    .recycle_orphans(&refs, |id| candidates.contains(id))
+            }) {
+                Ok((count, _)) => result["recycledAssets"] = json!(count),
+                Err(e) => result["recycleWarning"] = json!(e.error),
+            }
+        }
+        Ok(result)
+    }
+
     fn save(
         &self,
         s: &mut State,

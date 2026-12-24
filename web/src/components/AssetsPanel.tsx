@@ -1,7 +1,7 @@
 import { AlertTriangle, Copy, FileText, Image as ImageIcon, RotateCcw, Sparkles, Trash2 } from 'lucide-react'
 import { useState } from 'react'
-import { extractAssetIds, formatBytes } from '../features/editor/imageUpload'
-import { errorMessage, useWorkbench, useWorkbenchStore } from '../store/workbenchStore'
+import { formatBytes } from '../features/editor/imageUpload'
+import { errorMessage, tabAssetIds, useWorkbench, useWorkbenchStore } from '../store/workbenchStore'
 import type { AssetItem } from '../types/api'
 import { copyText } from '../utils/clipboard'
 import { ImageLightbox } from './ImageLightbox'
@@ -31,10 +31,7 @@ export function AssetsPanel() {
   const [cleaning, setCleaning] = useState(false)
   const [preview, setPreview] = useState<AssetItem | null>(null)
 
-  const draftIds = new Set<string>()
-  for (const tab of tabs) {
-    if (tab.dirty) for (const id of extractAssetIds(tab.text)) draftIds.add(id)
-  }
+  const draftIds = tabAssetIds(tabs)
 
   const visible = items.filter(item => {
     if (filter === 'all') return item.status !== 'trashed'
@@ -47,7 +44,7 @@ export function AssetsPanel() {
   const activeCount = summary.totalCount - summary.trashedCount
 
   async function moveToTrash(item: AssetItem) {
-    if (item.references.length > 0 || item.trashRefCount > 0 || draftIds.has(item.id)) {
+    if (item.snapshotReferenced || item.references.length > 0 || item.trashRefCount > 0 || draftIds.has(item.id)) {
       setModal({ type: 'asset-trash', item })
       return
     }
@@ -127,14 +124,15 @@ export function AssetsPanel() {
           const thumbUrl = assetRawUrl(item.id, trashed)
           const dims = item.width && item.height ? `${item.width}×${item.height}` : ''
           return <li key={item.id} className="asset-card">
-            <button type="button" className="asset-thumb" aria-label={`预览 ${item.originalName}`} onClick={() => setPreview(item)}>
+            <button type="button" className="asset-thumb" aria-label={`预览 ${item.originalName}`} onClick={event => { event.currentTarget.focus(); setPreview(item) }}>
               <img src={thumbUrl} alt={item.originalName} loading="lazy" />
             </button>
             <div className="asset-meta">
               <div className="asset-title-row">
                 <strong className="truncate" title={item.originalName}>{item.originalName}</strong>
                 <span className={`asset-badge status-${inDraft ? 'draft' : item.status}`}>
-                  {inDraft ? '草稿引用' : item.status === 'referenced' ? `引用 ${item.references.length}` : statusLabel[item.status]}
+                  {inDraft ? '草稿引用' : item.snapshotReferenced && !item.references.length ? '历史快照引用' :
+                    item.status === 'referenced' ? `引用 ${item.references.length}` : statusLabel[item.status]}
                 </span>
               </div>
               <small className="truncate">

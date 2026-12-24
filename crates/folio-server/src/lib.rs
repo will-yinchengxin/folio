@@ -209,7 +209,7 @@ mod tests {
     }
     async fn request(app: &Router, method: &str, path: &str, headers: &str) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let (mut client, server) = tokio::io::duplex(16384);
+        let (mut client, server) = tokio::io::duplex(16384 + headers.len());
         let app = app.clone();
         let task =
             tokio::spawn(async move { axum::serve(Connection(Some(server)), app).await.unwrap() });
@@ -350,5 +350,228 @@ mod tests {
                 .await
                 .starts_with("HTTP/1.1 200")
         );
+    }
+    fn test_app(dir: &tempfile::TempDir) -> Router {
+        let paths = WorkspacePaths::resolve(Some(dir.path()), None).unwrap();
+        build_router(
+            Arc::new(FolioService::open(paths).unwrap()),
+            8765,
+            "secret".into(),
+            None,
+            watch::channel(false).1,
+        )
+    }
+
+    async fn post_json(app: &Router, path: &str, body: serde_json::Value) -> String {
+        let body = body.to_string();
+        let headers = format!(
+            "X-Workspace-Token: secret\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        request(app, "POST", path, &headers).await
+    }
+
+    fn assert_rejection(response: &str, status: u16) {
+        let headers = response.split_once("\r\n\r\n").unwrap().0;
+        assert!(
+            headers.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{headers}"
+        );
+        for expected in [
+            "cache-control: no-store",
+            "x-content-type-options: nosniff",
+            "referrer-policy: strict-origin",
+            "x-frame-options: DENY",
+            "content-security-policy: default-src 'self'",
+        ] {
+            assert!(headers.contains(expected), "{headers}");
+        }
+    }
+
+    #[tokio::test]
+    async fn default_auth_and_rejection_headers() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app(&dir);
+        for (method, path) in [
+            ("GET", "/api/future"),
+            ("GET", "/api/v1/bootstrap"),
+            ("POST", "/api/v1/health"),
+            ("GET", "/api/v1/events"),
+            ("GET", "/api/v1/assets/raw"),
+            ("DELETE", "/api/v1/new"),
+            ("GET", "/api/v1/new?token=secret"),
+            ("GET", "/private"),
+        ] {
+            assert_rejection(&request(&app, method, path, "").await, 401);
+        }
+        assert_rejection(
+            &request(&app, "GET", "/", "Origin: https://invalid.test\r\n").await,
+            403,
+        );
+        assert_rejection(
+            &request(&app, "GET", "/api/new", "X-Workspace-Token: secret\r\n").await,
+            404,
+        );
+        assert_rejection(
+            &request(&app, "GET", "/api/v1/assets/raw?token=secret", "").await,
+            400,
+        );
+        assert!(
+            request(&app, "GET", "/api/v1/health", "")
+                .await
+                .starts_with("HTTP/1.1 200")
+        );
+        assert!(
+            request(
+                &app,
+                "OPTIONS",
+                "/api/v1/tree",
+                "Origin: tauri://localhost\r\n"
+            )
+            .await
+            .starts_with("HTTP/1.1 204")
+        );
+    }
+
+    #[tokio::test]
+    async fn raw_trash_flags_and_compatibility_path() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app(&dir);
+        let upload = post_json(
+            &app,
+            "/api/v1/assets/upload",
+            json!({"docId":"default:欢迎使用 Folio.md","filename":"a.gif","contentBase64":"R0lGODlh"}),
+        ).await;
+        assert!(upload.starts_with("HTTP/1.1 200"), "{upload}");
+        let id = format!("{}.gif", &folio_core::fileio::digest(b"GIF89a")[..16]);
+        assert!(
+            post_json(&app, "/api/v1/assets/trash", json!({"ids":[id]}))
+                .await
+                .starts_with("HTTP/1.1 200")
+        );
+        for route in ["/api/v1/assets/raw", "/api/asset"] {
+            for (flag, status) in [
+                ("true", 200),
+                ("1", 200),
+                ("false", 404),
+                ("0", 404),
+                ("abc", 400),
+            ] {
+                let path = format!("{route}?token=secret&assetId={id}&trashed={flag}");
+                let res = request(&app, "GET", &path, "").await;
+                if status == 200 {
+                    assert!(
+                        res.starts_with("HTTP/1.1 200") && res.ends_with("GIF89a"),
+                        "{res}"
+                    );
+                } else {
+                    assert_rejection(&res, status);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn command_body_limits_preserve_maximum_save_and_upload() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app(&dir);
+        const MIB: usize = 1024 * 1024;
+        let big = post_json(&app, "/api/v1/search", json!({"query":"a".repeat(2*MIB)})).await;
+        assert_rejection(&big, 413);
+        assert!(big.contains("PAYLOAD_TOO_LARGE"));
+        let doc = "default:欢迎使用 Folio.md";
+        let path = dir.path().join("notes/欢迎使用 Folio.md");
+        let version = folio_core::fileio::digest(&std::fs::read(&path).unwrap());
+        let text = format!("```\n{}", "a".repeat(16 * MIB - 4));
+        let saved = post_json(
+            &app,
+            "/api/v1/doc/save",
+            json!({"docId":doc,"version":version,"text":text}),
+        )
+        .await;
+        assert!(saved.starts_with("HTTP/1.1 200"));
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 16 * 1024 * 1024);
+        // GIF89a followed by zero bytes. 10 MiB leaves one byte in the final group.
+        let encoded = format!("R0lGODlh{}==", "A".repeat((10 * MIB).div_ceil(3) * 4 - 10));
+        let uploaded = post_json(
+            &app,
+            "/api/v1/assets/upload",
+            json!({"docId":doc,"filename":"a.gif","contentBase64":encoded}),
+        )
+        .await;
+        assert!(
+            uploaded.starts_with("HTTP/1.1 200") && uploaded.contains("\"size\":10485760"),
+            "{uploaded}"
+        );
+        let too_large =
+            post_json(&app, "/api/v1/doc/save", json!({"text":"b".repeat(24*MIB)})).await;
+        assert_rejection(&too_large, 413);
+    }
+
+    #[tokio::test]
+    async fn worst_case_six_byte_escaped_maximum_document_saves_successfully() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app(&dir);
+        let path = dir.path().join("notes/欢迎使用 Folio.md");
+        let version = folio_core::fileio::digest(&std::fs::read(&path).unwrap());
+        let text = "\u{0001}".repeat(16 * 1024 * 1024);
+        let saved = post_json(
+            &app,
+            "/api/v1/doc/save",
+            serde_json::json!({"docId":"default:欢迎使用 Folio.md","version":version,"text":text}),
+        )
+        .await;
+        assert!(
+            saved.starts_with("HTTP/1.1 200"),
+            "{:?}",
+            saved.lines().next()
+        );
+        assert_eq!(std::fs::read(path).unwrap(), text.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn escaped_maximum_document_fits_only_document_routes() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app(&dir);
+        let path = dir.path().join("notes/欢迎使用 Folio.md");
+        let version = folio_core::fileio::digest(&std::fs::read(&path).unwrap());
+        let doc = "default:欢迎使用 Folio.md";
+        let text = "\\".repeat(folio_core::fileio::MAX_BYTES);
+        let saved = post_json(
+            &app,
+            "/api/v1/doc/save",
+            json!({"docId":doc,"version":version,"text":text}),
+        )
+        .await;
+        assert!(saved.starts_with("HTTP/1.1 200"));
+        assert_eq!(std::fs::read(&path).unwrap(), text.as_bytes());
+        let big = post_json(
+            &app,
+            "/api/v1/search",
+            json!({"query":"a".repeat(2*1024*1024)}),
+        )
+        .await;
+        assert_rejection(&big, 413);
+        let upload = post_json(
+            &app,
+            "/api/v1/assets/upload",
+            json!({"contentBase64":"a".repeat(24*1024*1024)}),
+        )
+        .await;
+        assert_rejection(&upload, 413);
+        for (route, field) in [
+            ("save", "text"),
+            ("create", "content"),
+            ("diff", "draftText"),
+        ] {
+            let body = json!({(field): "x".repeat(folio_core::fileio::MAX_BYTES+1)});
+            assert_rejection(
+                &post_json(&app, &format!("/api/v1/doc/{route}"), body).await,
+                413,
+            );
+        }
     }
 }

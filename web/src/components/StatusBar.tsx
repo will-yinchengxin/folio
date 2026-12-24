@@ -1,9 +1,34 @@
+import { Focus } from 'lucide-react'
 import { useWorkbench } from '../store/workbenchStore'
 import type { Tab } from '../types/ui'
+
+const connections = { online: '已连接', connecting: '连接中', reconnecting: '正在重连', offline: '离线' } as const
+
 export function StatusBar({ tab, stats }: { tab: Tab | undefined; stats: { words: number; minutes: number } }) {
   const connection = useWorkbench(state => state.connection)
   const types = useWorkbench(state => state.docTypes)
+  const view = useWorkbench(state => state.view)
+  const zenMode = useWorkbench(state => state.zenMode)
+  const toggleZenMode = useWorkbench(state => state.toggleZenMode)
+  const cursor = useWorkbench(state => tab && state.cursorByDocId[tab.id]) ?? tab?.cursor
   const doc = tab?.document?.doc
-  const label = tab?.saving ? '正在保存' : tab?.externalChanged ? '外部变更' : tab?.dirty ? '草稿未保存' : connection !== 'online' ? ({ connecting: '连接中', reconnecting: '正在重连', offline: '离线' } as const)[connection] : '已同步'
-  return <footer className="status-bar" aria-label="工作台状态"><span className="status-indicator"><i />{label}</span>{doc && <div className="status-group"><span>{stats.words} 字词</span><span>{types.find(type => type.kind === doc.kind)?.label ?? doc.kind}</span></div>}</footer>
+  const sync = tab?.saving ? '正在保存' : tab?.externalChanged ? '外部变更' : tab?.dirty ? '草稿未保存' :
+    connection === 'online' ? '已同步' : null
+  return <footer className="status-bar" aria-label="工作台状态" inert={zenMode} aria-hidden={zenMode || undefined}>
+    <div className="status-group status-start">
+      <span className="status-indicator" data-online={connection === 'online'}><i />{connections[connection]}</span>
+      {sync && <span className="sync-status">{sync}</span>}
+    </div>
+    {doc && tab && <div className="status-group status-details">
+      <span className="document-stats">{stats.words} 字词</span>
+      <span title="预计阅读时长">约 {stats.minutes} 分钟</span>
+      {view !== 'read' && cursor && <span className="cursor-status">行 {cursor.line}, 列 {cursor.column}</span>}
+      <span className="document-kind">{types.find(type => type.kind === doc.kind)?.label ?? doc.kind}</span>
+    </div>}
+    <button type="button" className="icon-button status-button" aria-label="专注模式" aria-pressed={zenMode}
+      title="切换专注模式 · ⌘⇧F" onClick={() => {
+        toggleZenMode()
+        document.getElementById('folio-zen-toggle')?.focus()
+      }}><Focus /></button>
+  </footer>
 }

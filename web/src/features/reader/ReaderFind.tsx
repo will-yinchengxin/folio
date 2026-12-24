@@ -10,7 +10,7 @@ export function ReaderFind({ article, html }: { article: HTMLElement | null; htm
   useEffect(() => {
     function search(e: KeyboardEvent) {
       if (e.defaultPrevented || document.querySelector('[role=dialog]')) return
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'f') {
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'f') {
         e.preventDefault()
         setOpen(true)
         input.current?.select()

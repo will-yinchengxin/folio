@@ -49,9 +49,16 @@ pub async fn guard(State(s): State<AppState>, req: Request, next: Next) -> ApiRe
         return Err(Error::forbidden("浏览器请求缺少 Origin").into());
     }
     let cors = origin.and_then(|o| HeaderValue::from_str(o).ok());
-    let query_ok = matches!(req.uri().path(), "/api/v1/events" | "/api/v1/assets/raw");
+    let path = req.uri().path();
+    let read = matches!(*req.method(), Method::GET | Method::HEAD);
+    let public = read
+        && (matches!(
+            path,
+            "/" | "/index.html" | "/favicon.png" | "/logo.png" | "/api/v1/health"
+        ) || path.starts_with("/assets/"));
+    let query_ok = read && matches!(path, "/api/v1/events" | "/api/v1/assets/raw" | "/api/asset");
     let preflight = req.method() == Method::OPTIONS;
-    if !preflight && (req.method() == Method::POST || query_ok) {
+    if !preflight && !public {
         let header = single(req.headers(), "x-workspace-token")?;
         let mut token = header.map(str::to_owned);
         if query_ok {
@@ -64,15 +71,10 @@ pub async fn guard(State(s): State<AppState>, req: Request, next: Next) -> ApiRe
                 }
             }
         }
-        if s.token.is_empty()
-            || !bool::from(
-                token
-                    .as_deref()
-                    .unwrap_or("")
-                    .as_bytes()
-                    .ct_eq(s.token.as_bytes()),
-            )
-        {
+        let token = token
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| Error::unauthorized("缺少访问令牌"))?;
+        if s.token.is_empty() || !bool::from(token.as_bytes().ct_eq(s.token.as_bytes())) {
             return Err(Error::forbidden("访问令牌无效").into());
         }
     }
@@ -82,10 +84,6 @@ pub async fn guard(State(s): State<AppState>, req: Request, next: Next) -> ApiRe
         next.run(req).await
     };
     let h = response.headers_mut();
-    h.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    h.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    h.insert(REFERRER_POLICY, HeaderValue::from_static("strict-origin"));
-    h.insert(CONTENT_SECURITY_POLICY,HeaderValue::from_static("default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'"));
     if let Some(origin) = cors {
         h.insert(ACCESS_CONTROL_ALLOW_ORIGIN, origin);
         h.insert(VARY, HeaderValue::from_static("Origin"));
@@ -99,4 +97,14 @@ pub async fn guard(State(s): State<AppState>, req: Request, next: Next) -> ApiRe
         );
     }
     Ok(response)
+}
+
+pub async fn security_headers(mut response: Response) -> Response {
+    let h = response.headers_mut();
+    h.insert(X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    h.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    h.insert(REFERRER_POLICY, HeaderValue::from_static("strict-origin"));
+    h.insert(CONTENT_SECURITY_POLICY,HeaderValue::from_static("default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'"));
+    response
 }

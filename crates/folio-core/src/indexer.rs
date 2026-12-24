@@ -1,4 +1,5 @@
 use crate::{
+    FolioError as Error, Result,
     assets::{self, AssetRef},
     fileio,
     metadata::{self, Metadata},
@@ -95,6 +96,67 @@ fn update_set(set: &mut BTreeSet<String>, id: &str, add: bool) {
         set.remove(id);
     }
 }
+
+// Destructive operations cannot rely on the best-effort, debounced index.
+// Walk the entire allowed tree (no index depth limit), without following links.
+pub(crate) fn scan_asset_documents(
+    start: &Path,
+    root: Option<&Root>,
+    mut collect: impl FnMut(&Path, &str, String),
+) -> Result<()> {
+    let walk = WalkDir::new(start)
+        .follow_root_links(false)
+        .into_iter()
+        .filter_entry(|e| {
+            root.is_none_or(|r| {
+                e.depth() == 0
+                    || e.file_name()
+                        .to_str()
+                        .is_none_or(|name| security::allowed(name, r.repository && e.depth() == 1))
+            })
+        });
+    for entry in walk {
+        let entry = entry.map_err(|e| Error::conflict(format!("无法遍历图片引用目录：{e}")))?;
+        if entry.depth() == 0
+            && (entry.file_type().is_symlink() || (root.is_some() && !entry.file_type().is_dir()))
+        {
+            return Err(Error::conflict("图片引用扫描路径已变更"));
+        }
+        let name = entry
+            .file_name()
+            .to_str()
+            .ok_or_else(|| Error::conflict("无法解码图片引用路径"))?;
+        if !entry.file_type().is_file() || registry::lookup(name).is_none() {
+            continue;
+        }
+        let text = fileio::read(entry.path(), fileio::MAX_BYTES)
+            .and_then(|raw| fileio::decode(&raw))
+            .map_err(|e| Error::conflict(format!("无法核实「{name}」中的图片引用：{e}")))?;
+        for asset in assets::extract_asset_ids(&text) {
+            collect(entry.path(), name, asset);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn collect_strict_asset_references(
+    roots: &[Root],
+) -> Result<BTreeMap<String, Vec<AssetRef>>> {
+    let mut refs = BTreeMap::<String, Vec<AssetRef>>::new();
+    for root in roots {
+        scan_asset_documents(&root.path, Some(root), |path, name, asset| {
+            let rel = path.strip_prefix(&root.path).unwrap().to_string_lossy();
+            refs.entry(asset).or_default().push(AssetRef {
+                doc_id: format!("{}:{rel}", root.id),
+                name: name.into(),
+                root_name: root.name.clone(),
+                rel_path: rel.into_owned(),
+            });
+        })?;
+    }
+    Ok(refs)
+}
+
 impl WorkspaceIndex {
     fn edges(&mut self, id: &str, e: &Entry, add: bool) {
         for tag in &e.metadata.tags {

@@ -6,6 +6,7 @@ use crate::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::Local;
+use parking_lot::{MappedRwLockWriteGuard, RwLock, RwLockWriteGuard};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -73,9 +74,7 @@ pub fn is_valid_asset_id(id: &str) -> bool {
         return false;
     };
     stem.len() == 16
-        && stem
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && stem.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
         && matches!(ext, "png" | "jpg" | "jpeg" | "gif" | "webp")
 }
 
@@ -129,12 +128,14 @@ pub fn image_dimensions(mime: &str, bytes: &[u8]) -> Option<(u32, u32)> {
             }
             match &bytes[12..16] {
                 b"VP8X" if bytes.len() >= 30 => {
-                    let w = 1 + (bytes[24] as u32
-                        | ((bytes[25] as u32) << 8)
-                        | ((bytes[26] as u32) << 16));
-                    let h = 1 + (bytes[27] as u32
-                        | ((bytes[28] as u32) << 8)
-                        | ((bytes[29] as u32) << 16));
+                    let w = 1
+                        + (bytes[24] as u32
+                            | ((bytes[25] as u32) << 8)
+                            | ((bytes[26] as u32) << 16));
+                    let h = 1
+                        + (bytes[27] as u32
+                            | ((bytes[28] as u32) << 8)
+                            | ((bytes[29] as u32) << 16));
                     Some((w, h))
                 }
                 b"VP8L" if bytes.len() >= 25 && bytes[20] == 0x2f => {
@@ -216,23 +217,59 @@ fn sanitize_original_name(name: &str) -> String {
     }
 }
 
-pub struct AssetStore(pub PathBuf);
+#[derive(Default)]
+pub(crate) struct AssetReferences {
+    pub live: BTreeMap<String, Vec<AssetRef>>,
+    pub trash: BTreeMap<String, usize>,
+    pub snapshots: BTreeSet<String>,
+    pub offline_roots: bool,
+}
+
+impl AssetReferences {
+    fn contains(&self, id: &str) -> bool {
+        self.live.contains_key(id) || self.trash.contains_key(id) || self.snapshots.contains(id)
+    }
+}
+
+pub struct AssetStore {
+    base: PathBuf,
+    // Always acquired after the service lock, never the other way around.
+    index: RwLock<Option<AssetIndex>>,
+}
 
 impl AssetStore {
+    pub fn new(base: PathBuf) -> Self {
+        Self {
+            base,
+            index: RwLock::new(None),
+        }
+    }
+
+    // Reconcile external changes for explicit listings and mutations. Keep the
+    // same guard through each file operation and the final atomic publication.
+    fn sync(&self) -> Result<MappedRwLockWriteGuard<'_, AssetIndex>> {
+        let mut guard = self.index.write();
+        *guard = None;
+        *guard = Some(self.load_synced()?);
+        Ok(RwLockWriteGuard::map(guard, |cache| {
+            cache.as_mut().unwrap()
+        }))
+    }
+
     fn assets_dir(&self) -> Result<PathBuf> {
-        security::resolve(&self.0, ASSETS_DIR, false)
+        security::resolve(&self.base, ASSETS_DIR, false)
     }
 
     fn trash_dir(&self) -> Result<PathBuf> {
-        security::resolve(&self.0, ASSET_TRASH_DIR, false)
+        security::resolve(&self.base, ASSET_TRASH_DIR, false)
     }
 
     fn index_path(&self) -> Result<PathBuf> {
-        security::resolve(&self.0, INDEX_FILE, false)
+        security::resolve(&self.base, INDEX_FILE, false)
     }
 
     fn persist(&self, index: &AssetIndex) -> Result<()> {
-        security::ensure_dir(&self.0, ASSETS_DIR)?;
+        security::ensure_dir(&self.base, ASSETS_DIR)?;
         let path = self.index_path()?;
         let raw = serde_json::to_vec_pretty(index)?;
         if raw.len() > MAX_BYTES {
@@ -242,14 +279,14 @@ impl AssetStore {
     }
 
     fn active_file_path(&self, rel_path: &str) -> Result<PathBuf> {
-        security::resolve(&self.0, &format!("{ASSETS_DIR}/{rel_path}"), false)
+        security::resolve(&self.base, &format!("{ASSETS_DIR}/{rel_path}"), false)
     }
 
     fn trash_file_path(&self, id: &str) -> Result<PathBuf> {
         if !is_valid_asset_id(id) {
             return Err(Error::invalid("图片 ID 无效"));
         }
-        security::resolve(&self.0, &format!("{ASSET_TRASH_DIR}/{id}"), false)
+        security::resolve(&self.base, &format!("{ASSET_TRASH_DIR}/{id}"), false)
     }
 
     fn load_synced(&self) -> Result<AssetIndex> {
@@ -293,7 +330,8 @@ impl AssetStore {
                         continue;
                     };
                     if is_valid_asset_id(&id) {
-                        discovered_active.insert(id.clone(), (format!("{bucket}/{id}"), child.path()));
+                        discovered_active
+                            .insert(id.clone(), (format!("{bucket}/{id}"), child.path()));
                     }
                 }
             }
@@ -302,9 +340,10 @@ impl AssetStore {
         let mut discovered_trash: BTreeMap<String, PathBuf> = BTreeMap::new();
         let trash_dir = self.trash_dir()?;
         if trash_dir.try_exists()? && trash_dir.symlink_metadata()?.is_dir() {
-            for entry in fs::read_dir(&trash_dir)? {
-                let entry = entry?;
-                if !entry.file_type()?.is_file() {
+            let unreadable = |e| Error::conflict(format!("无法核实图片回收站内容：{e}"));
+            for entry in fs::read_dir(&trash_dir).map_err(unreadable)? {
+                let entry = entry.map_err(unreadable)?;
+                if !entry.file_type().map_err(unreadable)?.is_file() {
                     continue;
                 }
                 let Some(id) = entry.file_name().to_str().map(str::to_owned) else {
@@ -318,9 +357,9 @@ impl AssetStore {
 
         // Remove stale entries no longer on disk.
         let before_len = index.items.len();
-        index
-            .items
-            .retain(|id, _| discovered_active.contains_key(id) || discovered_trash.contains_key(id));
+        index.items.retain(|id, _| {
+            discovered_active.contains_key(id) || discovered_trash.contains_key(id)
+        });
         if index.items.len() != before_len {
             dirty = true;
         }
@@ -425,7 +464,7 @@ impl AssetStore {
         let sha256 = fileio::digest(&raw);
         let id = format!("{}.{ext}", &sha256[..16]);
 
-        let mut index = self.load_synced()?;
+        let mut index = self.sync()?;
         if let Some(existing) = index.items.get(&id).cloned() {
             if existing.sha256 != sha256 {
                 return Err(Error::conflict("图片哈希冲突"));
@@ -440,7 +479,7 @@ impl AssetStore {
                     .map(str::to_owned)
                     .unwrap_or_else(|| Local::now().format("%Y-%m").to_string());
                 let rel_path = format!("{bucket}/{id}");
-                let dir = security::ensure_dir(&self.0, &format!("{ASSETS_DIR}/{bucket}"))?;
+                let dir = security::ensure_dir(&self.base, &format!("{ASSETS_DIR}/{bucket}"))?;
                 fileio::rename_new(&trash_path, &dir.join(&id))?;
                 if let Some(rec) = index.items.get_mut(&id) {
                     rec.rel_path = rel_path;
@@ -467,7 +506,7 @@ impl AssetStore {
         }
 
         let bucket = Local::now().format("%Y-%m").to_string();
-        let dir = security::ensure_dir(&self.0, &format!("{ASSETS_DIR}/{bucket}"))?;
+        let dir = security::ensure_dir(&self.base, &format!("{ASSETS_DIR}/{bucket}"))?;
         let rel_path = format!("{bucket}/{id}");
         fileio::atomic(&dir.join(&id), &raw, Publish::Create)?;
 
@@ -508,18 +547,45 @@ impl AssetStore {
         if !is_valid_asset_id(id) {
             return Err(Error::invalid("图片 ID 无效"));
         }
-        let index = self.load_synced()?;
-        let rec = index
+        let cache = self.index.read();
+        if let Some(rec) = cache.as_ref().and_then(|idx| idx.items.get(id)) {
+            return self.read_record(id, rec, allow_trashed);
+        }
+        drop(cache);
+        // A writer or another cold reader may have populated it while we waited.
+        let mut cache = self.index.write();
+        if !cache.as_ref().is_some_and(|idx| idx.items.contains_key(id)) {
+            *cache = Some(self.load_synced()?);
+        }
+        let rec = cache
+            .as_ref()
+            .unwrap()
             .items
             .get(id)
             .ok_or_else(|| Error::missing("图片不存在"))?;
+        self.read_record(id, rec, allow_trashed)
+    }
+
+    fn read_record(
+        &self,
+        id: &str,
+        rec: &AssetRecord,
+        allow_trashed: bool,
+    ) -> Result<(&'static str, Vec<u8>)> {
+        // Paths were reconciled from exact directory entries. Validate components
+        // locally; fileio::read still rejects symlinks and non-regular files.
         let path = if rec.trashed_at_ms.is_some() {
             if !allow_trashed {
                 return Err(Error::missing("图片已移入回收站"));
             }
-            self.trash_file_path(id)?
+            self.base.join(ASSET_TRASH_DIR).join(id)
         } else {
-            self.active_file_path(&rec.rel_path)?
+            let (bucket, name) = rec
+                .rel_path
+                .split_once('/')
+                .filter(|(bucket, name)| is_valid_bucket(bucket) && *name == id)
+                .ok_or_else(|| Error::invalid("图片路径无效"))?;
+            self.base.join(ASSETS_DIR).join(bucket).join(name)
         };
         let bytes = fileio::read(&path, IMAGE_LIMIT)?;
         let (mime, _) = sniff_mime_and_ext(id, &bytes)?;
@@ -533,32 +599,31 @@ impl AssetStore {
         }))
     }
 
-    pub fn summary(
-        &self,
-        live_refs: &BTreeMap<String, Vec<AssetRef>>,
-        trash_refs: &BTreeMap<String, usize>,
-        offline_roots: bool,
-    ) -> Result<Value> {
-        let index = self.load_synced()?;
-        Ok(build_summary(&index, live_refs, trash_refs, offline_roots))
+    pub(crate) fn summary(&self, refs: &AssetReferences) -> Result<Value> {
+        let cache = self.index.read();
+        if let Some(index) = cache.as_ref() {
+            return Ok(build_summary(index, refs));
+        }
+        drop(cache);
+        let index = self.sync()?;
+        Ok(build_summary(&index, refs))
     }
 
-    pub fn list(
-        &self,
-        live_refs: &BTreeMap<String, Vec<AssetRef>>,
-        trash_refs: &BTreeMap<String, usize>,
-        offline_roots: bool,
-    ) -> Result<Value> {
-        let index = self.load_synced()?;
+    pub(crate) fn list(&self, refs: &AssetReferences) -> Result<Value> {
+        let index = self.sync()?;
         let mut items: Vec<Value> = index
             .items
             .values()
             .map(|rec| {
-                let refs = live_refs.get(&rec.id).cloned().unwrap_or_default();
-                let trash_ref_count = trash_refs.get(&rec.id).copied().unwrap_or(0);
+                let live = refs
+                    .live
+                    .get(&rec.id)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                let trash_ref_count = refs.trash.get(&rec.id).copied().unwrap_or(0);
                 let status = if rec.trashed_at_ms.is_some() {
                     "trashed"
-                } else if !refs.is_empty() {
+                } else if !live.is_empty() || refs.snapshots.contains(&rec.id) {
                     "referenced"
                 } else if trash_ref_count > 0 {
                     "trash_referenced"
@@ -578,7 +643,8 @@ impl AssetStore {
                     "createdAtMs": rec.created_at_ms,
                     "trashedAtMs": rec.trashed_at_ms,
                     "status": status,
-                    "references": refs,
+                    "references": live,
+                    "snapshotReferenced": refs.snapshots.contains(&rec.id),
                     "trashRefCount": trash_ref_count,
                 })
             })
@@ -591,7 +657,7 @@ impl AssetStore {
                     .unwrap_or(0),
             )
         });
-        let summary = build_summary(&index, live_refs, trash_refs, offline_roots);
+        let summary = build_summary(&index, refs);
         Ok(json!({ "items": items, "summary": summary }))
     }
 
@@ -605,7 +671,7 @@ impl AssetStore {
             return Ok(0);
         }
         let src = self.active_file_path(&rec.rel_path)?;
-        security::ensure_dir(&self.0, ASSET_TRASH_DIR)?;
+        security::ensure_dir(&self.base, ASSET_TRASH_DIR)?;
         let dst = self.trash_file_path(id)?;
         fileio::rename_new(&src, &dst)?;
         if let Some(parent) = src.parent() {
@@ -617,10 +683,10 @@ impl AssetStore {
         Ok(rec.size)
     }
 
-    pub fn trash(
+    pub(crate) fn trash(
         &self,
         ids: &[String],
-        live_refs: &BTreeMap<String, Vec<AssetRef>>,
+        refs: &AssetReferences,
         force: bool,
     ) -> Result<(usize, u64)> {
         if ids.is_empty() {
@@ -631,15 +697,15 @@ impl AssetStore {
                 return Err(Error::invalid("图片 ID 无效"));
             }
         }
-        let mut index = self.load_synced()?;
+        let mut index = self.sync()?;
         if !force {
             for id in ids {
-                if let Some(refs) = live_refs.get(id)
-                    && !refs.is_empty()
-                {
+                if refs.contains(id) {
                     return Err(Error {
-                        details: json!({ "assetId": id, "references": refs }),
-                        ..Error::conflict("图片仍被文档引用，移入回收站会导致文档中的图片无法显示")
+                        details: json!({ "assetId": id, "references": refs.live.get(id), "snapshotReferenced": refs.snapshots.contains(id) }),
+                        ..Error::conflict(
+                            "图片仍被文档或历史快照引用，移入回收站会导致图片无法显示",
+                        )
                     });
                 }
             }
@@ -669,7 +735,7 @@ impl AssetStore {
                 return Err(Error::invalid("图片 ID 无效"));
             }
         }
-        let mut index = self.load_synced()?;
+        let mut index = self.sync()?;
         let mut count = 0usize;
         for id in ids {
             let Some(rec) = index.items.get(id).cloned() else {
@@ -687,7 +753,7 @@ impl AssetStore {
                 .map(str::to_owned)
                 .unwrap_or_else(|| Local::now().format("%Y-%m").to_string());
             let rel_path = format!("{bucket}/{id}");
-            let dir = security::ensure_dir(&self.0, &format!("{ASSETS_DIR}/{bucket}"))?;
+            let dir = security::ensure_dir(&self.base, &format!("{ASSETS_DIR}/{bucket}"))?;
             fileio::rename_new(&src, &dir.join(id))?;
             if let Some(entry) = index.items.get_mut(id) {
                 entry.rel_path = rel_path;
@@ -701,139 +767,105 @@ impl AssetStore {
         Ok(count)
     }
 
-    pub fn delete(&self, ids: &[String]) -> Result<(usize, u64)> {
+    pub(crate) fn delete(&self, ids: &[String], refs: &AssetReferences) -> Result<(usize, u64)> {
         if ids.is_empty() {
             return Err(Error::invalid("请选择要彻底删除的图片"));
         }
+        let mut index = self.sync()?;
+        self.purge(&mut index, ids, refs)
+    }
+
+    fn purge(
+        &self,
+        index: &mut AssetIndex,
+        ids: &[String],
+        refs: &AssetReferences,
+    ) -> Result<(usize, u64)> {
+        // Validate the entire selection before unlinking even the first file.
+        let mut paths = BTreeMap::new();
         for id in ids {
-            if !is_valid_asset_id(id) {
-                return Err(Error::invalid("图片 ID 无效"));
-            }
-        }
-        let mut index = self.load_synced()?;
-        let mut count = 0usize;
-        let mut freed = 0u64;
-        for id in ids {
-            let Some(rec) = index.items.get(id).cloned() else {
-                return Err(Error::missing("图片不存在"));
-            };
+            let path = self.trash_file_path(id)?;
+            let rec = index
+                .items
+                .get(id)
+                .ok_or_else(|| Error::missing("图片不存在"))?;
             if rec.trashed_at_ms.is_none() {
                 return Err(Error::conflict("请先将图片移入图片回收站后再彻底删除"));
             }
-            let path = self.trash_file_path(id)?;
-            if path.try_exists()? {
-                fs::remove_file(&path)?;
+            if refs.contains(id) {
+                return Err(Error {
+                    details: json!({"assetId":id}),
+                    ..Error::conflict(format!(
+                        "图片 {id} 仍被活动文档、回收站文档或历史快照引用，已取消删除"
+                    ))
+                });
             }
-            index.items.remove(id);
-            freed += rec.size;
-            count += 1;
+            paths.insert(id, path);
+        }
+        let count = paths.len();
+        let mut freed = 0;
+        for (id, path) in paths {
+            fs::remove_file(path)?;
+            freed += index.items.remove(id).unwrap().size;
         }
         if count > 0 {
-            self.persist(&index)?;
+            self.persist(index)?;
         }
         Ok((count, freed))
     }
 
-    pub fn cleanup(
+    pub(crate) fn cleanup(
         &self,
         mode: &str,
         exclude_ids: &BTreeSet<String>,
-        live_refs: &BTreeMap<String, Vec<AssetRef>>,
-        trash_refs: &BTreeMap<String, usize>,
+        refs: &AssetReferences,
     ) -> Result<(usize, u64)> {
-        let mut index = self.load_synced()?;
         match mode {
-            "trash_unreferenced" => {
-                let targets: Vec<String> = index
-                    .items
-                    .values()
-                    .filter(|rec| {
-                        rec.trashed_at_ms.is_none()
-                            && !exclude_ids.contains(&rec.id)
-                            && !live_refs.contains_key(&rec.id)
-                            && !trash_refs.contains_key(&rec.id)
-                    })
-                    .map(|rec| rec.id.clone())
-                    .collect();
-                let mut count = 0usize;
-                let mut bytes = 0u64;
-                for id in targets {
-                    bytes += self.move_to_trash(&mut index, &id)?;
-                    count += 1;
-                }
-                if count > 0 {
-                    self.persist(&index)?;
-                }
-                Ok((count, bytes))
-            }
+            "trash_unreferenced" => self.recycle_orphans(refs, |id| !exclude_ids.contains(id)),
             "empty_trash" => {
-                let targets: Vec<String> = index
+                let mut index = self.sync()?;
+                let targets: Vec<_> = index
                     .items
                     .values()
-                    .filter(|rec| rec.trashed_at_ms.is_some())
+                    .filter(|rec| rec.trashed_at_ms.is_some() && !exclude_ids.contains(&rec.id))
                     .map(|rec| rec.id.clone())
                     .collect();
-                let mut count = 0usize;
-                let mut freed = 0u64;
-                for id in targets {
-                    if let Some(rec) = index.items.remove(&id) {
-                        let path = self.trash_file_path(&id)?;
-                        if path.try_exists()? {
-                            fs::remove_file(&path)?;
-                        }
-                        freed += rec.size;
-                        count += 1;
-                    }
-                }
-                if count > 0 {
-                    self.persist(&index)?;
-                }
-                Ok((count, freed))
+                self.purge(&mut index, &targets, refs)
             }
             _ => Err(Error::invalid("无效的图片清理模式")),
         }
     }
 
-    pub fn recycle_orphans(
+    pub(crate) fn recycle_orphans(
         &self,
-        candidates: &BTreeSet<String>,
-        live_refs: &BTreeMap<String, Vec<AssetRef>>,
-        trash_refs: &BTreeMap<String, usize>,
-    ) -> Result<usize> {
-        if candidates.is_empty() {
-            return Ok(0);
-        }
-        let mut index = self.load_synced()?;
-        let targets: Vec<String> = candidates
-            .iter()
-            .filter(|id| {
-                index
-                    .items
-                    .get(*id)
-                    .is_some_and(|rec| rec.trashed_at_ms.is_none())
-                    && !live_refs.contains_key(*id)
-                    && !trash_refs.contains_key(*id)
+        refs: &AssetReferences,
+        selected: impl Fn(&str) -> bool,
+    ) -> Result<(usize, u64)> {
+        let mut index = self.sync()?;
+        let targets: Vec<_> = index
+            .items
+            .values()
+            .filter(|rec| {
+                rec.trashed_at_ms.is_none() && selected(&rec.id) && !refs.contains(&rec.id)
             })
-            .cloned()
+            .map(|rec| rec.id.clone())
             .collect();
-        let mut count = 0usize;
-        for id in targets {
-            self.move_to_trash(&mut index, &id)?;
-            count += 1;
+        let mut bytes = 0;
+        for id in &targets {
+            bytes += self.move_to_trash(&mut index, id)?;
         }
-        if count > 0 {
+        if !targets.is_empty() {
             self.persist(&index)?;
         }
-        Ok(count)
+        Ok((targets.len(), bytes))
     }
 }
 
-fn build_summary(
-    index: &AssetIndex,
-    live_refs: &BTreeMap<String, Vec<AssetRef>>,
-    trash_refs: &BTreeMap<String, usize>,
-    offline_roots: bool,
-) -> Value {
+pub(crate) fn empty_summary() -> Value {
+    build_summary(&AssetIndex::default(), &AssetReferences::default())
+}
+
+fn build_summary(index: &AssetIndex, refs: &AssetReferences) -> Value {
     let mut total_count = 0usize;
     let mut total_bytes = 0u64;
     let mut saved_bytes = 0u64;
@@ -850,9 +882,9 @@ fn build_summary(
         if rec.trashed_at_ms.is_some() {
             trashed_count += 1;
             trashed_bytes += rec.size;
-        } else if live_refs.contains_key(&rec.id) {
+        } else if refs.live.contains_key(&rec.id) || refs.snapshots.contains(&rec.id) {
             referenced_count += 1;
-        } else if !trash_refs.contains_key(&rec.id) {
+        } else if !refs.trash.contains_key(&rec.id) {
             unreferenced_count += 1;
             unreferenced_bytes += rec.size;
         }
@@ -867,6 +899,6 @@ fn build_summary(
         "unreferencedBytes": unreferenced_bytes,
         "trashedCount": trashed_count,
         "trashedBytes": trashed_bytes,
-        "offlineRoots": offline_roots,
+        "offlineRoots": refs.offline_roots,
     })
 }

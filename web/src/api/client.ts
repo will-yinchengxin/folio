@@ -76,7 +76,7 @@ export function createClient(runtime: Runtime, request: typeof fetch = globalThi
     health: (signal?: AbortSignal) => send(endpoint('health'), { signal }) as Promise<Health>,
     assetUrl: (docId: string, path: string) => queryUrl('assets/raw', { docId, path }),
     assetRawUrl: (assetId: string, trashed = false) =>
-      queryUrl('assets/raw', trashed ? { assetId, trashed: '1' } : { assetId }),
+      queryUrl('assets/raw', trashed ? { assetId, trashed: 'true' } : { assetId }),
     rawAsset: (docId: string, path: string, signal?: AbortSignal) =>
       send(queryUrl('assets/raw', { docId, path }), { signal }, true) as Promise<Blob>,
     eventsUrl: () => queryUrl('events'),

@@ -1,8 +1,7 @@
 use crate::{
     FolioError as Error, Result,
-    assets,
     fileio::{self, MAX_BYTES, Publish},
-    history, registry, security,
+    history, indexer, security,
     storage::{self, inventory},
     workspace::{Changes, WorkspaceConfig, WorkspacePaths},
 };
@@ -229,21 +228,34 @@ impl TrashStore {
             history: None,
         })
     }
-    pub fn list(&self) -> Result<Vec<TrashItem>> {
+    fn payloads(&self, strict: bool) -> Result<Vec<(String, PathBuf)>> {
         let dir = self.dir()?;
-        let mut items = vec![];
+        let mut payloads = vec![];
         if dir.try_exists()? {
             for e in fs::read_dir(dir)? {
                 let entry = e?;
                 let Some(id) = entry.file_name().to_str().map(str::to_owned) else {
+                    if strict {
+                        return Err(Error::conflict("无法解码回收站条目路径"));
+                    }
                     continue;
                 };
                 if !id.starts_with('.')
                     && !id.ends_with(".meta.json")
                     && !entry.file_type()?.is_symlink()
                 {
-                    items.push(self.item(&id)?);
+                    payloads.push((id, entry.path()));
                 }
+            }
+        }
+        Ok(payloads)
+    }
+    pub fn list(&self) -> Result<Vec<TrashItem>> {
+        let mut items = vec![];
+        for (id, _) in self.payloads(false)? {
+            match self.item(&id) {
+                Ok(item) => items.push(item),
+                Err(e) => eprintln!("跳过无法读取的回收站条目 {id:?}：{e}"),
             }
         }
         items.sort_by_key(|i| std::cmp::Reverse(i.deleted_at_ms));
@@ -411,33 +423,20 @@ impl TrashStore {
     }
     pub fn item_asset_references(&self, id: &str) -> Result<BTreeSet<String>> {
         let (payload, _) = self.paths(id)?;
+        Self::payload_asset_references(&payload)
+    }
+    fn payload_asset_references(payload: &Path) -> Result<BTreeSet<String>> {
         let mut ids = BTreeSet::new();
-        if !payload.try_exists()? {
-            return Ok(ids);
-        }
-        for entry in WalkDir::new(&payload).follow_root_links(false) {
-            let entry = entry.map_err(|e| Error::io(e.to_string()))?;
-            if !entry.file_type().is_file() {
-                continue;
-            }
-            let Some(name) = entry.file_name().to_str() else {
-                continue;
-            };
-            if registry::lookup(name).is_none() {
-                continue;
-            }
-            if let Ok(raw) = fileio::read(entry.path(), MAX_BYTES)
-                && let Ok(text) = fileio::decode(&raw)
-            {
-                ids.extend(assets::extract_asset_ids(&text));
-            }
-        }
+        indexer::scan_asset_documents(payload, None, |_, _, asset| {
+            ids.insert(asset);
+        })?;
         Ok(ids)
     }
     pub fn asset_references(&self) -> Result<BTreeMap<String, usize>> {
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-        for item in self.list()? {
-            for asset_id in self.item_asset_references(&item.id)? {
+        // Even an item with a corrupt sidecar can still own images.
+        for (_, path) in self.payloads(true)? {
+            for asset_id in Self::payload_asset_references(&path)? {
                 *counts.entry(asset_id).or_default() += 1;
             }
         }

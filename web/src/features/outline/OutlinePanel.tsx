@@ -1,4 +1,4 @@
-import { ArrowDown, ArrowUp, GripVertical, RotateCcw, Star } from 'lucide-react'
+import { ArrowDown, ArrowUp, ChevronRight, GripVertical, RotateCcw, Star } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState, type PointerEvent } from 'react'
 import { useWorkbench, useWorkbenchStore } from '../../store/workbenchStore'
 import type { Tab } from '../../types/ui'
@@ -20,11 +20,24 @@ export function OutlinePanel({ tab, sections, current }: { tab: Tab; sections: S
   const line = useWorkbench(state => state.visibleLine)
   const changing = useWorkbench(state => state.changingTree)
   const [starred, setStarred] = useState(false)
+  const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set())
   const drag = useRef<Drag | null>(null)
   const [moving, setMoving] = useState<number | null>(null)
   const [over, setOver] = useState<Insertion | null>(null)
   const activeRef = useRef<HTMLButtonElement>(null)
-  const active = sections.reduce((last, s, i) => s.line <= line ? i : last, -1)
+  const { parents, hidden } = useMemo(() => {
+    const parents = new Set<number>()
+    const hidden = new Set<number>()
+    sections.forEach((section, index) => {
+      const parent = section.parent
+      if (parent === null) return
+      parents.add(parent)
+      if (!starred && (hidden.has(parent) || collapsed.has(sections[parent].key))) hidden.add(index)
+    })
+    return { parents, hidden }
+  }, [sections, starred, collapsed])
+  let active = sections.reduce((last, s, i) => s.line <= line ? i : last, -1)
+  while (hidden.has(active)) active = sections[active].parent ?? -1
   useEffect(() => { activeRef.current?.scrollIntoView?.({ block: 'nearest' }) }, [active])
   const { doc, docPrefs } = tab.document!
   const prefs = tab.pendingOrder ?? docPrefs
@@ -104,13 +117,19 @@ export function OutlinePanel({ tab, sections, current }: { tab: Tab; sections: S
     <div className="outline-tools toolbar">
       <button type="button" className="text-button" aria-pressed={starred} onClick={() => setStarred(!starred)}>
         <Star /> 仅收藏 · {stars.length}</button>
+      {!starred && parents.size > 0 && <>
+        <button type="button" className="text-button" disabled={[...parents].every(i => collapsed.has(sections[i].key))}
+          onClick={() => setCollapsed(new Set([...parents].map(i => sections[i].key)))}>全部折叠</button>
+        <button type="button" className="text-button" disabled={![...parents].some(i => collapsed.has(sections[i].key))}
+          onClick={() => setCollapsed(new Set())}>全部展开</button>
+      </>}
       {canMove && !!keys(prefs.originalOrder).length && <button type="button" disabled={locked} className="text-button"
         onClick={() => void reorder()}><RotateCcw /> 恢复原序</button>}
     </div>
     <ul className="outline-list">
       {sections.map((s, i) => {
         const marked = stars.includes(s.key)
-        if (starred && !marked) return null
+        if ((starred && !marked) || hidden.has(i)) return null
         const { group, position } = groups[i]
         const movable = canMove && group.length > 1
         const up = group[position - 1], down = group[position + 1]
@@ -125,6 +144,14 @@ export function OutlinePanel({ tab, sections, current }: { tab: Tab; sections: S
           {movable && <span className="drag-handle" aria-disabled={locked} title="拖动章节或按 ⌥↑ / ⌥↓"
             onPointerDown={e => pointerDown(e, i)} onPointerMove={pointerMove} onPointerUp={pointerUp}
             onPointerCancel={cancel} onLostPointerCapture={cancel}><GripVertical /></span>}
+          {!starred && parents.has(i) && <button type="button" className="icon-button outline-toggle"
+            aria-label={(collapsed.has(s.key) ? '展开 ' : '折叠 ') + s.text} aria-expanded={!collapsed.has(s.key)}
+            onClick={() => setCollapsed(previous => {
+              const next = new Set(previous)
+              if (next.has(s.key)) next.delete(s.key)
+              else next.add(s.key)
+              return next
+            })}><ChevronRight /></button>}
           <button type="button" className="outline-link" ref={i === active ? activeRef : null}
             aria-current={i === active ? 'location' : undefined} title={s.text}
             style={{ paddingInlineStart: 4 + (s.level - 1) * 10 }}

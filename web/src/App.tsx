@@ -1,9 +1,11 @@
-import { memo, useState, useEffect, useMemo } from 'react'
+import { memo, useState, useEffect, useLayoutEffect, useMemo, useRef } from 'react'
 import type { CSSProperties } from 'react'
 import { ActivityRail } from './components/ActivityRail'
-import { BreadcrumbBar } from './components/BreadcrumbBar'
+import { BreadcrumbBar, DraftBanners } from './components/BreadcrumbBar'
 import { CommandPalette } from './components/CommandPalette'
-import { ConfirmDialogs, PreferencesDialog, Toast } from './components/ConfirmDialogs'
+import { ConfirmDialogs, Toast } from './components/ConfirmDialogs'
+import { PreferencesDialog } from './components/PreferencesDialog'
+import { ShortcutsModal } from './components/ShortcutsModal'
 import { ConflictModal } from './features/diff/ConflictModal'
 import { HistoryModal } from './features/diff/HistoryModal'
 import { InspectorPanel } from './components/InspectorPanel'
@@ -14,10 +16,14 @@ import { StatusBar } from './components/StatusBar'
 import { TabBar } from './components/TabBar'
 import { parentPath, useWorkbench, useWorkbenchStore } from './store/workbenchStore'
 import type { TreeTarget } from './types/ui'
+import { parseOutline } from './features/outline/outlineParser'
 import { documentStats, renderDocument } from './utils/document'
 import { installShortcuts } from './utils/shortcuts'
+import { fitPanelWidth, useViewportWidth } from './utils/panelLayout'
 
 const StableSidebar = memo(Sidebar)
+// Avoid a full Unicode word scan per key on large documents. Reuse the 120 ms preview delay.
+const liveStatsLimit = 50_000
 
 export function App() {
   const store = useWorkbenchStore()
@@ -25,7 +31,16 @@ export function App() {
   const ready = useWorkbench(state => state.ready)
   const startupError = useWorkbench(state => state.startupError)
   const compactPanel = useWorkbench(state => state.compactPanel)
+  const zenMode = useWorkbench(state => state.zenMode)
+  const closeCompactPanel = useWorkbench(state => state.closeCompactPanel)
+  const viewport = useViewportWidth()
+  const compact = viewport <= 760
+  const drawer = compact && !zenMode ? compactPanel : null
+  const shell = useRef<HTMLDivElement>(null)
+  const drawerTrigger = useRef<HTMLElement | null>(null)
+  const openedDrawer = useRef<typeof drawer>(null)
   const prefs = useWorkbench(state => state.prefs)
+  const font = useWorkbench(state => state.uiPrefs.font)
   const modal = useWorkbench(state => state.modal)
   const roots = useWorkbench(state => state.roots)
   const tab = useWorkbench(state => state.tabs.find(item => item.id === state.activeDocId))
@@ -34,20 +49,43 @@ export function App() {
   const setModal = useWorkbench(state => state.setModal)
   const doc = tab?.document?.doc
   const text = tab?.text ?? ''
-  const source = useMemo(() => ({ id: doc?.docId, text, kind: doc?.kind, ext: doc?.ext, readOnly: doc?.readOnly }),
-    [doc?.docId, text, doc?.kind, doc?.ext, doc?.readOnly])
+  const source = useMemo(() => ({ id: doc?.docId, view, text, kind: doc?.kind, ext: doc?.ext, readOnly: doc?.readOnly }),
+    [doc?.docId, view, text, doc?.kind, doc?.ext, doc?.readOnly])
   const [deferred, setDeferred] = useState(source)
   useEffect(() => {
-    if (source.id !== deferred.id || view === 'read' || !tab?.dirty || tab.saving) { setDeferred(source); return }
+    if (source.id !== deferred.id || view !== deferred.view || view === 'read' || !tab?.dirty || tab.saving) { setDeferred(source); return }
     const timer = setTimeout(() => setDeferred(source), 120)
     return () => clearTimeout(timer)
-  }, [source, deferred.id, view, tab?.dirty, tab?.saving])
-  const preview = deferred.id === source.id && view !== 'read' && tab?.dirty && !tab.saving && deferred.readOnly === source.readOnly ? deferred : source
-  const content = useMemo(() => renderDocument(preview.text, preview.kind ?? 'markdown', {
+  }, [source, deferred.id, deferred.view, view, tab?.dirty, tab?.saving])
+  const preview = deferred.id === source.id && deferred.view === view && view !== 'read' && tab?.dirty && !tab.saving && deferred.readOnly === source.readOnly ? deferred : source
+  const outlineVisible = prefs.inspectorTab === 'outline' && !zenMode && (compact ? drawer === 'inspector' : prefs.outlineOpen)
+  const content = useMemo(() => view === 'edit' ? null : renderDocument(preview.text, preview.kind ?? 'markdown', {
     interactive: true, ext: preview.ext, readOnly: preview.readOnly,
     assetUrl: preview.id ? path => store.getState().assetUrl(preview.id!, path) : undefined,
-  }), [preview, store])
+  }), [preview, store, view])
+  const headings = useMemo(() => content?.headings ?? (outlineVisible && preview.kind
+    ? parseOutline(preview.text, preview.kind, preview.ext) : []), [content, outlineVisible, preview])
   const stats = useMemo(() => documentStats(preview.text), [preview.text])
+  const liveStats = useMemo(() => text === preview.text || text.length > liveStatsLimit ? stats : documentStats(text), [text, preview.text, stats])
+  useLayoutEffect(() => {
+    const previous = openedDrawer.current
+    openedDrawer.current = drawer
+    if (drawer) {
+      if (!previous) drawerTrigger.current ??= document.activeElement instanceof HTMLElement ? document.activeElement : null
+      shell.current?.querySelector<HTMLElement>(`.${drawer} [data-drawer-close]`)?.focus()
+    } else if (previous && !zenMode) {
+      const trigger = drawerTrigger.current
+      drawerTrigger.current = null
+      if (trigger?.isConnected && trigger !== document.body) trigger.focus()
+      else shell.current?.querySelector<HTMLElement>(previous === 'sidebar' ? '.rail-button' : '.inspector-toggle')?.focus()
+    }
+  }, [drawer, zenMode])
+  useLayoutEffect(() => {
+    if (zenMode && (document.activeElement === document.body ||
+      document.activeElement?.closest('.rail, .sidebar, .inspector, .status-bar'))) {
+      shell.current?.querySelector<HTMLElement>('#folio-zen-toggle')?.focus()
+    }
+  }, [zenMode])
   const writable = roots.find(root => root.exists && !root.readOnly && root.id === doc?.rootId) ??
     roots.find(root => root.exists && !root.readOnly)
   const newTarget = useMemo<TreeTarget | null>(() => writable ? {
@@ -67,15 +105,26 @@ export function App() {
   }, [prefs.theme, tauri])
 
   const close = () => { if (store.getState().modal === modal) setModal(null) }
-  return <div className="workbench" data-compact-panel={compactPanel ?? undefined} data-sidebar={prefs.sidebarClosed ? 'closed' : 'open'}
-    data-inspector={prefs.outlineOpen ? 'open' : 'closed'} data-font-size={prefs.fontSize} data-content-width={prefs.contentWidth}
-    style={{ '--sidebar-width': `${prefs.sidebarWidth}px`, '--inspector-width': `${prefs.inspectorWidth}px` } as CSSProperties}>
+  return <div className="workbench" ref={shell} data-zen={zenMode || undefined}
+    data-compact-panel={compact ? compactPanel ?? undefined : undefined} data-sidebar={prefs.sidebarClosed ? 'closed' : 'open'}
+    onClickCapture={event => {
+      if (!compact || !(event.target instanceof Element)) return
+      const trigger = event.target.closest<HTMLElement>('[data-drawer-trigger]')
+      if (trigger && trigger.dataset.drawerTrigger !== drawer) drawerTrigger.current = trigger
+    }}
+    data-inspector={prefs.outlineOpen ? 'open' : 'closed'} data-font={font} data-font-size={prefs.fontSize} data-content-width={prefs.contentWidth}
+    style={{
+      '--sidebar-width': `${fitPanelWidth('sidebar', prefs.sidebarWidth, viewport)}px`,
+      '--inspector-width': `${fitPanelWidth('inspector', prefs.inspectorWidth, viewport)}px`,
+    } as CSSProperties}>
     <div className="window-overlay" data-tauri-drag-region />
     <ActivityRail />
-    <StableSidebar newTarget={newTarget} />
+    <StableSidebar newTarget={newTarget} compact={compact} />
+    {drawer && <div className="drawer-scrim" aria-hidden="true" onClick={closeCompactPanel} />}
     <main className="work-area">
       <TabBar />
       <BreadcrumbBar tab={tab} />
+      <DraftBanners />
       {ready ? <StageCanvas tab={tab} view={view} content={content} previewText={preview.text} newTarget={newTarget} /> :
         <section className="stage-empty">
           {startupError ? <div className="empty-content"><h1>无法打开工作区</h1><p role="alert">{startupError}</p>
@@ -83,14 +132,16 @@ export function App() {
             <p role="status">正在打开工作区…</p>}
         </section>}
     </main>
-    <InspectorPanel tab={tab} headings={content.headings} current={preview.text === text} stats={stats} />
-    <StatusBar tab={tab} stats={stats} />
+    <InspectorPanel compact={compact} tab={tab} headings={headings} current={preview.text === text} stats={stats} />
+    <StatusBar tab={tab} stats={liveStats} />
     {modal?.type === 'palette' && <CommandPalette close={close} newTarget={newTarget} />}
     {modal?.type === 'mount' && <MountDialog close={close} />}
     {modal?.type === 'disk-version' && <ConflictModal key={modal.docId} docId={modal.docId} close={close} />}
     {modal?.type === 'history' && <HistoryModal key={modal.docId} docId={modal.docId} close={close} />}
     {modal?.type === 'prefs' && <PreferencesDialog close={close} />}
-    {modal && modal.type !== 'palette' && modal.type !== 'mount' && modal.type !== 'prefs' && modal.type !== 'disk-version' && modal.type !== 'history' && <ConfirmDialogs key={modal.type} modal={modal} close={close} />}
+    {modal?.type === 'shortcuts' && <ShortcutsModal close={close} />}
+    {modal && modal.type !== 'palette' && modal.type !== 'mount' && modal.type !== 'prefs' && modal.type !== 'disk-version' &&
+      modal.type !== 'history' && modal.type !== 'shortcuts' && <ConfirmDialogs key={modal.type} modal={modal} close={close} />}
     <Toast />
   </div>
 }

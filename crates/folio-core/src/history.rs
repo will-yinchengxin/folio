@@ -1,5 +1,5 @@
 use crate::{
-    FolioError as Error, Result,
+    FolioError as Error, Result, assets,
     fileio::{self, MAX_BYTES, Publish},
     security,
     workspace::{Changes, LEGACY},
@@ -8,6 +8,7 @@ use chrono::Local;
 use serde_json::{Value, json};
 use similar::{ChangeTag, TextDiff};
 use std::{
+    collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
 };
@@ -123,6 +124,44 @@ impl Drop for Migration {
 }
 
 impl SnapshotStore {
+    // Scan the snapshot files themselves: deleted and unmounted documents may
+    // have no live docId, and older buckets don't always contain meta.json.
+    pub fn asset_references(&self) -> Result<BTreeSet<String>> {
+        let base = security::resolve(&self.0, "backups", false)?;
+        let mut ids = BTreeSet::new();
+        for (root, depth) in [("", 1), ("docs", 2), ("trash-history", 3)] {
+            let dir = if root.is_empty() {
+                base.clone()
+            } else {
+                security::resolve(&base, root, false)?
+            };
+            if !dir.try_exists()? {
+                continue;
+            }
+            for entry in walkdir::WalkDir::new(dir)
+                .follow_root_links(false)
+                .min_depth(depth)
+                .max_depth(depth)
+            {
+                let entry = entry.map_err(|e| Error::io(e.to_string()))?;
+                let Some(name) = entry.file_name().to_str() else {
+                    continue;
+                };
+                let key = if root.is_empty() {
+                    name.strip_prefix("kiwear_")
+                        .and_then(|n| n.strip_suffix(".txt"))
+                } else {
+                    name.strip_suffix(".bak")
+                };
+                if key.is_some_and(|k| k == "original" || stamp(k)) {
+                    let raw = fileio::read(entry.path(), MAX_BYTES)?;
+                    ids.extend(assets::extract_asset_ids(&fileio::decode(&raw)?));
+                }
+            }
+        }
+        Ok(ids)
+    }
+
     pub fn directory(&self, id: &str) -> Result<PathBuf> {
         security::resolve(&self.0, &bucket(id), false)
     }

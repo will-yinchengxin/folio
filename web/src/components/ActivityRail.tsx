@@ -1,4 +1,4 @@
-import { FolderOpen, FolderPlus, Image, Search, Settings2, SunMoon, Tags, Trash2 } from 'lucide-react'
+import { FolderOpen, FolderPlus, Image, Keyboard, Search, Settings2, SunMoon, Tags, Trash2 } from 'lucide-react'
 import { useState } from 'react'
 import { useWorkbench } from '../store/workbenchStore'
 import type { RailView } from '../types/ui'
@@ -11,6 +11,7 @@ const views = [
 ] satisfies { id: RailView; label: string; Icon: typeof FolderOpen }[]
 
 export function ActivityRail() {
+  const zenMode = useWorkbench(state => state.zenMode)
   const [appearance, setAppearance] = useState(false)
   const rail = useWorkbench(state => state.rail)
   const closed = useWorkbench(state => state.prefs.sidebarClosed)
@@ -21,15 +22,15 @@ export function ActivityRail() {
   const trashCount = useWorkbench(state => state.trashCount)
   const assetBadge = useWorkbench(state => state.assetSummary.unreferencedCount + state.assetSummary.trashedCount)
   return (
-    <nav className="rail" aria-label="工作台导航">
+    <nav className="rail" inert={zenMode} aria-hidden={zenMode || undefined} aria-label="工作台导航">
       <div className="rail-brand" title="Folio"><img src="/logo.png" alt="Folio" width="26" height="26" /></div>
       <div className="rail-actions">
         {views.slice(0, 1).map(({ id, label, Icon }) => (
-          <button key={id} type="button" className="rail-button" title={label} aria-label={label} aria-pressed={rail === id && !closed} onClick={() => setRail(id)}><Icon /></button>
+          <button key={id} type="button" className="rail-button" data-drawer-trigger="sidebar" title={label} aria-label={label} aria-pressed={rail === id && !closed} onClick={() => setRail(id)}><Icon /></button>
         ))}
         <button type="button" className="rail-button" title="搜索 · ⌘K" aria-label="搜索" onClick={() => setModal({ type: 'palette' })}><Search /></button>
         {views.slice(1).map(({ id, label, Icon }) => (
-          <button key={id} type="button" className="rail-button" title={label} aria-label={label} aria-pressed={rail === id && !closed} onClick={() => setRail(id)}>
+          <button key={id} type="button" className="rail-button" data-drawer-trigger="sidebar" title={label} aria-label={label} aria-pressed={rail === id && !closed} onClick={() => setRail(id)}>
             <Icon />{id === 'trash' && trashCount > 0 && <span className="rail-indicator" />}
             {id === 'assets' && assetBadge > 0 && <span className="rail-indicator" />}
           </button>
@@ -51,6 +52,7 @@ export function ActivityRail() {
             <button type="button" role="menuitemradio" aria-checked={theme === 'auto'} onClick={() => { setPrefs({ theme: 'auto' }); setAppearance(false) }}>跟随系统</button>
           </div>}
         </div>
+        <button type="button" className="rail-button" title="快捷键速查" aria-label="快捷键速查" onClick={() => setModal({ type: 'shortcuts' })}><Keyboard /></button>
         <button type="button" className="rail-button" title="偏好设置" aria-label="偏好设置" onClick={() => setModal({ type: 'prefs' })}><Settings2 /></button>
       </div>
     </nav>

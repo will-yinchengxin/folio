@@ -1,3 +1,4 @@
+import type { Draft } from '../store/drafts'
 import type { AssetItem, DocumentResult, Fields, FolderLocation, TrashItem } from './api'
 
 export type RailView = 'files' | 'tags' | 'assets' | 'trash'
@@ -10,6 +11,7 @@ export type TreeTarget = FolderLocation & { name: string; docId?: string; root?:
 export interface Cursor { line: number; column: number }
 export interface ContentTarget { docId: string; line: number; sequence: number }
 export interface InlineEdit {
+  sessionId: number
   mode: 'edit' | 'append' | 'line' | 'new'
   start: number
   end: number
@@ -19,10 +21,15 @@ export interface InlineEdit {
 }
 export interface Tab {
   id: string
+  pinned?: boolean
   document: DocumentResult | null
   text: string
   baseVersion: string
   dirty: boolean
+  localEdited: boolean
+  restoredFrom?: Draft
+  orphaned?: boolean
+  orphanedDraftRev?: number
   saving: boolean
   externalChanged: boolean
   inline?: InlineEdit
@@ -44,11 +51,13 @@ export type ModalState =
   | { type: 'mount' }
   | { type: 'prefs' }
   | { type: 'palette' }
+  | { type: 'shortcuts' }
   | { type: 'empty-trash' }
   | { type: 'asset-trash' | 'asset-delete'; item: AssetItem }
   | { type: 'empty-asset-trash'; count: number; bytes: number }
+  | { type: 'save-as'; docId: string }
   | { type: 'create' | 'create-folder' | 'rename' | 'move' | 'delete' | 'unmount'; target: TreeTarget; suggestedName?: string }
   | { type: 'restore' | 'trash-delete'; item: TrashItem }
   | { type: 'history'; docId: string }
   | { type: 'disk-version'; docId: string }
-  | { type: 'discard' | 'save-empty'; docId: string }
+  | { type: 'discard' | 'save-empty' | 'close-tab'; docId: string }

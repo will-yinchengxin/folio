@@ -21,6 +21,7 @@ interface Target {
   label: string
   host: HTMLElement
 }
+let nextInlineSession = 0
 
 // Attach controls beside sanitized blocks. Keep buttons out of headings, links,
 // code and the exported HTML, and keep the original source-line anchors intact.
@@ -85,7 +86,7 @@ export function ReaderActions({ article, content, docId, text }: {
       const { start, end, entry } = target
       const mode = append ? 'append' : entry ? 'line' : 'edit'
       const raw = sectionText(text, start, end)
-      setInline(docId, { start, end, source: text, mode, title: '',
+      setInline(docId, { sessionId: ++nextInlineSession, start, end, source: text, mode, title: '',
         value: append ? '' : entry && start === end ? raw.replace(/(?:\r\n?|\n)$/, '') : raw })
     },
     copy(target: Target) {
@@ -115,9 +116,9 @@ export function ReaderActions({ article, content, docId, text }: {
     {slots.targets.map(t => createPortal(<Tools target={t} actions={actions} locked={locked || !!inline} />,
       t.host, (t.entry ? 'line' : 'section') + t.start))}
     {!locked && !inline && createPortal(<button type="button" className="text-button" onClick={() =>
-      setInline(docId, { mode: 'new', start: 0, end: 0, value: '', title: '', source: text })}>
+      setInline(docId, { sessionId: ++nextInlineSession, mode: 'new', start: 0, end: 0, value: '', title: '', source: text })}>
       <Plus />{newLabel}</button>, slots.footer)}
-    {inline && createPortal(<InlineEditor docId={docId} kind={kind} edit={inline} locked={locked || !!stale}
+    {inline && createPortal(<InlineEditor key={inline.sessionId} docId={docId} kind={kind} edit={inline} locked={locked || !!stale}
       change={edit => setInline(docId, edit)} save={() => submit(inline)} />, editorHost || slots.footer)}
     {deletion && <Dialog title={deletion.target.entry ? '删除该行' : '删除本段'} close={() => setDeletion(undefined)}>
       <div className="dialog-body"><p>确定从原文件删除「{deletion.target.label}」
@@ -149,8 +150,12 @@ function InlineEditor({ docId, kind, edit, locked, change, save }: {
   const store = useWorkbenchStore()
   const fieldRef = useRef<HTMLInputElement | HTMLTextAreaElement | null>(null)
   const fileRef = useRef<HTMLInputElement>(null)
-  const latestEdit = useRef(edit)
-  latestEdit.current = edit
+  const mounted = useRef(false)
+  const uploadInProgress = useRef(false)
+  useLayoutEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
   const [uploading, setUploading] = useState(false)
   const { mode, value, title } = edit
   const single = mode === 'line' && edit.start === edit.end
@@ -158,36 +163,49 @@ function InlineEditor({ docId, kind, edit, locked, change, save }: {
   const invalid = locked || uploading || (mode === 'new' && !title.trim()) || (mode === 'append' && !value.trim())
 
   async function attachImages(files: File[]) {
-    if (!files.length || !canImage) return
+    if (!files.length || !canImage || uploadInProgress.current) return
     const { api, notify } = store.getState()
+    function liveEdit() {
+      const state = store.getState()
+      const tab = state.tabs.find(item => item.id === docId)
+      const inline = tab?.inline
+      if (!mounted.current || state.activeDocId !== docId || !tab?.document || tab.document.doc.readOnly ||
+        tab.externalChanged || tab.saving || state.changingTree || !inline || inline.sessionId !== edit.sessionId ||
+        inline.start !== edit.start || inline.end !== edit.end || tab.text !== edit.source || inline.source !== edit.source) return
+      return inline
+    }
     const el = fieldRef.current
-    const start = el?.selectionStart ?? latestEdit.current.value.length
+    const start = el?.selectionStart ?? edit.value.length
     const end = el?.selectionEnd ?? start
+    uploadInProgress.current = true
     setUploading(true)
     const snippets: string[] = []
     let notice: string | null = null
     try {
       for (const file of files) {
+        if (!liveEdit()) return
         try {
           const uploaded = await uploadImageDetailed(file, docId, false, api.uploadAsset)
+          if (!liveEdit()) return
           snippets.push(uploaded.markdown)
           notice = uploadNotice(uploaded) ?? notice
         } catch (error) {
-          notify(errorMessage(error))
+          if (liveEdit()) notify(errorMessage(error))
         }
       }
-      if (snippets.length) {
-        const current = latestEdit.current
+      const current = liveEdit()
+      if (snippets.length && current) {
         const insert = snippets.join(single ? ' ' : '\n')
-        const pos = Math.min(start, current.value.length)
-        const stop = Math.min(Math.max(end, pos), current.value.length)
+        const unchanged = current.value === edit.value
+        const pos = unchanged ? start : fieldRef.current?.selectionEnd ?? current.value.length
+        const stop = unchanged ? end : pos
         const nextValue = current.value.slice(0, pos) + insert + current.value.slice(stop)
         change({ ...current, value: nextValue })
         if (notice) notify(notice)
         if (store.getState().rail === 'assets') void store.getState().refreshAssets()
         requestAnimationFrame(() => {
           const target = fieldRef.current
-          if (target) {
+          if (target && liveEdit()) {
             const caret = pos + insert.length
             target.focus()
             target.setSelectionRange(caret, caret)
@@ -195,7 +213,8 @@ function InlineEditor({ docId, kind, edit, locked, change, save }: {
         })
       }
     } finally {
-      setUploading(false)
+      uploadInProgress.current = false
+      if (mounted.current) setUploading(false)
     }
   }
 

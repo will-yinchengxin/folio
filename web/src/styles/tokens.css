@@ -15,7 +15,17 @@
   --space-6: 32px;
   --rail-width: 46px;
   --header-height: 42px;
-  --status-height: 24px;
+  --status-height: 27px;
+  --theme-motion: 140ms ease;
+  --layout-motion: 190ms ease;
+  --read-size: 16px;
+  --content-width: 780px;
+  --heading-1: 1.85em;
+  --heading-2: 1.42em;
+  --heading-3: 1.18em;
+  --heading-4: 1.07em;
+  --heading-5: 1em;
+  --heading-6: .94em;
   --z-resize: 4;
   --z-popup: 15;
   --z-dialog: 25;

@@ -1,7 +1,7 @@
-import { ArrowDown, ArrowUp, CornerDownLeft, FileText, Search, Terminal } from 'lucide-react'
-import { useEffect, useId, useState } from 'react'
+import { ArrowDown, ArrowUp, ChevronRight, CornerDownLeft, FileText, Search, Terminal } from 'lucide-react'
+import { useEffect, useId, useMemo, useState } from 'react'
 import { errorMessage, useWorkbench, useWorkbenchStore } from '../store/workbenchStore'
-import type { SearchQuery, SearchResult } from '../types/api'
+import type { SearchMatch, SearchQuery, SearchResult } from '../types/api'
 import type { TreeTarget } from '../types/ui'
 import { downloadHtml, printPdf } from '../utils/export'
 import { Dialog } from './Dialog'
@@ -15,17 +15,27 @@ export function parseSearch(input: string, filters: Omit<SearchQuery, 'query'> =
   return { ...next, query }
 }
 
+export function searchHighlighter(query: string) {
+  const terms = [...new Set(query.split(/\s+/).filter(Boolean))].sort((a, b) => b.length - a.length)
+  const escaped = terms.map(term => term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+  const pattern = escaped.length ? new RegExp(`(${escaped.join('|')})`, 'giu') : null
+  return (text: string) => pattern ? text.split(pattern).map((part, index) =>
+    index % 2 ? <mark key={index}>{part}</mark> : part) : text
+}
+
 export function CommandPalette({ close, newTarget }: { close: () => void; newTarget: TreeTarget | null }) {
   const store = useWorkbenchStore()
   const roots = useWorkbench(state => state.roots)
   const tags = useWorkbench(state => state.tags)
   const types = useWorkbench(state => state.docTypes)
   const search = useWorkbench(state => state.search)
+  const zenMode = useWorkbench(state => state.zenMode)
   const tab = useWorkbench(state => state.tabs.find(item => item.id === state.activeDocId))
   const [input, setInput] = useState('')
   const [rootId, setRoot] = useState('')
   const [kind, setKind] = useState('')
   const [tag, setTag] = useState('')
+  const [expanded, setExpanded] = useState<Set<string>>(() => new Set())
   const [selected, setSelected] = useState(0)
   const [result, setResult] = useState<SearchResult | null>(null)
   const [pending, setPending] = useState(false)
@@ -36,10 +46,13 @@ export function CommandPalette({ close, newTarget }: { close: () => void; newTar
   const rootFilter = roots.find(root => root.name === parsed.rootId)?.id ?? parsed.rootId
   const { query, kind: kindFilter, tag: tagFilter, ext } = parsed
 
+  const highlight = useMemo(() => searchHighlighter(query), [query])
+
   useEffect(() => {
     if (commands) return
     const controller = new AbortController()
     setSelected(0)
+    setExpanded(new Set())
     setResult(null)
     setError('')
     setPending(true)
@@ -61,16 +74,18 @@ export function CommandPalette({ close, newTarget }: { close: () => void; newTar
     { label: '挂载目录', alias: 'mount folder', enabled: true, run: () => state.setModal({ type: 'mount' }) },
     { label: '保存文档', alias: 'save', key: '⌘S', enabled: !!tab?.dirty && !activeDoc?.readOnly, run: () => { if (tab) void state.save(tab.id) } },
     { label: '导出 HTML', alias: 'export html', enabled: !!activeDoc, run: () => {
-      if (tab && activeDoc) void downloadHtml(activeDoc.name ?? 'Folio', tab.text, activeDoc.kind, path => state.readImage(tab.id, path))
+      if (tab && activeDoc) void downloadHtml(activeDoc.name ?? 'Folio', tab.text, activeDoc.kind, path => state.readImage(tab.id, path), activeDoc.ext)
         .catch(error => state.notify(errorMessage(error)))
     } },
     { label: '打印或保存 PDF', alias: 'print pdf', enabled: !!activeDoc, run: printPdf },
+    { label: zenMode ? '退出专注模式' : '切换专注模式', alias: 'zen focus', key: '⌘⇧F', enabled: true, run: state.toggleZenMode },
     { label: '切换文件侧栏', alias: 'toggle sidebar', key: '⌘B', enabled: true, run: () => state.togglePanel('sidebar') },
     { label: '切换检查器', alias: 'toggle inspector', key: '⌘\\', enabled: true, run: () => state.togglePanel('inspector') },
     { label: '打开图片库', alias: 'assets images gallery', enabled: true, run: () => state.setRail('assets') },
     { label: '清理未引用图片', alias: 'cleanup unused images assets', enabled: true, run: () => { void state.cleanupAssets('trash_unreferenced').catch(error => state.notify(errorMessage(error))) } },
     { label: '打开回收站', alias: 'trash', enabled: true, run: () => state.setRail('trash') },
     ...([['native', '现代原生'], ['paper', '暖白纸张'], ['pro', '专业效率'], ['graphite', '石墨深色']] as const).map(([theme, name]) => ({ label: `切换主题：${name}`, alias: `theme ${theme}`, enabled: true, run: () => state.setPrefs({ theme }) })),
+    { label: '快捷键速查', alias: 'shortcuts keyboard help', key: '⌘/', enabled: true, run: () => state.setModal({ type: 'shortcuts' }) },
     { label: '偏好设置', alias: 'preferences settings', enabled: true, run: () => state.setModal({ type: 'prefs' }) },
     { label: '切换阅读视图', alias: 'read', key: '⌘1', enabled: !!tab, run: () => state.setView('read') },
     { label: '切换编辑视图', alias: 'edit', key: '⌘2', enabled: !!tab, run: () => state.setView('edit') },
@@ -78,11 +93,25 @@ export function CommandPalette({ close, newTarget }: { close: () => void; newTar
   ]
   const commandTerm = input.trimStart().slice(1).trim().toLocaleLowerCase()
   const visibleActions = actions.filter(action => action.enabled && `${action.label} ${action.alias}`.toLocaleLowerCase().includes(commandTerm))
-  const count = commands ? visibleActions.length : result?.results.length ?? 0
+  const rows = result?.results.flatMap(hit => {
+    const row = (match: SearchMatch | undefined, primary: boolean) => ({ hit, match, primary })
+    return [row(hit.matches[0], true), ...(expanded.has(hit.docId) ? hit.matches.slice(1).map(match => row(match, false)) : [])]
+  }) ?? []
+  const count = commands ? visibleActions.length : rows.length
   const index = Math.min(selected, Math.max(count - 1, 0))
   useEffect(() => {
     document.getElementById(`${list}-${index}`)?.scrollIntoView?.({ block: 'nearest' })
   }, [list, index])
+
+  function toggleMatches(docId: string, position: number, show: boolean) {
+    setExpanded(previous => {
+      const next = new Set(previous)
+      if (show) next.add(docId)
+      else next.delete(docId)
+      return next
+    })
+    setSelected(position)
+  }
 
   function choose(position: number) {
     if (commands) {
@@ -91,10 +120,10 @@ export function CommandPalette({ close, newTarget }: { close: () => void; newTar
       close()
       action.run()
     } else {
-      const hit = result?.results[position]
-      if (!hit) return
+      const row = rows[position]
+      if (!row) return
       close()
-      void state.openDoc(hit.docId, hit.matches[0]?.lineNumber)
+      void state.openDoc(row.hit.docId, row.match?.lineNumber)
     }
   }
 
@@ -112,6 +141,13 @@ export function CommandPalette({ close, newTarget }: { close: () => void; newTar
             event.preventDefault()
             if (count) setSelected((index + (event.key === 'ArrowDown' ? 1 : -1) + count) % count)
           } else if (event.key === 'Enter' && count) { event.preventDefault(); choose(index) }
+          else if (!commands && event.altKey && (event.key === 'ArrowRight' || event.key === 'ArrowLeft')) {
+            const row = rows[index]
+            if (row && row.hit.matches.length > 1) {
+              event.preventDefault()
+              toggleMatches(row.hit.docId, rows.findIndex(item => item.hit.docId === row.hit.docId), event.key === 'ArrowRight')
+            }
+          }
         }} />
       <button type="button" className="escape-key" onClick={close} aria-label="关闭搜索"><kbd>Esc</kbd></button>
     </div>
@@ -131,15 +167,28 @@ export function CommandPalette({ close, newTarget }: { close: () => void; newTar
         <div className="palette-option" id={`${list}-${i}`} key={action.label} role="option" aria-selected={i === index} onClick={() => choose(i)}>
           <Terminal /><span className="option-main">{action.label}</span>{action.key && <kbd>{action.key}</kbd>}
         </div>
-      ) : result?.results.map((hit, i) =>
-        <div className="palette-option" id={`${list}-${i}`} key={hit.docId} role="option" aria-selected={i === index} onClick={() => choose(i)}>
-          <FileText /><span className="option-main"><strong className="truncate">{hit.name}</strong>
-            <small className="truncate">{hit.rootName} / {hit.relPath}</small>
-            {hit.matches[0] && <span className="result-snippet truncate">{hit.matches[0].line}</span>}
-          </span>
-          {hit.matches[0] && <span className="row-count">L{hit.matches[0].lineNumber}</span>}
+      ) : rows.map(({ hit, match, primary }, i) => {
+        const label = expanded.has(hit.docId) ? '收起其他命中' : '展开其他命中'
+        return <div key={`${hit.docId}-${primary ? 'doc' : match?.lineNumber}`} className="search-result-row" role="presentation">
+          <div className={`palette-option ${primary ? '' : 'search-match-row'}`} id={`${list}-${i}`}
+            role="option" aria-selected={i === index} onClick={() => choose(i)}>
+            {primary && <FileText />}
+            <span className="option-main">
+              {primary && <><strong className="truncate">{highlight(hit.name)}</strong>
+                <small className="truncate">{hit.rootName} / {highlight(hit.relPath)}</small></>}
+              {match && <span className="result-snippet truncate">{highlight(match.line)}</span>}
+              {match?.sectionTitle && <small className="result-section truncate">{highlight(match.sectionTitle)}</small>}
+            </span>
+            <span className="result-meta">
+              {primary && <span className="row-count">{hit.matchCount} 处匹配</span>}
+              {match && <span className="row-count">L{match.lineNumber}</span>}
+            </span>
+          </div>
+          {primary && hit.matches.length > 1 && <button type="button" className="icon-button result-expand"
+            title={label} aria-label={`${label}：${hit.name}`} aria-expanded={expanded.has(hit.docId)}
+            onClick={() => toggleMatches(hit.docId, i, !expanded.has(hit.docId))}><ChevronRight /></button>}
         </div>
-      )}
+      })}
       {!count && <p className="panel-empty" role={error ? 'alert' : 'status'}>{commands ? '没有匹配的命令' : error || (pending ? '正在搜索…' : '没有匹配的文档')}</p>}
     </div>
     <footer className="palette-footer">

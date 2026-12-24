@@ -2,6 +2,15 @@ import type { CompletionContext } from '@codemirror/autocomplete'
 import { syntaxTree } from '@codemirror/language'
 import type { FileNode, RootNode, TreeNode } from '../../types/api'
 
+export function inMarkdownCode(context: CompletionContext) {
+  for (let node = syntaxTree(context.state).resolveInner(context.pos, -1); node; ) {
+    if (/^(FencedCode|CodeBlock|InlineCode|CodeText)$/.test(node.name)) return true
+    if (!node.parent) break
+    node = node.parent
+  }
+  return false
+}
+
 export function wikilinkCompletion(tree: RootNode[]) {
   const files: FileNode[] = []
   function visit(node: RootNode | TreeNode) {
@@ -11,12 +20,7 @@ export function wikilinkCompletion(tree: RootNode[]) {
   tree.forEach(visit)
   return (context: CompletionContext) => {
     const match = context.matchBefore(/\[\[[^\[\]\n|]*$/)
-    if (!match) return null
-    for (let node = syntaxTree(context.state).resolveInner(context.pos, -1); node; ) {
-      if (/^(FencedCode|CodeBlock|InlineCode|CodeText)$/.test(node.name)) return null
-      if (!node.parent) break
-      node = node.parent
-    }
+    if (!match || inMarkdownCode(context)) return null
     const query = match.text.slice(2).toLowerCase()
     const closing = context.state.sliceDoc(context.pos, context.pos + 2).match(/^\]{0,2}/)![0]
     return {

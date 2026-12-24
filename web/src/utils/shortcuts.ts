@@ -4,16 +4,38 @@ import type { ViewMode } from '../types/ui'
 const views: Partial<Record<string, ViewMode>> = { '1': 'read', '2': 'edit', '3': 'split' }
 
 export function installShortcuts(store: WorkbenchStore, target: Window = window) {
+  const showShortcuts = (event: KeyboardEvent) => {
+    if (event.defaultPrevented || event.isComposing || !(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey ||
+      (event.key !== '/' && event.code !== 'Slash')) return
+    const state = store.getState()
+    if (state.modal && state.modal.type !== 'shortcuts') return
+    if (!state.modal && document.querySelector('[aria-modal="true"]')) return
+    event.preventDefault()
+    event.stopPropagation()
+    state.setModal(state.modal ? null : { type: 'shortcuts' })
+  }
   const handle = (event: KeyboardEvent) => {
     const state = store.getState()
     const key = event.key.toLowerCase()
     if (event.isComposing || event.defaultPrevented) return
-    if (key === 'escape' && state.modal) {
+    if (key === 'escape') {
+      // Portaled dialogs handle their own Escape before the window listener.
+      if (document.querySelector('[aria-modal="true"]')) return
+      if (state.modal) state.setModal(null)
+      else if (state.zenMode) state.setZenMode(false)
+      else if (state.compactPanel) state.closeCompactPanel()
+      else return
       event.preventDefault()
-      state.setModal(null)
       return
     }
-    if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) return
+    if (!(event.metaKey || event.ctrlKey) || event.altKey) return
+    if (event.shiftKey) {
+      if (key === 'f' && !state.modal && !document.querySelector('[aria-modal="true"]')) {
+        event.preventDefault()
+        state.toggleZenMode()
+      }
+      return
+    }
     if (key === 'k') {
       event.preventDefault()
       state.setModal(state.modal?.type === 'palette' ? null : { type: 'palette' })
@@ -28,10 +50,14 @@ export function installShortcuts(store: WorkbenchStore, target: Window = window)
     else if (key === '\\') state.togglePanel('inspector')
     else if (key === '[') state.navigate(-1)
     else if (key === ']') state.navigate(1)
-    else if (key === 'w' && active) state.closeTab(active)
+    else if (key === 'w' && active) state.requestCloseTab(active)
     else return
     event.preventDefault()
   }
+  target.addEventListener('keydown', showShortcuts, true)
   target.addEventListener('keydown', handle)
-  return () => target.removeEventListener('keydown', handle)
+  return () => {
+    target.removeEventListener('keydown', showShortcuts, true)
+    target.removeEventListener('keydown', handle)
+  }
 }

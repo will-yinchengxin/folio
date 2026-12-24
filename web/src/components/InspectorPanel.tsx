@@ -10,27 +10,29 @@ const tabs = [
   { id: 'backlinks', label: '反向链接', Icon: Link2 },
   { id: 'info', label: '信息', Icon: FileText },
 ] as const
-export function InspectorPanel({ tab, headings, stats, current }: {
+export function InspectorPanel({ compact, tab, headings, stats, current }: {
+  compact: boolean
   tab: Tab | undefined
   headings: Section[]
   current: boolean
   stats: { words: number; minutes: number; lines: number }
 }) {
   const prefs = useWorkbench(state => state.prefs)
+  const zenMode = useWorkbench(state => state.zenMode)
   const compactPanel = useWorkbench(state => state.compactPanel)
   const togglePanel = useWorkbench(state => state.togglePanel)
   const setPrefs = useWorkbench(state => state.setPrefs)
   const openDoc = useWorkbench(state => state.openDoc)
   const docTypes = useWorkbench(state => state.docTypes)
-  if (!prefs.outlineOpen && compactPanel !== 'inspector') return null
+  if (!prefs.outlineOpen && (!compact || compactPanel !== 'inspector')) return null
   const selected = prefs.inspectorTab
   const result = tab?.document
   const doc = result?.doc
-  return <aside className="inspector panel" aria-label="检查器">
+  return <aside className="inspector panel" hidden={compact && compactPanel !== 'inspector'} inert={zenMode} aria-hidden={zenMode || undefined} aria-label="检查器">
     <ResizeHandle panel="inspector" width={prefs.inspectorWidth} onCommit={inspectorWidth => setPrefs({ inspectorWidth })} />
     <div className="panel-heading">
       <h2>检查器</h2>
-      <button type="button" className="icon-button" title="隐藏检查器" aria-label="隐藏检查器" onClick={() => togglePanel('inspector')}><PanelRightClose /></button>
+      <button type="button" className="icon-button" data-drawer-close title="隐藏检查器" aria-label="隐藏检查器" onClick={() => togglePanel('inspector')}><PanelRightClose /></button>
     </div>
     <div className="inspector-tabs" aria-label="检查器视图">
       {tabs.map(({ id, label, Icon }) => <button key={id} type="button" aria-pressed={selected === id}

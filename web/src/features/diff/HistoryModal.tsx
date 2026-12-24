@@ -1,13 +1,14 @@
 import { useEffect, useState } from 'react'
 import { ApiError } from '../../api/client'
 import { Dialog } from '../../components/Dialog'
-import { errorMessage, useWorkbench } from '../../store/workbenchStore'
+import { errorMessage, useWorkbench, useWorkbenchStore } from '../../store/workbenchStore'
 import type { PostRoutes, Snapshot } from '../../types/api'
 import { copyText } from '../../utils/clipboard'
 import { DiffView } from './DiffView'
 
 type Preview = PostRoutes['doc/preview'][1] & { diskVersion: string; readOnly: boolean }
 export function HistoryModal({ docId, close }: { docId: string; close(): void }) {
+  const store = useWorkbenchStore()
   const api = useWorkbench(s => s.api)
   const notify = useWorkbench(s => s.notify)
   const tab = useWorkbench(s => s.tabs.find(t => t.id === docId))
@@ -39,10 +40,13 @@ export function HistoryModal({ docId, close }: { docId: string; close(): void })
     void (async () => {
       // Preview.version hashes the snapshot. Bracket its diff with disk version checks.
       const before = await api.post('doc/check', { docId }, signal)
+      if (signal.aborted) return
       const result = await api.post('doc/preview', { docId, snapshotId: selected }, signal)
+      if (signal.aborted) return
       const { doc } = await api.read(docId, signal)
       if (signal.aborted) return
       if (before.version !== doc.version) throw new Error('预览期间文件已变化，请刷新后再恢复')
+      if (result.snapshotId !== selected) throw new Error('快照已变化，请刷新重试')
       setPreview({ ...result, diskVersion: doc.version, readOnly: doc.readOnly })
     })().catch(e => { if (!signal.aborted) setError(errorMessage(e)) })
     return () => controller.abort()
@@ -51,8 +55,10 @@ export function HistoryModal({ docId, close }: { docId: string; close(): void })
   async function apply() {
     if (!current || current.readOnly || tab?.document?.doc.readOnly) return
     if ((!current.text.trim() || tab?.dirty) && !confirm) return setConfirm(true)
+    const epoch = store.getState().bootstrapEpoch
     try {
       await restore(docId, selected, current.diskVersion, !current.text.trim())
+      if (store.getState().bootstrapEpoch !== epoch || store.getState().tabs.find(t => t.id === docId)?.orphaned) return
       notify('已恢复快照')
       close()
     } catch (e) {
@@ -80,6 +86,7 @@ export function HistoryModal({ docId, close }: { docId: string; close(): void })
           <button className="text-button" aria-pressed={diff} onClick={() => setDiff(true)}>磁盘 → 快照 Diff</button>
         </div>
         {error && <div role="alert">{error}<button className="text-button" onClick={() => { setError(''); setRevision(v => v + 1) }}>刷新</button></div>}
+        {selected && !current && !error && <p role="status">正在加载快照对比…</p>}
         {current && (diff ? <DiffView diff={current.diff} /> : <pre className="snapshot-text">{current.text || '空文档'}</pre>)}
       </div>
     </div>

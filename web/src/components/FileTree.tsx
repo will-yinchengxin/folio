@@ -1,13 +1,13 @@
-import { ChevronRight, FileCode2, FileText, Folder, FolderOpen, HardDrive, Lock, MoreHorizontal, Search, Star } from 'lucide-react'
+import { ChevronRight, FileCode2, FileText, Folder, FolderOpen, HardDrive, Lock, MoreHorizontal, Search, Star, X } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { createPortal } from 'react-dom'
-import type { CSSProperties, DragEvent as ReactDragEvent, MouseEvent as ReactMouseEvent } from 'react'
+import { TabPopup, type TabPopupAnchor } from './TabPopup'
+import { filterTree, matchesName, visibleRows, type Node, type TreeRow } from './fileTreeModel'
+import type { CSSProperties, DragEvent as ReactDragEvent, MouseEvent as ReactMouseEvent, KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { errorMessage, parentPath, useWorkbench, useWorkbenchStore } from '../store/workbenchStore'
-import type { FileNode, FolderLocation, RootNode, TreeNode } from '../types/api'
+import type { FileNode, FolderLocation, RootNode } from '../types/api'
 import type { ModalState, TreeTarget } from '../types/ui'
 
 type TreeFilter = 'all' | 'stars' | 'recent'
-type Node = TreeNode | RootNode
 const filters = [{ id: 'all', name: '全部' }, { id: 'stars', name: '收藏' }, { id: 'recent', name: '最近' }] as const
 
 function targetFor(node: Node): TreeTarget {
@@ -40,7 +40,7 @@ export function folderOptions(tree: RootNode[], rootId: string, exclude = '') {
   return result
 }
 
-interface Menu { x: number; y: number; target: TreeTarget }
+interface Menu extends TabPopupAnchor { target: TreeTarget; writable: boolean }
 export function FileTree() {
   const tree = useWorkbench(state => state.tree)
   const active = useWorkbench(state => state.activeDocId)
@@ -53,7 +53,9 @@ export function FileTree() {
   const [query, setQuery] = useState('')
   const [expanded, setExpanded] = useState<Record<string, boolean>>({})
   const [menu, setMenu] = useState<Menu | null>(null)
-  const popup = useRef<HTMLDivElement>(null)
+  const list = useRef<HTMLUListElement>(null)
+  const [searchExpanded, setSearchExpanded] = useState<Record<string, boolean>>({})
+  const filterInput = useRef<HTMLInputElement>(null)
   const [drag, setDrag] = useState<TreeTarget | null>(null)
   const [drop, setDrop] = useState<string | null>(null)
   const index = useMemo(() => fileIndex(tree), [tree])
@@ -78,8 +80,10 @@ export function FileTree() {
     setFilter('all')
     setQuery('')
     const frame = requestAnimationFrame(() => {
-      for (const row of document.querySelectorAll<HTMLElement>('[data-folder-key]')) {
-        if (row.dataset.folderKey === `${focusFolder.rootId}:${focusFolder.folderPath}`) {
+      const selector = focusFolder.docId ? '[data-file-key]' : '[data-folder-key]'
+      for (const row of document.querySelectorAll<HTMLElement>(selector)) {
+        if (focusFolder.docId ? row.dataset.fileKey === focusFolder.docId :
+          row.dataset.folderKey === `${focusFolder.rootId}:${focusFolder.folderPath}`) {
           row.scrollIntoView?.({ block: 'nearest' })
           row.querySelector('button')?.focus({ preventScroll: true })
           break
@@ -88,33 +92,56 @@ export function FileTree() {
     })
     return () => cancelAnimationFrame(frame)
   }, [focusFolder])
-  useEffect(() => {
-    if (!menu) return
-    function close(event: PointerEvent) {
-      if (popup.current && !event.composedPath().includes(popup.current)) setMenu(null)
-    }
-    function escape(event: KeyboardEvent) { if (event.key === 'Escape') setMenu(null) }
-    document.addEventListener('pointerdown', close, true)
-    document.addEventListener('keydown', escape)
-    return () => {
-      document.removeEventListener('pointerdown', close, true)
-      document.removeEventListener('keydown', escape)
-    }
-  }, [menu])
-  function showMenu(event: ReactMouseEvent, target: TreeTarget, context = false) {
+  const filtered = useMemo(() => term && filter === 'all' ? filterTree(tree, term) : { roots: tree, count: 0 },
+    [term, tree, filter])
+  const files = useMemo(() => filter === 'all' ? undefined : (filter === 'stars' ? stars : recent)
+    .map(id => index.get(id)).filter((node): node is FileNode => !!node && matchesName(node, term)),
+    [filter, stars, recent, index, term])
+  const expansion = term ? searchExpanded : expanded
+  const rows = useMemo(() => visibleRows(filtered.roots, expansion, !!term, files), [filtered, expansion, term, files])
+  const matchCount = files?.length ?? filtered.count
+  function toggle(row: TreeRow) {
+    const update = term ? setSearchExpanded : setExpanded
+    update(previous => ({ ...previous, [row.key]: !row.open }))
+  }
+  function activate(row: TreeRow) {
+    if (row.node.type === 'file') void actions.openDoc(row.node.docId)
+    else toggle(row)
+  }
+  function focus(index: number) {
+    list.current?.children[index]?.querySelector<HTMLButtonElement>('.tree-main')?.focus()
+  }
+  function navigate(event: ReactKeyboardEvent<HTMLButtonElement>, row: TreeRow, index: number) {
+    const { key, ctrlKey, metaKey, shiftKey } = event
+    const folder = row.node.type !== 'file'
+    const target = targetFor(row.node)
+    if (key === 'ArrowDown') focus(index + 1)
+    else if (key === 'ArrowUp') focus(index - 1)
+    else if (key === 'ArrowRight') {
+      if (folder && !row.open) toggle(row)
+      else if (rows[index + 1]?.parent === index) focus(index + 1)
+    } else if (key === 'ArrowLeft') {
+      if (row.open) toggle(row)
+      else if (row.parent >= 0) focus(row.parent)
+    } else if (key === 'Enter') activate(row)
+    else if (key === 'ContextMenu' || (shiftKey && key === 'F10')) {
+      setMenu({ target, trigger: event.currentTarget, writable: row.writable })
+    } else if (key === 'F2' || key === 'Delete' || (key === 'Backspace' && (ctrlKey || metaKey))) {
+      if (row.writable && !target.root) actions.setModal({ type: key === 'F2' ? 'rename' : 'delete', target })
+    } else return
     event.preventDefault()
     event.stopPropagation()
-    const button = event.currentTarget.getBoundingClientRect()
-    setMenu({
-      target,
-      x: Math.max(6, Math.min(context ? event.clientX : button.left, window.innerWidth - 188)),
-      y: Math.max(6, Math.min(context ? event.clientY : button.bottom + 3, window.innerHeight - 228)),
-    })
   }
-  function matches(node: Node): boolean {
-    return !term || node.name.toLocaleLowerCase().includes(term) ||
-      (node.type === 'file' && node.relPath.toLocaleLowerCase().includes(term)) ||
-      (node.type !== 'file' && node.children.some(matches))
+  function closeMenu(restore = true) {
+    setMenu(null)
+    if (restore && menu?.trigger.isConnected) menu.trigger.focus()
+  }
+  function showMenu(event: ReactMouseEvent<HTMLElement>, row: TreeRow, context = false) {
+    event.preventDefault()
+    event.stopPropagation()
+    const trigger = context ? event.currentTarget.querySelector<HTMLElement>('.tree-main')! : event.currentTarget
+    setMenu({ target: targetFor(row.node), writable: row.writable, trigger,
+      point: context ? { x: event.clientX, y: event.clientY } : undefined })
   }
   function canDrop(target: TreeTarget) {
     return !!drag && !target.docId && target.rootId === drag.rootId &&
@@ -129,14 +156,11 @@ export function FileTree() {
     setDrag(null)
     setDrop(null)
   }
-  function row(node: Node, depth: number, forceVisible = false) {
-    if (!forceVisible && !matches(node)) return null
+  function renderRow(row: TreeRow, index: number) {
+    const { node, key, depth, root, open: isOpen, writable } = row
     const target = targetFor(node)
-    const key = target.docId ?? `${target.rootId}:${target.folderPath}`
-    const root = tree.find(item => item.id === target.rootId)
     const isFile = node.type === 'file'
     const isRoot = node.type === 'root'
-    const isOpen = !isFile && (!!term || (expanded[key] ?? isRoot))
     const selected = isFile && active === node.docId
     const icon = isFile
       ? (node.kind === 'code' ? <FileCode2 /> : <FileText />)
@@ -146,8 +170,9 @@ export function FileTree() {
         className={`tree-row ${selected ? 'selected' : ''} ${drop === key ? 'drop-target' : ''} ${isRoot ? 'root-row' : ''}`}
         style={{ '--depth': depth } as CSSProperties}
         data-folder-key={isFile ? undefined : key}
-        onContextMenu={event => showMenu(event, target, true)}
-        draggable={!isRoot && !!root?.exists && !root.readOnly}
+        data-file-key={isFile ? key : undefined}
+        onContextMenu={event => showMenu(event, row, true)}
+        draggable={!isRoot && writable}
         onDragStart={event => {
           event.dataTransfer.setData('application/x-folio-node', key)
           event.dataTransfer.setData('text/plain', target.name)
@@ -156,20 +181,17 @@ export function FileTree() {
         }}
         onDragEnd={() => { setDrag(null); setDrop(null) }}
         onDragOver={event => {
-          if (!canDrop(target)) return
+          if (!writable || !canDrop(target)) return
           event.preventDefault()
           event.dataTransfer.dropEffect = 'move'
           setDrop(key)
         }}
         onDragLeave={() => setDrop(previous => previous === key ? null : previous)}
-        onDrop={event => { if (canDrop(target)) dropOn(event, target) }}
+        onDrop={event => { if (writable && canDrop(target)) dropOn(event, target) }}
       >
         <button type="button" className="tree-main" aria-expanded={isFile ? undefined : isOpen}
           aria-current={selected ? 'page' : undefined} title={isFile ? node.relPath : isRoot ? node.path : node.relPath}
-          onClick={() => {
-            if (isFile) void actions.openDoc(node.docId)
-            else setExpanded(previous => ({ ...previous, [key]: !isOpen }))
-          }}>
+          onKeyDown={event => navigate(event, row, index)} onClick={() => activate(row)}>
           {isFile ? <span className="tree-chevron-spacer" /> : <ChevronRight className={isOpen ? 'tree-chevron expanded' : 'tree-chevron'} />}
           <span className="tree-icon">{icon}</span>
           <span className="truncate">{node.name}</span>
@@ -177,42 +199,49 @@ export function FileTree() {
           {isRoot && node.readOnly && <Lock className="tree-detail" aria-label="只读" />}
           {isFile && stars.includes(node.docId) && <Star className="tree-detail tree-star" aria-label="已收藏" />}
         </button>
-        <button type="button" className="icon-button tree-more" aria-label={`${node.name} 的操作`} onClick={event => showMenu(event, target)}><MoreHorizontal /></button>
+        <button type="button" className="icon-button tree-more" aria-label={`${node.name} 的操作`} onClick={event => showMenu(event, row)}><MoreHorizontal /></button>
       </div>
-      {!isFile && isOpen && <ul>{node.children.map(child => row(child, depth + 1, !!term && node.name.toLocaleLowerCase().includes(term)))}</ul>}
+      {!files && root.truncated && rows[index + 1]?.root !== root && <p role="status" className="tree-truncated">
+        {root.name} 文件过多，仅显示部分结果。请使用 ⌘K / Ctrl+K 搜索。
+      </p>}
     </li>
   }
 
   const menuRoot = tree.find(root => root.id === menu?.target.rootId)
-  const writable = menuRoot?.exists && !menuRoot.readOnly
+  const writable = menu?.writable && menuRoot?.exists && !menuRoot.readOnly
   const modal = (type: Extract<ModalState, { target: TreeTarget }>['type'], target: TreeTarget) => {
-    setMenu(null)
+    closeMenu()
     actions.setModal({ type, target })
   }
-  const visibleFiles = (filter === 'stars' ? stars : recent)
-    .map(id => index.get(id)).filter(node => node !== undefined).filter(matches)
-  const visibleRoots = tree.filter(matches)
   return <>
     <div className="sidebar-controls">
       <div className="segmented tree-filters" aria-label="文件视图">
         {filters.map(item => <button type="button" key={item.id} aria-pressed={filter === item.id} onClick={() => setFilter(item.id)}>{item.name}</button>)}
       </div>
-      <label className="input-icon"><Search /><input aria-label="筛选文件树" placeholder="筛选文件…" value={query} onChange={event => setQuery(event.target.value)} /></label>
+      <div className="tree-filter-input">
+        <Search aria-hidden="true" />
+        <input ref={filterInput} aria-label="筛选文件树" placeholder="筛选文件…" value={query}
+          onChange={event => { setSearchExpanded({}); setQuery(event.target.value) }} />
+        {term && <span className="tree-match-count" role="status">{matchCount} 项</span>}
+        {query && <button type="button" className="icon-button" aria-label="清除文件筛选" onClick={() => {
+          setQuery('')
+          filterInput.current?.focus()
+        }}><X /></button>}
+      </div>
     </div>
     <div className="panel-scroll">
-      <ul className="tree-list" aria-label="文件列表">
-        {filter === 'all' ? visibleRoots.map(node => row(node, 0)) : visibleFiles.map(node => row(node, 0))}
+      <ul ref={list} className="tree-list" aria-label="文件列表">
+        {rows.map(renderRow)}
       </ul>
-      {(filter === 'all' ? !visibleRoots.length : !visibleFiles.length) && <p className="panel-empty">{term ? '没有匹配的文件' : filter === 'stars' ? '暂无收藏' : filter === 'recent' ? '暂无最近文档' : '尚未挂载目录'}</p>}
+      {!rows.length && <p className="panel-empty">{term ? '没有匹配的文件' : filter === 'stars' ? '暂无收藏' : filter === 'recent' ? '暂无最近文档' : '尚未挂载目录'}</p>}
     </div>
-    {menu && menuRoot && createPortal(<div ref={popup} className="tree-menu popup" aria-label={`${menu.target.name} 的操作`}
-      onContextMenu={event => event.preventDefault()} style={{ left: menu.x, top: menu.y }}>
+    {menu && menuRoot && <TabPopup anchor={menu} label={`${menu.target.name} 的操作`} close={closeMenu} className="tree-menu popup">
       {writable && !menu.target.docId && <>
         <button type="button" onClick={() => modal('create', menu.target)}>新建文档</button>
         <button type="button" onClick={() => modal('create-folder', menu.target)}>新建文件夹</button>
       </>}
       {menu.target.docId && <button type="button" onClick={() => {
-        actions.toggleStar(menu.target.docId!); setMenu(null)
+        actions.toggleStar(menu.target.docId!); closeMenu()
       }}>{stars.includes(menu.target.docId) ? '取消收藏' : '收藏文档'}</button>}
       {writable && !menu.target.root && <>
         <button type="button" onClick={() => modal('rename', menu.target)}>重命名</button>
@@ -221,18 +250,18 @@ export function FileTree() {
       {menu.target.root && <>
         <button type="button" onClick={() => modal('rename', menu.target)}>重命名挂载显示名</button>
         {!menuRoot.builtin && <button type="button" onClick={() => {
-          setMenu(null)
+          closeMenu()
           void actions.updateRoot({ rootId: menuRoot.id, readOnly: !menuRoot.readOnly })
             .catch(error => actions.notify(errorMessage(error)))
         }}>{menuRoot.readOnly ? '切换为可写' : '切换为只读'}</button>}
       </>}
       {revealInFinder && menuRoot?.exists && <button type="button" onClick={() => {
-        void actions.reveal(menu.target).catch(error => actions.notify(errorMessage(error))); setMenu(null)
+        void actions.reveal(menu.target).catch(error => actions.notify(errorMessage(error))); closeMenu()
       }}>在 Finder 中显示</button>}
       {writable && !menu.target.root && <button type="button" className="danger-text" onClick={() => modal('delete', menu.target)}>
         {menu.target.docId ? '移入回收站' : '删除文件夹'}</button>}
       {menu.target.root && !menuRoot?.builtin && <button type="button" onClick={() => modal('unmount', menu.target)}>移除挂载</button>}
       {!writable && !menu.target.docId && !menu.target.root && !(revealInFinder && menuRoot.exists) && <span className="menu-empty">{menuRoot.exists ? '只读挂载' : '目录离线'}</span>}
-    </div>, document.body)}
+    </TabPopup>}
   </>
 }

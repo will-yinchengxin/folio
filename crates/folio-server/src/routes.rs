@@ -16,6 +16,10 @@ use serde_json::{Value, json};
 use std::{convert::Infallible, env, time::Duration};
 
 pub(super) fn router(s: AppState) -> Router {
+    const MIB: usize = 1024 * 1024;
+    // Six bytes per escaped control character, plus room for the JSON envelope.
+    let document = post(command).layer(DefaultBodyLimit::max(97 * MIB));
+    let upload = post(command).layer(DefaultBodyLimit::max(24 * MIB));
     Router::new()
         .route(
             "/api/v1/health",
@@ -23,11 +27,19 @@ pub(super) fn router(s: AppState) -> Router {
         )
         .route("/api/v1/events", get(events))
         .route("/api/v1/assets/raw", get(raw))
-        .route("/api/v1/{*action}", post(command))
+        .route("/api/asset", get(raw))
+        .route("/api/v1/doc/save", document.clone())
+        .route("/api/v1/doc/create", document.clone())
+        .route("/api/v1/doc/diff", document)
+        .route("/api/v1/assets/upload", upload)
+        .route(
+            "/api/v1/{*action}",
+            post(command).layer(DefaultBodyLimit::max(2 * MIB)),
+        )
         .fallback(static_file)
         .method_not_allowed_fallback(|| async { ApiError(Error::missing("接口不存在")) })
-        .layer(DefaultBodyLimit::max(100 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(s.clone(), auth::guard))
+        .layer(middleware::map_response(auth::security_headers))
         .with_state(s)
 }
 
@@ -72,11 +84,30 @@ async fn command(
     OriginalUri(uri): OriginalUri,
     payload: std::result::Result<Json<Value>, JsonRejection>,
 ) -> ApiResult<Json<Value>> {
-    let Json(body) = payload.map_err(|_| Error::invalid("需要合法的 JSON 请求"))?;
+    let Json(body) = payload.map_err(|e| {
+        if e.status() == axum::http::StatusCode::PAYLOAD_TOO_LARGE {
+            Error::too_large("请求正文超过接口大小限制")
+        } else {
+            Error::invalid("需要合法的 JSON 请求")
+        }
+    })?;
     if !body.is_object() {
         return Err(Error::invalid("请求正文必须是对象").into());
     }
     let action = uri.path().trim_start_matches("/api/v1/");
+    // Check decoded UTF-8 bytes before deserializing the rest of the command.
+    let text_field = match action {
+        "doc/save" => Some("text"),
+        "doc/create" => Some("content"),
+        "doc/diff" => Some("draftText"),
+        _ => None,
+    };
+    if text_field
+        .and_then(|key| body[key].as_str())
+        .is_some_and(|text| text.len() > fileio::MAX_BYTES)
+    {
+        return Err(Error::too_large("文档正文超过 16 MiB").into());
+    }
     let variant = match action {
         "bootstrap" => "Bootstrap",
         "tree" => "Tree",
@@ -173,8 +204,15 @@ struct Image {
     doc_id: Option<String>,
     path: Option<String>,
     asset_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "parse_trashed")]
     trashed: bool,
+}
+fn parse_trashed<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<bool, D::Error> {
+    match String::deserialize(d)?.as_str() {
+        "true" | "1" => Ok(true),
+        "false" | "0" => Ok(false),
+        _ => Err(serde::de::Error::custom("trashed 参数无效")),
+    }
 }
 async fn raw(State(s): State<AppState>, uri: Uri) -> ApiResult<Response> {
     let q: Image = serde_urlencoded::from_str(uri.query().unwrap_or(""))

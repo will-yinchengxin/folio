@@ -694,10 +694,7 @@ fn centralized_assets_dedup_txt_references_and_recycling() {
     assert_eq!(skipped["affectedCount"], 0);
 
     // Cleanup unreferenced moves orphan to asset-trash, keeping referenced asset intact.
-    let cleaned = run(
-        &s,
-        json!({"AssetsCleanup":{"mode":"trash_unreferenced"}}),
-    );
+    let cleaned = run(&s, json!({"AssetsCleanup":{"mode":"trash_unreferenced"}}));
     assert_eq!(cleaned["affectedCount"], 1);
     assert_eq!(cleaned["summary"]["trashedCount"], 1);
     assert!(s.asset(&orphan_id, false).is_err());
@@ -1253,4 +1250,452 @@ fn section_edits_and_reorders_snapshot_each_revision_and_reject_stale_writes() {
         assert_eq!(fs::read_to_string(&path).unwrap(), "外部版本");
         assert_eq!(run(&s, json!({"History":{"docId":id}})), history);
     }
+}
+
+fn upload_gif(s: &FolioService, suffix: u8) -> String {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let mut raw = b"GIF89a".to_vec();
+    raw.push(suffix);
+    let result = run(
+        s,
+        json!({"Upload":{
+            "docId":"default:欢迎使用 Folio.md","filename":"photo.gif","contentBase64":STANDARD.encode(raw)
+        }}),
+    );
+    result["assetId"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn cached_asset_read_does_not_reconcile_or_publish() {
+    let t = TempDir::new().unwrap();
+    let s = open(&t);
+    let id = upload_gif(&s, 1);
+    let index = t.path().join("assets/index.json");
+    let before = fs::read(&index).unwrap();
+    let other = t.path().join("assets/2001-01");
+    fs::create_dir(&other).unwrap();
+    fs::write(other.join("0123456789abcdef.gif"), b"GIF89a").unwrap();
+    assert_eq!(s.asset(&id, false).unwrap().1, b"GIF89a\x01");
+    assert_eq!(fs::read(&index).unwrap(), before);
+    fs::remove_file(&index).unwrap();
+    assert!(s.asset(&id, false).is_ok());
+    assert!(!index.exists());
+    assert_eq!(
+        run(&s, json!({"AssetsList":{}}))["summary"]["totalCount"],
+        2
+    );
+    assert!(index.exists());
+}
+
+#[test]
+fn concurrent_asset_reads_follow_atomic_moves_and_uploads() {
+    let t = TempDir::new().unwrap();
+    let s = open(&t);
+    let id = upload_gif(&s, 0);
+    let index = t.path().join("assets/index.json");
+    let barrier = Barrier::new(5);
+    thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                barrier.wait();
+                for _ in 0..100 {
+                    assert_eq!(s.asset(&id, true).unwrap().1, b"GIF89a\x00");
+                    let disk: Value = serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
+                    assert_eq!(disk["items"][&id]["id"], id);
+                }
+            });
+        }
+        barrier.wait();
+        for i in 1..=10 {
+            run(&s, json!({"AssetsTrash":{"ids":[id]}}));
+            assert!(s.asset(&id, false).is_err());
+            upload_gif(&s, i);
+            run(&s, json!({"AssetsRestore":{"ids":[id]}}));
+        }
+    });
+    let disk: Value = serde_json::from_slice(&fs::read(index).unwrap()).unwrap();
+    assert_eq!(disk["items"].as_object().unwrap().len(), 11);
+    assert!(disk["items"][&id]["trashedAtMs"].is_null());
+}
+
+#[test]
+fn snapshots_and_archives_protect_assets_during_cleanup_and_auto_recycling() {
+    let t = TempDir::new().unwrap();
+    let s = open(&t);
+    let id = upload_gif(&s, 1);
+    let uri = format!("folio-asset://{id}");
+    let doc = create(&s, "old", &uri);
+    let saved = run(
+        &s,
+        json!({"Save":{"docId":doc["docId"],"version":doc["version"],"text":"new"}}),
+    );
+    let cleanup = json!({"AssetsCleanup":{"mode":"trash_unreferenced"}});
+    assert_eq!(run(&s, cleanup.clone())["affectedCount"], 0);
+    assert!(s.asset(&id, false).is_ok());
+    run(
+        &s,
+        json!({"Delete":{"docId":doc["docId"],"version":saved["doc"]["version"]}}),
+    );
+    assert_eq!(run(&s, cleanup)["affectedCount"], 0);
+    let other = create(&s, "other", &uri);
+    let item = run(
+        &s,
+        json!({"Delete":{"docId":other["docId"],"version":other["version"]}}),
+    );
+    let purged = run(&s, json!({"TrashDelete":{"id":item["trashItem"]["id"]}}));
+    assert_eq!(purged["recycledAssets"], 0);
+    assert!(s.asset(&id, false).is_ok());
+    run(&s, json!({"AssetsTrash":{"ids":[id],"force":true}}));
+    fail(&s, json!({"AssetsCleanup":{"mode":"empty_trash"}}), 409);
+    assert!(s.asset(&id, true).is_ok());
+}
+
+#[test]
+fn legacy_snapshot_alone_protects_asset() {
+    let t = TempDir::new().unwrap();
+    let s = open(&t);
+    let id = upload_gif(&s, 1);
+    fs::write(
+        t.path().join("backups/kiwear_original.txt"),
+        format!("folio-asset://{id}"),
+    )
+    .unwrap();
+    assert_eq!(
+        run(&s, json!({"AssetsCleanup":{"mode":"trash_unreferenced"}}))["affectedCount"],
+        0
+    );
+    assert!(s.asset(&id, false).is_ok());
+}
+
+#[test]
+fn purge_rechecks_live_and_trashed_references_before_removing_any_files() {
+    let t = TempDir::new().unwrap();
+    let s = open(&t);
+    let id = upload_gif(&s, 1);
+    let orphan = upload_gif(&s, 2);
+    run(&s, json!({"AssetsTrash":{"ids":[orphan,id]}}));
+    let doc = create(&s, "linked", &format!("folio-asset://{id}"));
+    let assert_protected = || {
+        let details = fail(&s, json!({"AssetsCleanup":{"mode":"empty_trash"}}), 409);
+        assert_eq!(details["assetId"], id);
+        fail(&s, json!({"AssetsDelete":{"ids":[orphan,id]}}), 409);
+        assert!(s.asset(&id, true).is_ok() && s.asset(&orphan, true).is_ok());
+    };
+    assert_protected();
+    run(
+        &s,
+        json!({"Delete":{"docId":doc["docId"],"version":doc["version"]}}),
+    );
+    assert_protected();
+}
+
+#[test]
+fn offline_mount_prevents_cleanup_purge_and_automatic_recycling() {
+    let t = TempDir::new().unwrap();
+    let ext = TempDir::new().unwrap();
+    let s = open(&t);
+    let id = upload_gif(&s, 1);
+    let other = upload_gif(&s, 2);
+    run(&s, json!({"AssetsTrash":{"ids":[other]}}));
+    let doc = create(&s, "linked", &format!("folio-asset://{id}"));
+    run(
+        &s,
+        json!({"Delete":{"docId":doc["docId"],"version":doc["version"]}}),
+    );
+    run(&s, json!({"AddRoot":{"path":ext.path()}}));
+    drop(ext);
+    let result = run(&s, json!({"TrashEmpty":{}}));
+    assert_eq!(result["removedCount"], 1);
+    assert_eq!(result["recycledAssets"], 0);
+    assert!(result["recycleWarning"].as_str().unwrap().contains("离线"));
+    for mode in ["empty_trash", "trash_unreferenced"] {
+        assert_eq!(
+            fail(&s, json!({"AssetsCleanup":{"mode":mode}}), 409)["offlineRoots"],
+            true
+        );
+    }
+    fail(&s, json!({"AssetsDelete":{"ids":[other]}}), 409);
+    assert!(s.asset(&id, false).is_ok() && s.asset(&other, true).is_ok());
+}
+
+#[test]
+fn workspace_identity_migrates_and_backup_restores_with_evidence() {
+    let t = TempDir::new().unwrap();
+    let data = t.path().join("data");
+    let path = data.join("workspace.json");
+    let backup = data.join("workspace.json.bak");
+    drop(open(&t));
+    let mut old: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    old.as_object_mut().unwrap().remove("workspaceId");
+    old["starredDocs"] = json!(["default:old.md"]);
+    fs::write(&path, old.to_string()).unwrap();
+    if backup.exists() {
+        fs::remove_file(&backup).unwrap();
+    }
+    let s = open(&t);
+    let b = run(&s, json!({"Bootstrap":{}}));
+    let id = &b["workspace"]["workspaceId"];
+    assert!(id.as_str().is_some_and(|v| !v.is_empty()));
+    assert_eq!(b["workspaceId"], *id);
+    let migrated = fs::read(&path).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&migrated).unwrap()["workspaceId"],
+        *id
+    );
+    run(&s, json!({"Preferences":{"starredDocs":[]}}));
+    assert_eq!(fs::read(&backup).unwrap(), migrated);
+    drop(s);
+    fs::write(&path, b"{broken").unwrap();
+    let restored = run(&open(&t), json!({"Bootstrap":{}}));
+    assert_eq!(restored["workspaceId"], *id);
+    assert_eq!(restored["workspace"]["starredDocs"], old["starredDocs"]);
+    assert_eq!(fs::read(&path).unwrap(), migrated);
+    let bad = fs::read_dir(&data)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| {
+            p.file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("workspace.json.corrupt.")
+        })
+        .unwrap();
+    assert_eq!(fs::read(bad).unwrap(), b"{broken");
+    assert_eq!(run(&open(&t), json!({"Bootstrap":{}}))["workspaceId"], *id);
+    assert_ne!(
+        run(&open(&TempDir::new().unwrap()), json!({"Bootstrap":{}}))["workspaceId"],
+        *id
+    );
+}
+
+#[test]
+fn corrupt_sidecar_is_isolated_but_payload_still_protects_its_image() {
+    let t = TempDir::new().unwrap();
+    let s = open(&t);
+    let id = upload_gif(&s, 1);
+    let trash = t.path().join("backups/trash");
+    fs::create_dir(&trash).unwrap();
+    fs::write(trash.join("good.md"), "good").unwrap();
+    fs::write(trash.join("bad.md"), format!("folio-asset://{id}")).unwrap();
+    fs::write(trash.join("bad.md.meta.json"), "{").unwrap();
+    assert_eq!(run(&s, json!({"Bootstrap":{}}))["trashCount"], 1);
+    assert_eq!(
+        run(&s, json!({"TrashList":{}}))["items"][0]["id"],
+        "good.md"
+    );
+    assert_eq!(
+        run(&s, json!({"AssetsCleanup":{"mode":"trash_unreferenced"}}))["affectedCount"],
+        0
+    );
+    assert!(s.asset(&id, false).is_ok());
+    assert_eq!(run(&s, json!({"TrashEmpty":{}}))["removedCount"], 1);
+    assert!(trash.join("bad.md").is_file());
+}
+
+#[test]
+fn initial_backup_preserves_workspace_identity_before_first_preference_change() {
+    let t = TempDir::new().unwrap();
+    let config = t.path().join("data/workspace.json");
+    let first = run(&open(&t), json!({"Bootstrap":{}}));
+    fs::write(&config, b"{").unwrap();
+    assert_eq!(
+        run(&open(&t), json!({"Bootstrap":{}}))["workspaceId"],
+        first["workspaceId"]
+    );
+
+    let mut legacy: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    legacy.as_object_mut().unwrap().remove("workspaceId");
+    fs::write(&config, legacy.to_string()).unwrap();
+    let migrated = run(&open(&t), json!({"Bootstrap":{}}));
+    fs::write(&config, b"broken again").unwrap();
+    assert_eq!(
+        run(&open(&t), json!({"Bootstrap":{}}))["workspaceId"],
+        migrated["workspaceId"]
+    );
+}
+
+#[test]
+fn unusable_backup_never_displaces_the_damaged_config() {
+    let t = TempDir::new().unwrap();
+    let paths = WorkspacePaths::resolve(Some(t.path()), None).unwrap();
+    let mut config = json!(WorkspaceConfig::load(&paths).unwrap());
+    config["schemaVersion"] = json!(999);
+    let primary = paths.data.join("workspace.json");
+    fs::write(&primary, b"{").unwrap();
+    fs::write(paths.data.join("workspace.json.bak"), config.to_string()).unwrap();
+    assert!(WorkspaceConfig::load(&paths).is_err());
+    assert_eq!(fs::read(primary).unwrap(), b"{");
+}
+
+#[test]
+fn unreadable_history_blocks_cleanup_without_blocking_bootstrap() {
+    let t = TempDir::new().unwrap();
+    let s = open(&t);
+    let id = upload_gif(&s, 1);
+    fs::write(t.path().join("backups/kiwear_original.txt"), [0xff]).unwrap();
+    assert!(run(&s, json!({"Bootstrap":{}}))["workspaceId"].is_string());
+    fail(
+        &s,
+        json!({"AssetsCleanup":{"mode":"trash_unreferenced"}}),
+        409,
+    );
+    assert!(s.asset(&id, false).is_ok());
+}
+
+#[test]
+fn purge_sees_external_edit_without_waiting_for_watcher() {
+    let t = TempDir::new().unwrap();
+    let s = open(&t);
+    let id = upload_gif(&s, 1);
+    run(&s, json!({"AssetsTrash":{"ids":[id]}}));
+    fs::write(
+        t.path().join("notes/external.md"),
+        format!("folio-asset://{id}"),
+    )
+    .unwrap();
+    fail(&s, json!({"AssetsDelete":{"ids":[id]}}), 409);
+    assert!(s.asset(&id, true).is_ok());
+}
+
+fn assert_scan_blocks_purge(s: &FolioService, id: &str) {
+    assert!(run(s, json!({"Bootstrap":{}}))["workspaceId"].is_string());
+    for command in [
+        json!({"AssetsDelete":{"ids":[id]}}),
+        json!({"AssetsCleanup":{"mode":"empty_trash"}}),
+        json!({"AssetsCleanup":{"mode":"trash_unreferenced"}}),
+    ] {
+        fail(s, command, 409);
+        assert!(s.asset(id, true).is_ok());
+    }
+}
+
+#[cfg(unix)]
+fn block_access(path: &Path) -> impl Drop + '_ {
+    use std::os::unix::fs::PermissionsExt;
+    struct Restore<'a>(&'a Path, fs::Permissions);
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            fs::set_permissions(self.0, self.1.clone()).unwrap();
+        }
+    }
+    let restore = Restore(path, fs::metadata(path).unwrap().permissions());
+    fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+    restore
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_asset_trash_directory_does_not_block_bootstrap() {
+    let t = TempDir::new().unwrap();
+    let s = open(&t);
+    let id = upload_gif(&s, 1);
+    run(&s, json!({"AssetsTrash":{"ids":[id]}}));
+    drop(s);
+    let path = t.path().join("backups/asset-trash");
+    let restore = block_access(&path);
+    let cold = open(&t);
+    let boot = run(&cold, json!({"Bootstrap":{}}));
+    assert!(boot["workspaceId"].is_string());
+    assert_eq!(
+        boot["assetSummary"],
+        json!({"totalCount":0,"totalBytes":0,"savedBytes":0,"referencedCount":0,
+               "unreferencedCount":0,"unreferencedBytes":0,"trashedCount":0,
+               "trashedBytes":0,"offlineRoots":false})
+    );
+    for command in [
+        json!({"AssetsDelete":{"ids":[id]}}),
+        json!({"AssetsCleanup":{"mode":"empty_trash"}}),
+        json!({"AssetsCleanup":{"mode":"trash_unreferenced"}}),
+    ] {
+        fail(&cold, command, 409);
+    }
+    drop(restore);
+    assert!(cold.asset(&id, true).is_ok());
+    assert_eq!(
+        run(&cold, json!({"Bootstrap":{}}))["assetSummary"]["trashedCount"],
+        1
+    );
+}
+
+#[cfg(unix)]
+fn blocked_asset_scan(path: &str, directory: bool) {
+    let t = TempDir::new().unwrap();
+    let s = open(&t);
+    let id = upload_gif(&s, 1);
+    run(&s, json!({"AssetsTrash":{"ids":[id]}}));
+    let path = t.path().join(path);
+    let file = if directory {
+        path.join("hidden.md")
+    } else {
+        path.clone()
+    };
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(file, format!("folio-asset://{id}")).unwrap();
+    let _restore = block_access(&path);
+    assert!(security::online(
+        &t.path().canonicalize().unwrap().join("notes")
+    ));
+    assert_scan_blocks_purge(&s, &id);
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_subdirectory_blocks_asset_purge() {
+    blocked_asset_scan("notes/private", true);
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_document_blocks_asset_purge() {
+    blocked_asset_scan("notes/locked.md", false);
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_trash_payload_blocks_asset_purge() {
+    blocked_asset_scan("backups/trash/locked.txt", false);
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_trash_directory_blocks_asset_purge_but_not_bootstrap() {
+    blocked_asset_scan("backups/trash", true);
+}
+
+#[test]
+fn invalid_or_oversized_documents_block_asset_purge() {
+    let t = TempDir::new().unwrap();
+    let s = open(&t);
+    let id = upload_gif(&s, 1);
+    run(&s, json!({"AssetsTrash":{"ids":[id]}}));
+    for path in ["notes/bad.md", "backups/trash/folder/bad.txt"] {
+        let path = t.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, [0xff]).unwrap();
+        assert_scan_blocks_purge(&s, &id);
+        fs::File::create(&path)
+            .unwrap()
+            .set_len(fileio::MAX_BYTES as u64 + 1)
+            .unwrap();
+        assert_scan_blocks_purge(&s, &id);
+        fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
+fn incomplete_scan_skips_automatic_recycling() {
+    let t = TempDir::new().unwrap();
+    let s = open(&t);
+    let id = upload_gif(&s, 1);
+    let doc = create(&s, "linked", &format!("folio-asset://{id}"));
+    run(
+        &s,
+        json!({"Delete":{"docId":doc["docId"],"version":doc["version"]}}),
+    );
+    fs::write(t.path().join("notes/bad.md"), [0xff]).unwrap();
+    let result = run(&s, json!({"TrashEmpty":{}}));
+    assert_eq!(result["recycledAssets"], 0);
+    assert!(result["recycleWarning"].is_string());
+    assert!(s.asset(&id, false).is_ok());
 }

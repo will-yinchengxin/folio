@@ -39,7 +39,9 @@ export function ConflictModal({ docId, close }: { docId: string; close(): void }
   async function overwrite() {
     if (!comparison || locked || current()?.text !== draft) return
     if (!draft.trim() && !confirm) return setConfirm(true)
+    const epoch = store.getState().bootstrapEpoch
     await save(docId, confirm, comparison.version)
+    if (store.getState().bootstrapEpoch !== epoch) return
     if (!current()?.dirty) close()
     else { setRevision(v => v + 1); notify('覆盖未完成，已保留草稿并刷新比较') }
   }
@@ -62,8 +64,9 @@ export function ConflictModal({ docId, close }: { docId: string; close(): void }
       {confirm && <span role="alert">继续将清空磁盘正文。</span>}
       <button className="button" onClick={() => void copyText(draft, notify)}>复制草稿</button>
       <button className="button" disabled={tab?.saving} onClick={async () => {
+        const epoch = store.getState().bootstrapEpoch
         await reload(docId, false)
-        if (!current()?.dirty) close()
+        if (store.getState().bootstrapEpoch === epoch && !current()?.dirty) close()
       }}>放弃修改并重载</button>
       <button className="button" disabled={locked} onClick={() => {
         if (disk) useDiskVersion(docId, disk)

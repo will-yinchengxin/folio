@@ -22,6 +22,12 @@ impl FolioError {
     pub fn invalid(msg: impl Into<String>) -> Self {
         Self::new("VALIDATION_ERROR", msg)
     }
+    pub fn unauthorized(msg: impl Into<String>) -> Self {
+        Self::new("UNAUTHORIZED", msg)
+    }
+    pub fn too_large(msg: impl Into<String>) -> Self {
+        Self::new("PAYLOAD_TOO_LARGE", msg)
+    }
     pub fn forbidden(msg: impl Into<String>) -> Self {
         Self::new("FORBIDDEN", msg)
     }
@@ -43,6 +49,8 @@ impl FolioError {
     pub fn status(&self) -> u16 {
         match self.code {
             "VALIDATION_ERROR" => 400,
+            "UNAUTHORIZED" => 401,
+            "PAYLOAD_TOO_LARGE" => 413,
             "FORBIDDEN" => 403,
             "NOT_FOUND" => 404,
             "CONFLICT" => 409,

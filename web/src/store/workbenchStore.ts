@@ -13,8 +13,10 @@ import type {
 import type {
   ContentTarget, Cursor, InlineEdit, ModalState, Preferences, RailView, Tab, TreeTarget, ViewMode,
 } from '../types/ui'
-import { createDraftStore } from './drafts'
+import { createDraftStore, sameDraft } from './drafts'
 import type { Draft, DraftResult, DraftStore } from './drafts'
+import { loadUiPreferences, saveUiPreferences, type UiPreferences } from './uiPreferences'
+import { installAutoSave } from './autoSave'
 
 const defaults: Preferences = {
   theme: 'native', fontSize: 'md', contentWidth: 'comfortable',
@@ -47,20 +49,39 @@ export const baseName = (path: string) => path.slice(path.lastIndexOf('/') + 1)
 export const idPath = (id: string) => id.slice(id.indexOf(':') + 1)
 export const documentName = (tab: Tab) => tab.document?.doc.name ?? baseName(idPath(tab.id))
 
+export function tabAssetIds(tabs: Tab[]) {
+  const ids = new Set<string>()
+  for (const tab of tabs) {
+    if (tab.dirty) for (const id of extractAssetIds(tab.text)) ids.add(id)
+    if (tab.inline) {
+      for (const id of extractAssetIds(tab.inline.title)) ids.add(id)
+      for (const id of extractAssetIds(tab.inline.value)) ids.add(id)
+    }
+  }
+  return ids
+}
+
+export function treeDocIds(tree: RootNode[]) {
+  const ids = new Set<string>()
+  const visit = (node: RootNode | RootNode['children'][number]) => {
+    if (node.type === 'file') ids.add(node.docId)
+    else node.children.forEach(visit)
+  }
+  tree.forEach(visit)
+  return ids
+}
+
 const emptyAssetSummary: AssetSummary = {
   totalCount: 0, totalBytes: 0, savedBytes: 0, referencedCount: 0,
   unreferencedCount: 0, unreferencedBytes: 0, trashedCount: 0, trashedBytes: 0, offlineRoots: false,
 }
-const loadingTab = (id: string): Tab => ({
-  id, document: null, text: '', baseVersion: '', dirty: false, saving: false, externalChanged: false, cursor: initialCursor,
-})
-
-interface Workbench {
+export interface Workbench {
   api: ApiClient
   visibleLine: number
   setVisibleLine(line: number): void
   setDocPrefs(id: string, patch: Fields): void
   restoreSnapshot(id: string, snapshotId: string, version: string, confirmEmpty: boolean): Promise<void>
+  bootstrapEpoch: number
   ready: boolean
   startupError: string | null
   tauri: boolean
@@ -77,6 +98,13 @@ interface Workbench {
   stars: string[]
   recent: string[]
   tabs: Tab[]
+  cursorByDocId: Record<string, Cursor>
+  draftWarning: string | null
+  draftConflicts: string[]
+  draftRevision: number
+  keepDraft(id: string): void
+  retryDrafts(): void
+  dispose(): void
   activeDocId: string | null
   history: string[]
   historyIndex: number
@@ -84,17 +112,25 @@ interface Workbench {
   view: ViewMode
   modeById: Partial<Record<string, ViewMode>>
   prefs: Preferences
+  uiPrefs: UiPreferences
   modal: ModalState | null
   toast: { id: number; message: string } | null
   connection: Connection
   changingTree: boolean
   jump: ContentTarget | null
-  treeFocus: FolderLocation | null
+  treeFocus: (FolderLocation & { docId?: string }) | null
   compactPanel: 'sidebar' | 'inspector' | null
+  closeCompactPanel(): void
+  zenMode: boolean
+  setZenMode(next: boolean): void
+  toggleZenMode(): void
   bootstrap(): Promise<void>
   openDoc(id: string, line?: number): Promise<void>
   retryDoc(id: string): Promise<void>
   closeTab(id: string): void
+  requestCloseTab(id: string): void
+  togglePin(id: string): void
+  closeTabs(id: string, scope: 'others' | 'right' | 'saved'): void
   navigate(step: -1 | 1): void
   edit(id: string, text: string): void
   setCursor(id: string, cursor: Cursor): void
@@ -107,7 +143,7 @@ interface Workbench {
   onEvent(event: WorkspaceEvent): Promise<void>
   setConnection(connection: Connection): void
   setRail(rail: RailView): void
-  focusFolder(folder: FolderLocation): void
+  focusFolder(folder: FolderLocation & { docId?: string }): void
   togglePanel(panel: 'sidebar' | 'inspector'): void
   assetUrl(id: string, path: string): string
   assetRawUrl(assetId: string, trashed?: boolean): string
@@ -119,6 +155,13 @@ interface Workbench {
   notify(message: string): void
   clearToast(id: number): void
   setPrefs(patch: Partial<Preferences>): void
+  setUiPrefs(patch: Partial<UiPreferences>): void
+  listDrafts(): Draft[]
+  listLegacyDrafts(): Draft[]
+  claimLegacyDraft(draft: Draft): void
+  discardOrphan(id: string): void
+  openDraft(draft: Draft): Promise<void>
+  discardDraft(draft: Draft): Promise<void>
   toggleStar(id: string): void
   search(query: SearchQuery, signal?: AbortSignal): Promise<SearchResult>
   refreshTrash(): Promise<void>
@@ -134,7 +177,7 @@ interface Workbench {
   unmount(rootId: string): Promise<void>
   pickFolder(): Promise<string | null>
   reveal(target: TreeTarget): Promise<void>
-  create(target: FolderLocation, name: string, folder: boolean): Promise<void>
+  create(target: FolderLocation, name: string, folder: boolean, content?: string): Promise<void>
   rename(target: TreeTarget, name: string): Promise<void>
   move(target: TreeTarget, folder: FolderLocation): Promise<void>
   remove(target: TreeTarget): Promise<void>
@@ -143,70 +186,140 @@ interface Workbench {
 }
 
 export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = createDraftStore(), tauri = false) {
+  let disposed = false
+  let disconnect: () => void
+  let unwatch: () => void
   const store = createStore<Workbench>((set, get) => {
-    let boot: Promise<void> | undefined
+    let bootstrapEpoch = 0
+    const stale = (epoch: number) => disposed || epoch !== bootstrapEpoch
+    // Editors may still hold an upload callback while preparing image bytes.
+    function workspaceApi(epoch: number): ApiClient {
+      function requireReady() {
+        if (!get().ready || stale(epoch)) throw new Error('工作区尚未就绪或已切换。')
+      }
+      return {
+        ...api,
+        async post(route, body, signal) { requireReady(); return api.post(route, body, signal) },
+        async uploadAsset(...args) { requireReady(); return api.uploadAsset(...args) },
+        async updateRoot(body) { requireReady(); return api.updateRoot(body) },
+      }
+    }
+    const reportError = (epoch: number) => (error: unknown) => {
+      if (!stale(epoch)) get().notify(errorMessage(error))
+    }
     let refreshTimer: ReturnType<typeof setTimeout> | undefined
     let workspaceRevision = 0
     let sequence = 0
-    let notifiedDraft = false
+    const acknowledged = new Set<string>()
     let prefsTimer: ReturnType<typeof setTimeout> | undefined
     let pendingPrefs: PrefsPatch = {}
     let prefsQueue = Promise.resolve()
+    let hadPins = false
     const requests = new Map<string, symbol>()
     const reloadRequests = new Map<string, symbol>()
     const backlinksRequests = new Map<string, symbol>()
     const pendingEvents = new Map<string, WorkspaceEvent>()
     const deferredEvents: WorkspaceEvent[] = []
 
-    const compact = () => globalThis.matchMedia?.('(max-width: 760px)').matches ?? false
+    const compact = () => globalThis.matchMedia?.('(max-width: 760px)').matches ?? (window.innerWidth <= 760)
     const activeDraftAssetIds = () => {
-      const ids = new Set<string>()
-      for (const tab of get().tabs) {
-        if (tab.dirty) for (const id of extractAssetIds(tab.text)) ids.add(id)
-      }
-      for (const draft of drafts.list()) {
+      const ids = tabAssetIds(get().tabs)
+      for (const draft of [...drafts.list(), ...drafts.legacyRecords()]) {
         for (const id of extractAssetIds(draft.text)) ids.add(id)
       }
       return [...ids]
     }
     const find = (id: string) => get().tabs.find(tab => tab.id === id)
+    // Object spread snapshots getters. Reattach the live compatibility accessor on tab creation/patch.
+    function liveTab(tab: Omit<Tab, 'cursor'>): Tab {
+      return { ...tab, get cursor() { return get().cursorByDocId[this.id] ?? initialCursor } }
+    }
+    const loadingTab = (id: string, pinned = false) => liveTab({
+      id, document: null, text: '', baseVersion: '', dirty: false, localEdited: false, saving: false, externalChanged: false,
+      ...(pinned ? { pinned } : {}),
+    })
     const updateTab = (id: string, patch: Partial<Tab>) =>
-      set(state => ({ tabs: state.tabs.map(tab => tab.id === id ? { ...tab, ...patch } : tab) }))
+      set(state => ({ tabs: state.tabs.map(tab => tab.id === id ? liveTab({ ...tab, ...patch }) : tab) }))
 
     function warnDraft(result: DraftResult) {
-      if (result === 'stored' || notifiedDraft) return
-      notifiedDraft = true
-      get().notify(result === 'quota' ? '浏览器草稿空间已满。草稿保留在当前页面，请及时保存。' :
-        '浏览器草稿存储不可用。草稿保留在当前页面，请及时保存。')
+      if (result === 'stored') {
+        if (get().draftWarning && !drafts.hasPending()) set({ draftWarning: null })
+        return
+      }
+      const draftWarning = result === 'quota' ? '浏览器草稿空间已满。草稿保留在当前页面，请及时保存。' :
+        '浏览器草稿存储不可用。草稿保留在当前页面，请及时保存。'
+      if (get().draftWarning !== draftWarning) {
+        set({ draftWarning })
+        get().notify(draftWarning)
+      }
     }
     // If the server moved a file but a concurrent draft occupies its new
     // key, keep edits under the old key until this tab is saved or discarded.
     const retainedKeys = new Map<string, string>()
     const draftKey = (id: string) => retainedKeys.get(id) ?? id
+    function setConflict(id: string, conflict: boolean) {
+      const ids = get().draftConflicts
+      if (ids.includes(id) !== conflict) set({ draftConflicts: conflict ? [...ids, id] : ids.filter(item => item !== id) })
+    }
+    function checkDraft(id: string, recover = false, afterWrite = false) {
+      const tab = find(id)
+      if (!tab?.document) return
+      const { conflict, draft, single } = drafts.recovery(draftKey(id), tab.document.doc.text, tab.text)
+      // Another session can advance its draft during a save. Keep that
+      // conflict visible even after our own text has become the disk version.
+      const competing = !tab.dirty && !!draft && (afterWrite || get().draftConflicts.includes(id))
+      setConflict(id, (conflict || competing) && !acknowledged.has(id))
+      // A legacy record may have been readable but too large to migrate.
+      if (recover && !tab.dirty && drafts.hasPending(draftKey(id))) flushDrafts()
+      if (recover && draft && !competing && !tab.orphaned && !acknowledged.has(id) && !tab.dirty && !tab.inline && !tab.saving) {
+        const restoredFrom = single && draft.ownerId !== drafts.owner(draft.docId) ? draft : undefined
+        updateTab(id, { ...fromDocument(tab.document, tab, draft), restoredFrom })
+        get().notify('已恢复本地草稿，可在偏好设置中查看。')
+      }
+    }
+    function takeOver(tab: Tab) {
+      if (!tab.restoredFrom) return
+      warnDraft(drafts.removeIfSame(tab.restoredFrom))
+      updateTab(tab.id, { restoredFrom: undefined })
+    }
+    function afterFlush(result: DraftResult, keys: string[]) {
+      warnDraft(result)
+      for (const tab of get().tabs) {
+        const key = draftKey(tab.id)
+        if (!keys.includes(key)) continue
+        if (tab.localEdited && !drafts.hasPending(key)) takeOver(tab)
+        if (!acknowledged.has(tab.id)) checkDraft(tab.id)
+      }
+    }
+    function flushDrafts() { warnDraft(drafts.flush()) }
     function submittedDraft(tab: Tab) {
       const draft = drafts.get(draftKey(tab.id))
       return draft?.text === tab.text ? draft : null
     }
     function persistDraft(tab: Tab, previous?: Draft | null, afterWrite = false) {
       const key = draftKey(tab.id)
+      if (afterWrite) takeOver(tab)
       if (!tab.dirty) {
         warnDraft(drafts.clearSaved(key, tab.text, previous))
         retainedKeys.delete(tab.id)
+        checkDraft(tab.id, false, afterWrite)
         return
       }
-      const latest = afterWrite ? drafts.get(key) : null
-      if (latest && latest.ownerId !== drafts.windowId && latest.text !== tab.text) {
-        get().notify('另一窗口的草稿已保留，当前编辑仍在本页，请及时保存。')
-        return
+      const content = { baseVersion: tab.baseVersion, text: tab.text, label: documentName(tab) }
+      if (afterWrite || disposed) {
+        warnDraft(drafts.set(key, content))
+        checkDraft(tab.id)
+      } else {
+        warnDraft(drafts.scheduleWrite(key, content, afterFlush))
       }
-      warnDraft(drafts.set(key, { baseVersion: tab.baseVersion, text: tab.text, label: documentName(tab) }))
     }
-    function fromDocument(result: DocumentResult, tab: Tab, draft = drafts.get(draftKey(tab.id))): Tab {
+    function fromDocument(result: DocumentResult, tab: Tab, draft: Draft | null = null): Tab {
       const dirty = draft !== null && draft.text !== result.doc.text
       return {
         ...tab, pendingOrder: undefined, document: result, text: dirty ? draft.text : result.doc.text,
         baseVersion: dirty ? draft.baseVersion : result.doc.version,
-        dirty, externalChanged: dirty && draft.baseVersion !== result.doc.version, error: undefined,
+        dirty, localEdited: false, restoredFrom: undefined, orphaned: false, orphanedDraftRev: undefined,
+        externalChanged: dirty && draft.baseVersion !== result.doc.version, error: undefined,
       }
     }
 
@@ -215,41 +328,85 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
       const patch = pendingPrefs
       pendingPrefs = {}
       if (Object.keys(patch).length) {
+        const epoch = bootstrapEpoch
         prefsQueue = prefsQueue.then(async () => {
+          if (stale(epoch)) return
           try { await api.post('prefs/update', patch) }
-          catch (error) { get().notify(errorMessage(error)) }
+          catch (error) { reportError(epoch)(error) }
         })
       }
       return prefsQueue
     }
     function queuePrefs(patch: PrefsPatch) {
+      if (!get().ready) return
       pendingPrefs = { ...pendingPrefs, ...patch, preferences: { ...pendingPrefs.preferences, ...patch.preferences } }
+      if (disposed) return
       clearTimeout(prefsTimer)
       prefsTimer = setTimeout(() => { if (!get().changingTree) void flushPrefs() }, 120)
     }
     function navigationPrefs() {
       const { tabs, activeDocId, recent } = get()
-      queuePrefs({ preferences: { openTabs: tabs.map(tab => tab.id), lastDocId: activeDocId }, recentDocs: recent })
+      const pinnedTabs = tabs.filter(tab => tab.pinned).map(tab => tab.id)
+      const pins: Fields = hadPins || pinnedTabs.length ? { pinnedTabs } : {}
+      hadPins = pinnedTabs.length > 0
+      queuePrefs({ preferences: { openTabs: tabs.map(tab => tab.id), lastDocId: activeDocId, ...pins }, recentDocs: recent })
+    }
+
+    function removeTabs(ids: Set<string>) {
+      if (!ids.size) return
+      flushDrafts()
+      const cursorByDocId = { ...get().cursorByDocId }
+      for (const id of ids) {
+        acknowledged.delete(id)
+        delete cursorByDocId[id]
+      }
+      set({ cursorByDocId, draftConflicts: get().draftConflicts.filter(id => !ids.has(id)) })
+      const { tabs, activeDocId } = get()
+      for (const id of ids) {
+        requests.delete(id)
+        reloadRequests.delete(id)
+        backlinksRequests.delete(id)
+        pendingEvents.delete(id)
+      }
+      const remaining = tabs.filter(tab => !ids.has(tab.id))
+      if (activeDocId && ids.has(activeDocId)) {
+        const position = tabs.findIndex(tab => tab.id === activeDocId)
+        const adjacent = tabs.slice(position + 1).find(tab => !ids.has(tab.id)) ??
+          tabs.slice(0, position).reverse().find(tab => !ids.has(tab.id))
+        if (adjacent) {
+          set({ tabs: remaining })
+          void get().openDoc(adjacent.id)
+          return
+        }
+        set({ tabs: remaining, activeDocId: null, view: 'read', jump: null, treeFocus: null })
+      } else set({ tabs: remaining })
+      navigationPrefs()
     }
 
     async function load(id: string) {
+      if (!get().ready) return
+      const epoch = bootstrapEpoch
       if (requests.has(id)) return
       const roots = get().roots
       const request = Symbol()
       requests.set(id, request)
       try {
         const result = await api.read(id)
+        if (stale(epoch)) return
         const tab = find(id)
         if (requests.get(id) !== request || !tab || tab.document) return
         if (roots !== get().roots) {
           const root = get().roots.find(item => item.id === result.doc.rootId)
           if (root) result.doc = { ...result.doc, rootName: root.name, readOnly: root.readOnly }
         }
+        if (result.doc.docId !== id) throw new Error('读取结果与请求的文档不一致。')
+        drafts.matchLegacy(id, result.doc.version)
         updateTab(id, fromDocument(result, tab))
+        checkDraft(id, true)
       } catch (error) {
-        if (requests.get(id) === request && find(id)) updateTab(id, { error: errorMessage(error) })
+        if (!stale(epoch) && requests.get(id) === request && find(id)) updateTab(id, { error: errorMessage(error) })
       } finally {
-        if (requests.get(id) === request) {
+        if (!stale(epoch) && requests.get(id) === request) {
           requests.delete(id)
           const event = pendingEvents.get(id)
           pendingEvents.delete(id)
@@ -267,23 +424,28 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
     }
 
     function remap(translate: (id: string) => string | null, preserveDrafts = false, movedDoc?: DocumentDto) {
+      flushDrafts()
       const state = get()
       const { tabs, activeDocId, history, historyIndex, modeById, recent, stars, jump } = state
+      const moved = new Set<string>()
       const draftList = drafts.list()
       for (const draft of draftList) {
         const nextId = translate(draft.docId)
         if (nextId === draft.docId) continue
         if (nextId) {
+          if (moved.has(draft.docId)) continue
+          moved.add(draft.docId)
           const result = drafts.move(draft.docId, nextId)
           if (typeof result === 'object') {
             if (find(draft.docId)?.dirty) retainedKeys.set(nextId, draft.docId)
             get().notify('文件已移动，目标已有草稿。两份草稿均已保留，当前编辑仍在原路径下。')
           } else warnDraft(result)
-        } else if (!preserveDrafts && draft.ownerId === drafts.windowId) {
+        } else if (!preserveDrafts && draft.ownerId === drafts.owner(draft.docId)) {
           warnDraft(drafts.clearSaved(draft.docId, draft.text, draft))
         }
       }
       const updated: Tab[] = []
+      const cursorByDocId: Record<string, Cursor> = {}
       const ids = new Set<string>()
       for (const tab of tabs) {
         const id = translate(tab.id)
@@ -295,6 +457,7 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
         }
         if (!id || ids.has(id)) continue
         ids.add(id)
+        if (state.cursorByDocId[tab.id]) cursorByDocId[id] = tab.cursor
         if (id === tab.id) {
           updated.push(tab)
           continue
@@ -304,10 +467,12 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
           ...tab.document,
           doc: movedDoc?.docId === id ? movedDoc : { ...tab.document.doc, docId: id, relPath, name: baseName(relPath) },
         }
-        const updatedTab = { ...tab, id, document, error: undefined }
+        const movedSource = tab.restoredFrom && { ...tab.restoredFrom, docId: draftKey(id), rev: tab.restoredFrom.rev ?? 0 }
+        const restoredFrom = movedSource && drafts.list(movedSource.docId).find(item => sameDraft(item, movedSource))
+        const updatedTab = liveTab({ ...tab, id, document, restoredFrom, error: undefined })
         if (document && movedDoc?.docId === id && tab.dirty) {
-          updated.push({ ...updatedTab, externalChanged: tab.baseVersion !== document.doc.version })
-        } else updated.push(document && movedDoc?.docId === id ? fromDocument(document, updatedTab) : updatedTab)
+          updated.push(liveTab({ ...updatedTab, externalChanged: tab.baseVersion !== document.doc.version }))
+        } else updated.push(document && movedDoc?.docId === id ? liveTab(fromDocument(document, updatedTab)) : updatedTab)
       }
       let active = activeDocId ? translate(activeDocId) : null
       if (!active && activeDocId) {
@@ -334,6 +499,8 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
       const remapList = (list: string[]) => [...new Set(list.map(translate).filter(id => id !== null))]
       const jumpId = jump && translate(jump.docId)
       set({
+        cursorByDocId,
+        draftConflicts: remapList(get().draftConflicts),
         tabs: updated, activeDocId: active, history: trail, historyIndex: index, modeById: modes,
         view: (active && modes[active]) || 'read', stars: remapList(stars), recent: remapList(recent),
         jump: jumpId && jump ? { ...jump, docId: jumpId } : null,
@@ -363,25 +530,31 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
         const doc = document.doc
         const root = roots.find(item => item.id === doc.rootId)
         if (!root || (doc.rootName === root.name && doc.readOnly === root.readOnly)) return tab
-        return { ...tab, document: { ...document, doc: { ...doc, rootName: root.name, readOnly: root.readOnly } } }
+        return liveTab({ ...tab, document: { ...document, doc: { ...doc, rootName: root.name, readOnly: root.readOnly } } })
       }) }))
     }
-    async function changeTree(action: () => Promise<void>) {
+    async function changeTree(action: (epoch: number) => Promise<void>) {
+      if (!get().ready) return
+      const epoch = bootstrapEpoch
       if (get().changingTree || get().tabs.some(tab => tab.saving)) throw new Error('请等待当前文件操作完成')
+      flushDrafts()
       set({ changingTree: true })
       workspaceRevision++
       try {
         await flushPrefs()
-        await action()
+        if (!stale(epoch)) await action(epoch)
       } finally {
-        workspaceRevision++
-        set({ changingTree: false })
-        void flushPrefs()
-        for (const event of deferredEvents.splice(0)) void get().onEvent(event)
-        scheduleRefresh()
+        if (!stale(epoch)) {
+          workspaceRevision++
+          set({ changingTree: false })
+          void flushPrefs()
+          for (const event of deferredEvents.splice(0)) void get().onEvent(event)
+          scheduleRefresh()
+        }
       }
     }
     function scheduleRefresh() {
+      if (disposed) return
       clearTimeout(refreshTimer)
       refreshTimer = setTimeout(() => { void refreshWorkspace() }, 110)
     }
@@ -397,113 +570,206 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
         set({ tags: tags.tags, trash: trash.items, trashCount: trash.items.length })
         const active = get().activeDocId
         if (active && find(active)?.document) await get().refreshBacklinks(active)
-        if (get().rail === 'assets') await get().refreshAssets()
+        if (revision === workspaceRevision && get().rail === 'assets') await get().refreshAssets()
       } catch (error) {
-        if (get().connection === 'online') get().notify(errorMessage(error))
+        if (revision === workspaceRevision && get().connection === 'online') get().notify(errorMessage(error))
       }
     }
 
+    function draftsChanged() { set(state => ({ draftRevision: state.draftRevision + 1 })) }
+    const sourceDraft = (key: string, ownerId?: string) => drafts.list(key).find(item => item.ownerId === ownerId)
+    function reconcilePassive(tab: Tab, source: Draft | undefined) {
+      if (!tab.document || !tab.restoredFrom || tab.localEdited || tab.inline || tab.saving || tab.orphaned) return
+      if (!source || tab.externalChanged || source.baseVersion !== tab.document.doc.version) {
+        // A save can withdraw the source before or after its doc_changed event.
+        void get().reload(tab.id)
+      } else if (!sameDraft(source, tab.restoredFrom)) {
+        updateTab(tab.id, { ...fromDocument(tab.document, tab, source), restoredFrom: source })
+      }
+    }
+    unwatch = drafts.watch((key, _eventDraft, ownerId) => {
+      if (!get().ready) return
+      draftsChanged()
+      const tab = get().tabs.find(item => draftKey(item.id) === key)
+      if (!tab) return
+      acknowledged.delete(tab.id)
+      // Removing the previous revision after publication is not a withdrawal.
+      const draft = sourceDraft(key, ownerId)
+      if (tab.restoredFrom?.ownerId === ownerId) reconcilePassive(tab, draft)
+      if (draft?.text !== tab.text) {
+        get().notify(draft ? '另一窗口已更新此文档的草稿。' : '另一窗口已清除此文档的草稿。')
+      }
+      checkDraft(tab.id, !!draft)
+    })
     const queuedSaves = new Set<string>()
     function finishWrite(id: string) {
       const event = pendingEvents.get(id)
       pendingEvents.delete(id)
       if (event) void get().onEvent(event)
+      const tab = find(id)
+      if (tab?.restoredFrom) reconcilePassive(tab, sourceDraft(draftKey(id), tab.restoredFrom.ownerId))
       if (queuedSaves.delete(id) && !find(id)?.externalChanged) void get().save(id)
     }
 
     return {
-      api, visibleLine: 1,
+      api: workspaceApi(bootstrapEpoch), visibleLine: 1, cursorByDocId: {}, draftWarning: null, draftConflicts: [], draftRevision: 0,
+      retryDrafts() { if (get().ready) flushDrafts() },
+      keepDraft(id) {
+        if (!get().ready) return
+        acknowledged.add(id)
+        updateTab(id, { localEdited: true })
+        setConflict(id, false)
+      },
+      dispose() {
+        if (disposed) return
+        disposed = true
+        disconnect()
+        clearTimeout(refreshTimer)
+        clearTimeout(prefsTimer)
+        workspaceRevision++
+        requests.clear()
+        queuedSaves.clear()
+        flushDrafts()
+      },
       setVisibleLine(line) { if (get().visibleLine !== line) set({ visibleLine: line }) },
       setDocPrefs(id, patch) {
+        if (!get().ready) return
         const current = find(id)?.document
         if (!current) return
         updateTab(id, { document: { ...current, docPrefs: { ...current.docPrefs, ...patch } } })
+        const epoch = bootstrapEpoch
         prefsQueue = prefsQueue.then(async () => {
+          if (stale(epoch)) return
           try { await api.post('prefs/update', { docId: id, docPrefs: patch }) }
-          catch (error) { get().notify(errorMessage(error)) }
+          catch (error) { reportError(epoch)(error) }
         })
       },
       async restoreSnapshot(id, snapshotId, version, confirmEmpty) {
+        if (!get().ready) return
+        const epoch = bootstrapEpoch
+        flushDrafts()
         const tab = find(id)
-        if (!tab?.document || tab.document.doc.readOnly || tab.saving || get().changingTree)
+        if (!tab?.document || tab.orphaned || tab.document.doc.readOnly || tab.saving || get().changingTree)
           throw new Error('当前无法恢复快照')
         const submitted = submittedDraft(tab)
         updateTab(id, { saving: true })
         try {
           const saved = await api.post('doc/restore', { docId: id, snapshotId, version, confirmEmpty })
-          const current = find(id)!
+          if (stale(epoch)) return
+          const current = find(id)
+          if (!current) return
+          if (current.orphaned) { updateTab(id, { saving: false }); return }
           const text = current.text === tab.text ? saved.doc.text : current.text
+          const dirty = text !== saved.doc.text
           const next = { ...current, document: saved, text, baseVersion: saved.doc.version,
-            dirty: text !== saved.doc.text, externalChanged: false, saving: false }
+            dirty, localEdited: dirty, externalChanged: false, saving: false }
           updateTab(id, next)
           persistDraft(next, submitted, true)
           scheduleRefresh()
         } catch (error) {
+          if (stale(epoch)) return
           updateTab(id, { saving: false })
           throw error
-        } finally { finishWrite(id) }
+        } finally { if (!stale(epoch)) finishWrite(id) }
       },
-      ready: false, startupError: null, tauri, roots: [], tree: [], docTypes: [],
+      bootstrapEpoch, ready: false, startupError: null, tauri, roots: [], tree: [], docTypes: [],
       capabilities: { nativePicker: false, revealInFinder: false },
       tags: [], trash: [], trashCount: 0, assets: [], assetSummary: emptyAssetSummary, assetsLoading: false, stars: [], recent: [], tabs: [],
       activeDocId: null, history: [], historyIndex: -1, rail: 'files', view: 'read', modeById: {},
-      prefs: defaults, modal: null, toast: null, connection: 'offline', changingTree: false, jump: null, treeFocus: null, compactPanel: null,
-      bootstrap() {
-        if (boot) return boot
-        set({ startupError: null })
-        boot = (async () => {
-          try {
-            const { workspace, tree, docTypes, tags, trashCount, assetSummary, defaultDocId, capabilities } = await api.post('bootstrap', {})
-            const p = workspace.preferences
-            const available = new Set<string>()
-            const visitNode = (node: RootNode | RootNode['children'][number]) => {
-              if (node.type === 'file') available.add(node.docId)
-              else node.children.forEach(visitNode)
-            }
-            tree.forEach(visitNode)
-            const stored = Array.isArray(p.openTabs) ? p.openTabs.filter((id): id is string => typeof id === 'string' && available.has(id)) : null
-            const active = typeof p.lastDocId === 'string' && available.has(p.lastDocId) ? p.lastDocId :
-              stored?.at(0) ?? (stored?.length === 0 && p.lastDocId === null ? null : defaultDocId)
-            const tabs = [...new Set([...(stored ?? []), ...(active ? [active] : [])])].map(loadingTab)
-            set({
-              tree, docTypes, tags, trashCount, assetSummary: assetSummary ?? emptyAssetSummary, capabilities, ready: true, roots: workspace.roots,
-              prefs: preferenceValues(p), stars: workspace.starredDocs, recent: workspace.recentDocs,
-              tabs, activeDocId: active, history: active ? [active] : [], historyIndex: active ? 0 : -1,
-            })
-            if (active) await load(active)
-          } catch (error) { set({ startupError: errorMessage(error) }) }
-        })().finally(() => { boot = undefined })
-        return boot
+      prefs: defaults, uiPrefs: loadUiPreferences(), modal: null, toast: null, connection: 'offline', changingTree: false, jump: null, treeFocus: null, compactPanel: null, zenMode: false,
+      async bootstrap() {
+        const epoch = ++bootstrapEpoch
+        set({ bootstrapEpoch, ready: false, startupError: null })
+        workspaceRevision++
+        clearTimeout(refreshTimer)
+        clearTimeout(prefsTimer)
+        pendingPrefs = {}
+        prefsQueue = Promise.resolve()
+        flushDrafts()
+        reloadRequests.clear()
+        backlinksRequests.clear()
+        pendingEvents.clear()
+        deferredEvents.length = 0
+        queuedSaves.clear()
+        set({ changingTree: false,
+          tabs: [], activeDocId: null, modal: null, toast: null, jump: null, treeFocus: null,
+          modeById: {}, view: 'read', assets: [], assetsLoading: false, trash: [] })
+        try {
+          const { workspaceId, workspace, tree, docTypes, tags, trashCount, assetSummary, defaultDocId, capabilities } = await api.post('bootstrap', {})
+          if (stale(epoch)) return
+          acknowledged.clear()
+          requests.clear()
+          drafts.setWorkspace(workspaceId ?? workspace.workspaceId ?? 'default')
+          retainedKeys.clear()
+          const p = workspace.preferences
+          const available = treeDocIds(tree)
+          const stored = Array.isArray(p.openTabs) ? p.openTabs.filter((id): id is string => typeof id === 'string' && available.has(id)) : null
+          const active = typeof p.lastDocId === 'string' && available.has(p.lastDocId) ? p.lastDocId :
+            stored?.at(0) ?? (stored?.length === 0 && p.lastDocId === null ? null : defaultDocId)
+          const pins = new Set(Array.isArray(p.pinnedTabs) ? p.pinnedTabs : [])
+          const restored = [...new Set([...(stored ?? []), ...(active ? [active] : [])])].map(id =>
+            loadingTab(id, pins.has(id)))
+          const tabs = [...restored.filter(tab => tab.pinned), ...restored.filter(tab => !tab.pinned)]
+          hadPins = pins.size > 0
+          set({
+            api: workspaceApi(epoch), tree, docTypes, tags, trashCount, assetSummary: assetSummary ?? emptyAssetSummary, capabilities, ready: true, roots: workspace.roots,
+            prefs: preferenceValues(p), stars: workspace.starredDocs, recent: workspace.recentDocs,
+            tabs, cursorByDocId: {}, draftConflicts: [], activeDocId: active, history: active ? [active] : [], historyIndex: active ? 0 : -1,
+          })
+          if (active) await load(active)
+        } catch (error) {
+          if (!stale(epoch)) set({ startupError: errorMessage(error) })
+        }
       },
       async openDoc(id, line) {
+        if (!get().ready) return
+        flushDrafts()
         if (!find(id)) set(state => ({ tabs: [...state.tabs, loadingTab(id)] }))
         visit(id)
-        if (get().compactPanel === 'sidebar') set({ compactPanel: null })
+        if (!get().zenMode && get().compactPanel === 'sidebar') get().closeCompactPanel()
         if (line) get().jumpTo(id, line)
         navigationPrefs()
         if (!find(id)?.document) await load(id)
-        else void get().refreshBacklinks(id)
+        else {
+          checkDraft(id, true)
+          void get().refreshBacklinks(id)
+        }
       },
       retryDoc: load,
       closeTab(id) {
-        const { tabs, activeDocId } = get()
-        const position = tabs.findIndex(tab => tab.id === id)
-        if (position < 0) return
-        if (tabs[position].saving) { get().notify('正在保存，请稍候'); return }
-        if (tabs[position].inline) { get().notify('请先保存或取消段落编辑'); return }
-        requests.delete(id)
-        reloadRequests.delete(id)
-        backlinksRequests.delete(id)
-        pendingEvents.delete(id)
-        set({ tabs: tabs.filter(tab => tab.id !== id) })
-        if (activeDocId === id) {
-          const adjacent = tabs[position + 1] ?? tabs[position - 1]
-          if (adjacent) void get().openDoc(adjacent.id)
-          else set({ activeDocId: null, view: 'read' })
-        }
+        const tab = find(id)
+        if (!tab) return
+        if (tab.saving) return get().notify('正在保存，请稍候')
+        if (tab.inline) return get().notify('请先保存或取消段落编辑')
+        removeTabs(new Set([id]))
+      },
+      requestCloseTab(id) {
+        const tab = find(id)
+        if (tab?.dirty && !tab.inline && !tab.saving) get().setModal({ type: 'close-tab', docId: id })
+        else get().closeTab(id)
+      },
+      togglePin(id) {
+        const tab = find(id)
+        if (!tab) return
+        const others = get().tabs.filter(item => item.id !== id)
+        set({ tabs: [...others.filter(item => item.pinned), liveTab({ ...tab, pinned: !tab.pinned }),
+          ...others.filter(item => !item.pinned)] })
         navigationPrefs()
       },
+      closeTabs(id, scope) {
+        const { tabs } = get()
+        const position = tabs.findIndex(tab => tab.id === id)
+        if (position < 0 && scope !== 'saved') return
+        const candidates = tabs.filter((tab, index) => !tab.pinned &&
+          (scope === 'saved' || (scope === 'others' ? tab.id !== id : index > position)))
+        const kept = candidates.filter(tab => tab.dirty || tab.saving || tab.inline ||
+          (!tab.document && drafts.get(draftKey(tab.id))))
+        removeTabs(new Set(candidates.filter(tab => !kept.includes(tab)).map(tab => tab.id)))
+        if (kept.length) get().notify('已保留有草稿或正在编辑、保存的标签')
+      },
       navigate(step) {
+        if (!get().ready) return
+        flushDrafts()
         const { history, historyIndex, activeDocId, modeById, recent } = get()
         const index = historyIndex + (activeDocId === null && step === -1 ? 0 : step)
         const id = history[index]
@@ -512,28 +778,38 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
         set({ activeDocId: id, treeFocus: null, historyIndex: index, view: modeById[id] ?? 'read', recent: [id, ...recent.filter(item => item !== id)].slice(0, 40) })
         navigationPrefs()
         if (!find(id)?.document) void load(id)
-        else void get().refreshBacklinks(id)
+        else {
+          checkDraft(id, true)
+          void get().refreshBacklinks(id)
+        }
       },
       edit(id, text) {
+        if (!get().ready) return
         const tab = find(id)
-        if (!tab?.document || tab.document.doc.readOnly) return
+        if (!tab?.document || tab.document.doc.readOnly || tab.text === text) return
         const { doc } = tab.document
         const dirty = text !== doc.text
-        const next = { ...tab, text, dirty, baseVersion: dirty ? tab.baseVersion : doc.version,
+        const next = { ...tab, text, dirty, localEdited: dirty, restoredFrom: dirty ? tab.restoredFrom : undefined,
+          baseVersion: dirty ? tab.baseVersion : doc.version,
           pendingOrder: dirty ? tab.pendingOrder : undefined }
         updateTab(id, next)
         persistDraft(next, dirty ? null : submittedDraft(tab))
       },
       setCursor(id, cursor) {
         const old = find(id)?.cursor
-        if (old && (old.line !== cursor.line || old.column !== cursor.column)) updateTab(id, { cursor })
+        if (old && (old.line !== cursor.line || old.column !== cursor.column)) {
+          set(state => ({ cursorByDocId: { ...state.cursorByDocId, [id]: cursor } }))
+        }
       },
       jumpTo: (id, line) => set({ visibleLine: line, jump: { docId: id, line, sequence: ++sequence } }),
       setInline(id, inline) {
+        if (!get().ready) return
         updateTab(id, { inline })
         if (!inline) finishWrite(id)
       },
       async commitText(id, source, next, message, options = {}) {
+        if (!get().ready) return false
+        const epoch = bootstrapEpoch
         const tab = find(id)
         if (!tab?.document || tab.document.doc.readOnly || tab.externalChanged || tab.saving ||
           get().changingTree || tab.text !== source || tab.inline !== options.inline) {
@@ -550,12 +826,16 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
         }
         if (options.order) updateTab(id, { pendingOrder: options.order })
         const saved = await get().save(id, options.confirmEmpty)
+        if (stale(epoch)) return false
         if (saved && !find(id)?.externalChanged) get().notify(message)
         return saved
       },
       async save(id, confirmEmpty, comparedVersion) {
+        if (!get().ready) return false
+        const epoch = bootstrapEpoch
+        flushDrafts()
         const tab = find(id)
-        if (!tab?.document || tab.document.doc.readOnly) return false
+        if (!tab?.document || tab.orphaned || tab.document.doc.readOnly) return false
         if (tab.saving) { queuedSaves.add(id); return false }
         if (!tab.dirty) return false
         if (get().changingTree) { get().notify('请等待当前文件操作完成'); return false }
@@ -564,14 +844,18 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
         updateTab(id, { saving: true, error: undefined })
         try {
           const saved = await api.post('doc/save', { docId: id, text: tab.text, version: comparedVersion ?? tab.baseVersion, confirmEmpty })
+          if (stale(epoch)) return false
           if (saved.doc.docId !== id || saved.doc.text.replace(/\r\n?/g, '\n') !== tab.text.replace(/\r\n?/g, '\n')) {
             throw new Error('保存结果与提交内容不一致，请检查磁盘版本。草稿已保留。')
           }
           const current = find(id)
           if (!current) return false
+          if (current.orphaned) { updateTab(id, { saving: false }); return false }
           const text = current.text === tab.text ? saved.doc.text : current.text
+          const dirty = text !== saved.doc.text
           const next = {
-            ...current, document: { ...saved, docPrefs: { ...saved.docPrefs, ...current.document?.docPrefs } }, text, dirty: text !== saved.doc.text,
+            ...current, document: { ...saved, docPrefs: { ...saved.docPrefs, ...current.document?.docPrefs } },
+            text, dirty, localEdited: dirty,
             baseVersion: saved.doc.version, externalChanged: false, saving: false, pendingOrder: undefined,
           }
           updateTab(id, next)
@@ -580,38 +864,50 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
           scheduleRefresh()
           return true
         } catch (error) {
+          if (stale(epoch)) return false
           const conflict = error instanceof ApiError && error.isConflict
           updateTab(id, { saving: false, ...(conflict ? { externalChanged: true } : {}) })
           get().notify(conflict ? '磁盘版本已变更，草稿已保留，请对比差异。' : errorMessage(error))
           return false
-        } finally { finishWrite(id) }
+        } finally { if (!stale(epoch)) finishWrite(id) }
       },
       async reload(id, keepDraft = true) {
+        if (!get().ready) return
+        const epoch = bootstrapEpoch
         const start = find(id)
         if (!start || start.saving) return
         const request = Symbol()
         reloadRequests.set(id, request)
         try {
           const result = await api.read(id)
+          if (stale(epoch)) return
           const tab = find(id)
           if (reloadRequests.get(id) !== request || !tab || tab.saving || tab.document?.doc !== start.document?.doc) return
           // Explicit discard only applies to the draft that the user confirmed.
           const discard = !keepDraft && tab.text === start.text
           if (discard) {
+            takeOver(tab)
             warnDraft(drafts.clearSaved(draftKey(id), start.text))
             retainedKeys.delete(id)
           }
-          if (!discard && tab.dirty) {
+          // Revalidate after the read: the owner may have published a replacement,
+          // or this window may have started editing while the disk request was in flight.
+          if (keepDraft && tab.restoredFrom && !tab.localEdited && !tab.inline && !tab.orphaned) {
+            const source = sourceDraft(draftKey(id), tab.restoredFrom.ownerId)
+            const next = fromDocument(result, tab, source)
+            updateTab(id, { ...next, restoredFrom: next.dirty ? source : undefined })
+          } else if (!discard && tab.dirty) {
             updateTab(id, { document: result, externalChanged: tab.baseVersion !== result.doc.version })
           } else updateTab(id, fromDocument(result, tab, null))
+          checkDraft(id)
         } catch (error) {
-          if (reloadRequests.get(id) === request) get().notify(errorMessage(error))
+          if (!stale(epoch) && reloadRequests.get(id) === request) get().notify(errorMessage(error))
         } finally {
-          if (reloadRequests.get(id) === request) reloadRequests.delete(id)
+          if (!stale(epoch) && reloadRequests.get(id) === request) reloadRequests.delete(id)
         }
       },
       async onEvent(event) {
-        if (event.type === 'heartbeat') return
+        if (!get().ready || event.type === 'heartbeat') return
         if (get().changingTree) { deferredEvents.push(event); return }
         scheduleRefresh()
         if (event.type === 'tree_changed') return
@@ -624,9 +920,17 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
           }
           return
         }
+        if (event.type === 'doc_deleted' && (tab.dirty || drafts.hasPending(draftKey(docId)))) {
+          flushDrafts()
+          reloadRequests.delete(docId)
+          queuedSaves.delete(docId)
+          const key = draftKey(docId)
+          const orphanedDraftRev = tab.orphanedDraftRev ?? sourceDraft(key, drafts.owner(key))?.rev
+          updateTab(docId, { orphaned: true, orphanedDraftRev })
+          return
+        }
         if (tab.saving || tab.inline || requests.has(docId)) { pendingEvents.set(docId, event); return }
         if (event.type === 'doc_deleted') {
-          if (tab.dirty) get().notify('文件已从磁盘移除，草稿已保留。')
           remap(id => id === docId ? null : id, true)
           navigationPrefs()
           return
@@ -634,12 +938,14 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
         if (tab.document?.doc.version === event.version && !tab.externalChanged) return
         if (tab.dirty) {
           updateTab(docId, { externalChanged: true })
+          if (tab.restoredFrom && !tab.localEdited && reloadRequests.has(docId)) await get().reload(docId)
           return
         }
         get().notify('检测到外部变更，正在重新加载文档。')
         await get().reload(docId)
       },
       setConnection(connection) {
+        const epoch = bootstrapEpoch
         const previous = get().connection
         set({ connection })
         if (connection === 'online' && previous === 'reconnecting') {
@@ -647,24 +953,30 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
           for (const tab of get().tabs) {
             if (tab.saving) continue
             void api.post('doc/check', { docId: tab.id }).then(result => {
-              if (find(tab.id)?.document !== tab.document) return
+              if (stale(epoch) || find(tab.id)?.document !== tab.document) return
               if (!result.exists) void get().onEvent({ type: 'doc_deleted', docId: tab.id, rootId: tab.id.split(':')[0] })
               else if (tab.document?.doc.version !== result.version) {
                 void get().onEvent({ type: 'doc_changed', docId: tab.id, rootId: tab.id.split(':')[0], version: result.version, mtimeMs: result.mtimeMs })
               }
-            }).catch(error => get().notify(errorMessage(error)))
+            }).catch(reportError(bootstrapEpoch))
           }
         }
       },
       setRail(rail) {
-        if (compact()) set({ compactPanel: 'sidebar' })
-        else if (get().prefs.sidebarClosed) get().setPrefs({ sidebarClosed: false })
+        if (!get().zenMode) {
+          if (compact()) set({ compactPanel: 'sidebar' })
+          else if (get().prefs.sidebarClosed) get().setPrefs({ sidebarClosed: false })
+        }
         set({ rail })
-        if (rail === 'trash') void get().refreshTrash().catch(error => get().notify(errorMessage(error)))
-        if (rail === 'assets') void get().refreshAssets().catch(error => get().notify(errorMessage(error)))
+        if (rail === 'trash') void get().refreshTrash().catch(reportError(bootstrapEpoch))
+        if (rail === 'assets') void get().refreshAssets().catch(reportError(bootstrapEpoch))
       },
       focusFolder(treeFocus) { get().setRail('files'); set({ treeFocus: { ...treeFocus } }) },
+      closeCompactPanel: () => set({ compactPanel: null }),
+      setZenMode: zenMode => set({ zenMode }),
+      toggleZenMode: () => get().setZenMode(!get().zenMode),
       togglePanel(panel) {
+        if (get().zenMode) return
         if (compact()) set(state => ({ compactPanel: state.compactPanel === panel ? null : panel }))
         else if (panel === 'sidebar') get().setPrefs({ sidebarClosed: !get().prefs.sidebarClosed })
         else get().setPrefs({ outlineOpen: !get().prefs.outlineOpen })
@@ -674,6 +986,7 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
       async readImage(id, path) { return (await api.readImage(id, path)).image },
       readDisk: api.read,
       useDiskVersion(id, result) {
+        if (!get().ready) return
         const tab = find(id)
         if (!tab?.dirty || tab.saving || tab.document?.doc.readOnly || result.doc.docId !== id || result.doc.readOnly) return
         const next = {
@@ -691,10 +1004,117 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
       notify: message => set({ toast: { id: ++sequence, message } }),
       clearToast: id => { if (get().toast?.id === id) set({ toast: null }) },
       setPrefs(patch) {
+        if (!get().ready) return
         set(state => ({ prefs: { ...state.prefs, ...patch } }))
         queuePrefs({ preferences: patch })
       },
+      setUiPrefs(patch) {
+        const uiPrefs = { ...get().uiPrefs, ...patch }
+        set({ uiPrefs })
+        try { saveUiPreferences(uiPrefs) }
+        catch { get().notify('无法保存本机偏好，本次会话仍可使用。') }
+      },
+      listDrafts: () => get().ready ? drafts.list() : [],
+      listLegacyDrafts: drafts.legacyRecords,
+      claimLegacyDraft(draft) {
+        if (!get().ready) return
+        warnDraft(drafts.claimLegacy(draft))
+        draftsChanged()
+        checkDraft(draft.docId, true)
+      },
+      discardOrphan(id) {
+        if (!get().ready) return
+        const tab = find(id)
+        if (!tab?.orphaned || tab.saving || tab.inline) return
+        const key = draftKey(id)
+        const session = drafts.owner(key)
+        for (const draft of drafts.list()) {
+          if (draft.ownerId !== session) continue
+          // The same path can be reused. Revisions are unique within this session,
+          // including across chained moves. A move may also precede doc_deleted.
+          const moved = tab.orphanedDraftRev !== undefined
+            ? draft.movedFromDocId && draft.rev === tab.orphanedDraftRev
+            : draft.movedFromDocId === key && draft.text === tab.text && draft.baseVersion === tab.baseVersion
+          if (draft.docId !== key && !moved) continue
+          const result = drafts.removeIfSame(draft)
+          warnDraft(result)
+          if (result !== 'stored') return
+        }
+        retainedKeys.delete(id)
+        draftsChanged()
+        removeTabs(new Set([id]))
+      },
+      async openDraft(draft) {
+        if (!get().ready) return
+        const epoch = bootstrapEpoch
+        const id = [...retainedKeys].find(([, key]) => key === draft.docId)?.[0] ?? draft.docId
+        if (!drafts.contains(draft)) throw new Error('草稿已变化，请重新选择。')
+        const before = find(id)
+        await get().openDoc(id)
+        if (stale(epoch)) return
+        const tab = find(id)
+        if (tab?.orphaned) throw new Error('原文件已被移动或删除，请复制内容或另存为。')
+        if (!tab?.document) throw new Error(tab?.error ?? '无法打开草稿所在的文档。')
+        if (tab.inline || tab.saving || (before?.document && before.text !== tab.text && draft.text !== tab.text) || !drafts.contains(draft)) {
+          throw new Error('文档或草稿已变化，请重新选择。')
+        }
+        if (tab.dirty && tab.text !== draft.text) {
+          const status = drafts.preserveBeforeSwitch(draft.docId, {
+            text: tab.text, baseVersion: tab.baseVersion, label: documentName(tab),
+          })
+          warnDraft(status)
+          if (status !== 'stored') throw new Error('请先保存当前草稿，再切换版本。')
+        }
+        const restoredFrom = tab.restoredFrom && sameDraft(tab.restoredFrom, draft) ? tab.restoredFrom : undefined
+        updateTab(id, { ...fromDocument(tab.document, tab, draft), restoredFrom })
+        get().keepDraft(id)
+        if (get().activeDocId === id) get().setView('edit')
+      },
+      async discardDraft(draft) {
+        if (!get().ready) return
+        const epoch = bootstrapEpoch
+        if (draft.legacyKey) {
+          drafts.discardLegacy(draft)
+          draftsChanged()
+          return
+        }
+        const id = [...retainedKeys].find(([, key]) => key === draft.docId)?.[0] ?? draft.docId
+        const tab = find(id)
+        const restore = tab?.dirty && tab.text === draft.text
+        const ensureUnchanged = () => {
+          const current = find(id)
+          if (!drafts.contains(draft) || current?.saving || current?.inline ||
+            (!current?.document && requests.has(id)) ||
+            (restore && (current?.text !== tab.text || current?.document?.doc !== tab.document?.doc))) {
+            throw new Error('文档或草稿已变化，请重新确认。')
+          }
+        }
+        ensureUnchanged()
+        let disk = null
+        if (restore && !tab.orphaned) {
+          try { disk = await api.read(id) }
+          catch (error) {
+            if (stale(epoch)) return
+            if (!(error instanceof ApiError && error.status === 404)) throw error
+          }
+          if (stale(epoch)) return
+        }
+        ensureUnchanged()
+        if (drafts.removeIfSame(draft) !== 'stored') throw new Error('无法清除本地草稿。')
+        if ((restore && !disk) || (!tab?.document && tab?.error)) {
+          removeTabs(new Set([id]))
+          retainedKeys.delete(id)
+        } else if (disk) {
+          updateTab(id, fromDocument(disk, find(id)!, null))
+          retainedKeys.delete(id)
+        }
+        draftsChanged()
+        checkDraft(id)
+        warnDraft('stored')
+        get().notify('已丢弃本地草稿')
+      },
       toggleStar(id) {
+        if (!get().ready) return
         const stars = get().stars
         const next = stars.includes(id) ? stars.filter(star => star !== id) : [...stars, id]
         set({ stars: next })
@@ -707,43 +1127,65 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
         if (revision === workspaceRevision) set({ trash: items, trashCount: items.length })
       },
       async refreshAssets() {
+        const epoch = bootstrapEpoch
         set({ assetsLoading: true })
         try {
           const { items, summary } = await api.post('assets/list', {})
+          if (stale(epoch)) return
           set({ assets: items, assetSummary: summary })
         } finally {
-          set({ assetsLoading: false })
+          if (!stale(epoch)) set({ assetsLoading: false })
         }
       },
       async trashAssets(ids, force = false) {
+        if (!get().ready) return
+        const epoch = bootstrapEpoch
         const res = await api.post('assets/trash', { ids, force })
+        if (stale(epoch)) return
         set({ assetSummary: res.summary })
         await get().refreshAssets()
+        if (stale(epoch)) return
         get().notify(res.affectedCount ? `已将 ${res.affectedCount} 张图片移入图片回收站` : '没有可移入的图片')
       },
       async restoreAssets(ids) {
+        if (!get().ready) return
+        const epoch = bootstrapEpoch
         const res = await api.post('assets/restore', { ids })
+        if (stale(epoch)) return
         set({ assetSummary: res.summary })
         await get().refreshAssets()
+        if (stale(epoch)) return
         get().notify(res.affectedCount ? `已恢复 ${res.affectedCount} 张图片` : '没有可恢复的图片')
       },
       async deleteAssets(ids) {
+        if (!get().ready) return
+        const epoch = bootstrapEpoch
+        const protectedIds = new Set(activeDraftAssetIds())
+        if (ids.some(id => protectedIds.has(id))) throw new Error('图片仍被本地草稿引用，已取消删除。')
         const res = await api.post('assets/delete', { ids })
+        if (stale(epoch)) return
         set({ assetSummary: res.summary })
         await get().refreshAssets()
+        if (stale(epoch)) return
         if (res.affectedCount) {
           get().notify(`已彻底删除 ${res.affectedCount} 张图片，释放 ${formatBytes(res.freedBytes ?? 0)}`)
         }
       },
       async cleanupAssets(mode) {
-        const excludeIds = mode === 'trash_unreferenced' ? activeDraftAssetIds() : undefined
-        const res = await api.post('assets/cleanup', excludeIds?.length ? { mode, excludeIds } : { mode })
+        if (!get().ready) return
+        const epoch = bootstrapEpoch
+        const excludeIds = activeDraftAssetIds()
+        const res = await api.post('assets/cleanup', excludeIds.length ? { mode, excludeIds } : { mode })
+        if (stale(epoch)) return
         set({ assetSummary: res.summary })
         await get().refreshAssets()
+        if (stale(epoch)) return
         if (mode === 'trash_unreferenced') {
           get().notify(res.affectedCount
             ? `已将 ${res.affectedCount} 张未引用图片移入回收站（${formatBytes(res.freedBytes ?? 0)}）`
             : '当前没有可清理的未引用图片')
+        } else if (res.summary.trashedCount) {
+          get().notify(`已删除 ${res.affectedCount} 张图片，保留 ${res.summary.trashedCount} 张草稿引用的图片`)
         } else {
           get().notify(res.affectedCount
             ? `已清空图片回收站，共删除 ${res.affectedCount} 张，释放 ${formatBytes(res.freedBytes ?? 0)}`
@@ -751,29 +1193,33 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
         }
       },
       async refreshBacklinks(id) {
+        const epoch = bootstrapEpoch
         const document = find(id)?.document
         if (!document) return
         const request = Symbol()
         backlinksRequests.set(id, request)
         try {
           const { backlinks } = await api.post('doc/backlinks', { docId: id })
+          if (stale(epoch)) return
           const current = find(id)?.document
           if (backlinksRequests.get(id) !== request || current?.doc !== document.doc) return
           updateTab(id, { document: { ...current, backlinks } })
         } catch (error) {
-          if (!(error instanceof ApiError && error.status === 404)) get().notify(errorMessage(error))
+          if (!stale(epoch) && !(error instanceof ApiError && error.status === 404)) get().notify(errorMessage(error))
         } finally {
-          if (backlinksRequests.get(id) === request) backlinksRequests.delete(id)
+          if (!stale(epoch) && backlinksRequests.get(id) === request) backlinksRequests.delete(id)
         }
       },
       async resolveLink(id, target) {
+        const epoch = bootstrapEpoch
         try {
           const result = await api.post('doc/resolve-link', { target, fromDocId: id })
-          if (get().activeDocId !== id) return
+          if (stale(epoch) || get().activeDocId !== id) return
           const [name, section] = target.split('#')
           const destination = name ? result.resolvedDocId : id
           if (destination) {
             await get().openDoc(destination)
+            if (stale(epoch)) return
             const tab = find(destination)
             if (section && tab?.document) {
               const heading = parseOutline(tab.text, tab.document.doc.kind).find(s => s.text === section)
@@ -786,24 +1232,28 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
             else get().setModal({ type: 'create', target: { rootId: doc.rootId, folderPath: parentPath(doc.relPath),
               name: baseName(name) }, suggestedName: baseName(name) })
           }
-        } catch (error) { get().notify(errorMessage(error)) }
+        } catch (error) { reportError(epoch)(error) }
       },
       async mount(path, name, readOnly) {
-        await changeTree(async () => {
+        await changeTree(async epoch => {
           const { roots, tree } = await api.post('roots/add', { path, name: name || undefined, readOnly })
+          if (stale(epoch)) return
           set({ roots, tree })
           get().setRail('files')
         })
       },
       async updateRoot(patch) {
-        await changeTree(async () => {
+        await changeTree(async epoch => {
           const { roots, tree } = await api.updateRoot(patch)
+          if (stale(epoch)) return
           syncRoots(roots, tree)
         })
       },
       async unmount(rootId) {
-        await changeTree(async () => {
-          set(await api.post('roots/remove', { rootId }))
+        await changeTree(async epoch => {
+          const result = await api.post('roots/remove', { rootId })
+          if (stale(epoch)) return
+          set(result)
           remap(id => id.startsWith(`${rootId}:`) ? null : id, true)
           navigationPrefs()
           queuePrefs({ starredDocs: get().stars })
@@ -814,16 +1264,19 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
         await api.post('system/reveal', target.docId ? { docId: target.docId } :
           { rootId: target.rootId, folderPath: target.folderPath })
       },
-      async create(target, name, folder) {
+      async create(target, name, folder, content) {
         writable(target.rootId)
-        await changeTree(async () => {
+        await changeTree(async epoch => {
           if (folder) {
             const { tree } = await api.post('doc/folder', { rootId: target.rootId, parentPath: target.folderPath, name })
+            if (stale(epoch)) return
             set({ tree, treeFocus: { rootId: target.rootId, folderPath: target.folderPath } })
           } else {
-            const { doc, tree } = await api.post('doc/create', { rootId: target.rootId, folderPath: target.folderPath, name })
+            const { doc, tree } = await api.post('doc/create', { rootId: target.rootId, folderPath: target.folderPath, name, content })
+            if (stale(epoch)) return
             set({ tree })
             await get().openDoc(doc.docId)
+            if (stale(epoch)) return
             if (get().activeDocId === doc.docId) get().setView('edit')
           }
         })
@@ -831,12 +1284,13 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
       async rename(target, name) {
         if (target.root) return get().updateRoot({ rootId: target.rootId, name })
         writable(target.rootId)
-        await changeTree(async () => {
+        await changeTree(async epoch => {
           const prefix = `${target.rootId}:`
           if (target.docId) {
             const normalized = name.includes('.') ? name : name + '.md'
             confirmDestination(target.docId, prefix + joinPath(parentPath(idPath(target.docId)), normalized), false)
             const { tree, doc, oldDocId, moved } = await api.post('doc/rename', { docId: target.docId, newName: name })
+            if (stale(epoch)) return
             set({ tree })
             if (moved) changePaths(oldDocId, doc.docId, false, doc)
           } else {
@@ -845,6 +1299,7 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
             const { tree, folderPath, moved } = await api.post('folder/rename', {
               rootId: target.rootId, folderPath: target.folderPath, newName: name,
             })
+            if (stale(epoch)) return
             set({ tree })
             if (moved) changePaths(from, prefix + folderPath + '/', true)
           }
@@ -855,12 +1310,13 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
         if (target.rootId !== destination.rootId) throw new Error('只能在同一挂载目录内移动')
         if (!target.docId && (destination.folderPath === target.folderPath ||
           destination.folderPath.startsWith(target.folderPath + '/'))) throw new Error('不能移动到自身或子目录')
-        await changeTree(async () => {
+        await changeTree(async epoch => {
           const prefix = `${target.rootId}:`
           const next = prefix + joinPath(destination.folderPath, target.name)
           if (target.docId) {
             confirmDestination(target.docId, next, false)
             const { tree, doc, oldDocId, moved } = await api.post('doc/move', { docId: target.docId, targetFolder: destination.folderPath })
+            if (stale(epoch)) return
             set({ tree })
             if (moved) changePaths(oldDocId, doc.docId, false, doc)
           } else {
@@ -869,6 +1325,7 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
             const { tree, folderPath, moved } = await api.post('folder/move', {
               rootId: target.rootId, folderPath: target.folderPath, targetFolder: destination.folderPath,
             })
+            if (stale(epoch)) return
             set({ tree })
             if (moved) changePaths(from, prefix + folderPath + '/', true)
           }
@@ -876,48 +1333,63 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
       },
       async remove(target) {
         writable(target.rootId)
-        await changeTree(async () => {
+        await changeTree(async epoch => {
           if (target.docId) {
             const version = find(target.docId)?.document?.doc.version ?? (await api.read(target.docId)).doc.version
+            if (stale(epoch)) return
             const { tree, deletedDocId, trashItem } = await api.post('doc/delete', { docId: target.docId, version })
+            if (stale(epoch)) return
             set(state => ({ tree, trash: [trashItem, ...state.trash], trashCount: state.trashCount + 1 }))
             changePaths(deletedDocId, null, false)
           } else {
             const { tree, deletedFolderPath, trashItem } = await api.post('folder/delete', { rootId: target.rootId, folderPath: target.folderPath })
+            if (stale(epoch)) return
             set(state => ({ tree, trash: [trashItem, ...state.trash], trashCount: state.trashCount + 1 }))
             changePaths(`${target.rootId}:${deletedFolderPath}/`, null, true)
           }
         })
       },
       async restoreTrash(request) {
-        await changeTree(async () => {
+        if (!get().ready) return
+        const epoch = bootstrapEpoch
+        await changeTree(async epoch => {
           const { tree, trashCount } = await api.post('trash/restore', request)
+          if (stale(epoch)) return
           set(state => ({ tree, trashCount, trash: state.trash.filter(item => item.id !== request.id) }))
         })
-        get().notify('已恢复')
+        if (!stale(epoch)) get().notify('已恢复')
       },
       async purgeTrash(id) {
+        if (!get().ready) return
+        const epoch = bootstrapEpoch
         let recycled = 0
-        await changeTree(async () => {
+        await changeTree(async epoch => {
           const result = id ? await api.post('trash/delete', { id }) : await api.post('trash/empty', {})
+          if (stale(epoch)) return
           recycled = result.recycledAssets ?? 0
           set(state => ({ trashCount: result.trashCount, trash: id ? state.trash.filter(item => item.id !== id) : [] }))
         })
-        if (recycled > 0) {
+        if (!stale(epoch) && recycled > 0) {
           get().notify(`已彻底删除，并自动将 ${recycled} 张无引用图片移入图片回收站`)
           void get().refreshAssets().catch(() => {})
         }
       },
     }
   })
-  const unwatch = drafts.watch((id, draft) => {
-    const state = store.getState()
-    const tab = state.tabs.find(t => t.id === id)
-    if (tab && draft?.text !== tab.text) {
-      state.notify(draft ? '另一窗口已更新此文档的草稿，当前内容保持不变。' : '另一窗口已清除此文档的草稿。')
-    }
-  })
-  return Object.assign(store, { dispose: unwatch })
+  const stopAutoSave = installAutoSave(store)
+  const flush = store.getState().retryDrafts
+  const onVisibility = () => { if (document.visibilityState === 'hidden') flush() }
+  window.addEventListener('pagehide', flush)
+  window.addEventListener('beforeunload', flush)
+  document.addEventListener('visibilitychange', onVisibility)
+  disconnect = () => {
+    unwatch()
+    stopAutoSave()
+    window.removeEventListener('pagehide', flush)
+    window.removeEventListener('beforeunload', flush)
+    document.removeEventListener('visibilitychange', onVisibility)
+  }
+  return Object.assign(store, { dispose: store.getState().dispose })
 }
 
 export type WorkbenchStore = ReturnType<typeof createWorkbenchStore>

@@ -8,6 +8,7 @@ use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
+    hash::{BuildHasher, RandomState},
     path::{Path, PathBuf},
 };
 
@@ -88,6 +89,8 @@ pub struct Root {
 pub struct WorkspaceConfig {
     pub schema_version: u32,
     #[serde(default)]
+    pub workspace_id: String,
+    #[serde(default)]
     pub separate_notes: bool,
     pub roots: Vec<Root>,
     pub preferences: Fields,
@@ -131,13 +134,32 @@ impl WorkspaceConfig {
         security::ensure_dir(&paths.base, "backups")?;
         let config = security::resolve(&data, "workspace.json", false)?;
         let settings = security::resolve(&data, "settings.json", false)?;
-        let first = !config.try_exists()?;
+        let backup = security::resolve(&data, "workspace.json.bak", false)?;
+        let exists = config.try_exists()?;
+        let first = !exists && !backup.try_exists()?;
+        let mut recovery = None;
         let mut state = if !first {
-            serde_json::from_slice::<Self>(&fileio::read(&config, MAX_BYTES)?)?
+            let current = if exists {
+                let raw = fileio::read(&config, MAX_BYTES)?;
+                Some(serde_json::from_slice::<Self>(&raw))
+            } else {
+                None
+            };
+            match current {
+                Some(Ok(state)) => state,
+                Some(Err(e)) if !backup.try_exists()? => return Err(e.into()),
+                _ => {
+                    let raw = fileio::read(&backup, MAX_BYTES)?;
+                    let state = serde_json::from_slice::<Self>(&raw)?;
+                    recovery = Some(raw);
+                    state
+                }
+            }
         } else {
             let separate = !settings.try_exists()? && !paths.base.join("kiwear.txt").exists();
             let mut s = Self {
                 schema_version: 2,
+                workspace_id: String::new(),
                 separate_notes: separate,
                 roots: vec![],
                 preferences: defaults(separate),
@@ -162,12 +184,7 @@ impl WorkspaceConfig {
             }
             s
         };
-        if state.schema_version != 2 {
-            return Err(Error::invalid("不支持该工作区版本"));
-        }
-        for p in state.doc_prefs.values() {
-            validate_sections(p)?
-        }
+        state.validate()?;
         for (k, v) in defaults(state.separate_notes) {
             state.preferences.entry(k).or_insert(v);
         }
@@ -199,21 +216,78 @@ impl WorkspaceConfig {
             r.builtin = false;
             state.insert_root(r, &paths.base)?;
         }
-        if first {
-            if state.separate_notes && fs::read_dir(&paths.notes)?.next().is_none() {
-                fileio::atomic(&paths.notes.join("欢迎使用 Folio.md"),"# 欢迎使用 Folio\n\n在这里写下第一篇笔记。用 #标签 和 [[笔记名称]] 组织内容。\n".as_bytes(),Publish::Create)?;
+        // Do not displace the original until the backup has passed all checks.
+        if let Some(raw) = recovery {
+            if exists {
+                let evidence = data.join(format!(
+                    "workspace.json.corrupt.{}",
+                    crate::history::timestamp()
+                ));
+                fileio::rename_new(&config, &evidence)?;
             }
+            fileio::atomic(&config, &raw, Publish::Create)?;
+        }
+        let needs_id = state.workspace_id.trim().is_empty();
+        if needs_id {
+            // Non-secret identifier. Two independently keyed standard hashers
+            // provide random values without relying on a path or clock alone.
+            let seed = std::time::SystemTime::now();
+            let random = || RandomState::new().hash_one(seed);
+            state.workspace_id = format!("{:016x}{:016x}", random(), random());
+        }
+        if first && state.separate_notes && fs::read_dir(&paths.notes)?.next().is_none() {
+            fileio::atomic(
+                &paths.notes.join("欢迎使用 Folio.md"),
+                "# 欢迎使用 Folio\n\n在这里写下第一篇笔记。用 #标签 和 [[笔记名称]] 组织内容。\n"
+                    .as_bytes(),
+                Publish::Create,
+            )?;
+        }
+        if first || needs_id {
             state.persist(paths)?;
         }
         Ok(state)
     }
+    fn validate(&self) -> Result<()> {
+        if self.schema_version != 2 {
+            return Err(Error::invalid("不支持该工作区版本"));
+        }
+        for prefs in self.doc_prefs.values() {
+            validate_sections(prefs)?;
+        }
+        Ok(())
+    }
+
     pub fn persist(&self, paths: &WorkspacePaths) -> Result<()> {
         let path = security::resolve(&paths.base, "data/workspace.json", false)?;
         let raw = serde_json::to_vec_pretty(self)?;
         if raw.len() > MAX_BYTES {
             return Err(Error::invalid("工作区配置过大"));
         }
-        fileio::atomic(&path, &raw, Publish::Replace)
+        let backup = security::resolve(&paths.base, "data/workspace.json.bak", false)?;
+        if path.try_exists()? {
+            let previous = fileio::read(&path, MAX_BYTES)?;
+            let mut old: Self = serde_json::from_slice(&previous)?;
+            old.validate()?;
+            // Include the new identity in the first backup of a legacy workspace.
+            // Subsequent backups retain the exact bytes of the previous revision.
+            if old.workspace_id.trim().is_empty() {
+                old.workspace_id.clone_from(&self.workspace_id);
+                let migrated = serde_json::to_vec(&old)?;
+                if migrated.len() > MAX_BYTES {
+                    return Err(Error::invalid("工作区备份过大"));
+                }
+                fileio::atomic(&backup, &migrated, Publish::Replace)?;
+            } else {
+                fileio::atomic(&backup, &previous, Publish::Replace)?;
+            }
+            fileio::atomic(&path, &raw, Publish::Compare(&previous))
+        } else {
+            if !backup.try_exists()? {
+                fileio::atomic(&backup, &raw, Publish::Create)?;
+            }
+            fileio::atomic(&path, &raw, Publish::Create)
+        }
     }
     pub fn root(&self, id: &str, write: bool) -> Result<&Root> {
         let r = self

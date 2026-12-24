@@ -1,11 +1,11 @@
 import { FilePlus2, FolderPlus, Search } from 'lucide-react'
-import { lazy, Suspense, useEffect, useState } from 'react'
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { EditorView } from '@codemirror/view'
 import { MarkdownReader } from '../features/reader/MarkdownReader'
 import { connectScroll } from '../features/reader/scrollSync'
-import { useWorkbench } from '../store/workbenchStore'
+import { useWorkbench, useWorkbenchStore } from '../store/workbenchStore'
 import type { Tab, TreeTarget, ViewMode } from '../types/ui'
-import type { RenderedDocument } from '../utils/document'
+import { renderDocument, type RenderedDocument } from '../utils/document'
 
 const CodeMirrorEditor = lazy(async () => ({
   default: (await import('../features/editor/CodeMirrorEditor')).CodeMirrorEditor,
@@ -14,7 +14,7 @@ const CodeMirrorEditor = lazy(async () => ({
 export function StageCanvas({ tab, view, content, previewText, newTarget }: {
   tab: Tab | undefined
   view: ViewMode
-  content: RenderedDocument
+  content: RenderedDocument | null
   previewText: string
   newTarget: TreeTarget | null
 }) {
@@ -48,8 +48,45 @@ export function StageCanvas({ tab, view, content, previewText, newTarget }: {
     {view !== 'read' && <Suspense fallback={<div className="canvas-editor panel-empty" role="status">正在打开编辑器…</div>}>
       <CodeMirrorEditor key={tab.id} doc={tab.document.doc} value={tab.text} jump={target} view={editor} onView={setEditor} />
     </Suspense>}
-    {view !== 'edit' && <MarkdownReader key={'reader-' + tab.id} docId={tab.id} content={content}
+    {content && <MarkdownReader key={'reader-' + tab.id} docId={tab.id} content={content}
       text={previewText} jump={target} onReader={setReader} />}
-    {view === 'edit' && <article className="document-body print-only" dangerouslySetInnerHTML={{ __html: content.html }} />}
+    {view === 'edit' && <PrintDocument key={tab.id} docId={tab.id} />}
   </section>
+}
+
+function PrintDocument({ docId }: { docId: string }) {
+  const store = useWorkbenchStore()
+  const article = useRef<HTMLElement>(null)
+  useLayoutEffect(() => {
+    const element = article.current!
+    let printed: string | undefined
+    const prepare = () => {
+      const { tabs, assetUrl } = store.getState()
+      const tab = tabs.find(item => item.id === docId)
+      const doc = tab?.document?.doc
+      if (!tab || !doc || (element.hasChildNodes() && printed === tab.text)) return
+      clear()
+      printed = tab.text
+      const { html } = renderDocument(tab.text, doc.kind, {
+        ext: doc.ext, assetUrl: path => assetUrl(tab.id, path),
+      })
+      element.innerHTML = html
+      if (element.querySelector('.mermaid-block')) element.dataset.chartsPending = ''
+    }
+    const clear = () => {
+      printed = undefined
+      element.replaceChildren()
+      delete element.dataset.chartsPending
+    }
+    element.addEventListener('folio:prepare-print', prepare)
+    window.addEventListener('beforeprint', prepare)
+    window.addEventListener('afterprint', clear)
+    return () => {
+      element.removeEventListener('folio:prepare-print', prepare)
+      window.removeEventListener('beforeprint', prepare)
+      window.removeEventListener('afterprint', clear)
+      clear()
+    }
+  }, [store, docId])
+  return <article ref={article} className="document-body print-only" hidden />
 }

@@ -31,6 +31,7 @@ export interface Root {
 export interface IndexedRoot extends Root { exists: boolean }
 
 export interface FileNode {
+  readOnly?: boolean
   type: 'file'
   rootId: string
   relPath: string
@@ -40,6 +41,7 @@ export interface FileNode {
   ext: string
 }
 export interface FolderNode {
+  readOnly?: boolean
   type: 'folder'
   rootId: string
   relPath: string
@@ -66,6 +68,7 @@ export type WorkspacePreferences = Fields & {
 
 export interface Workspace<R extends Root = Root> {
   [key: string]: unknown
+  workspaceId?: string
   schemaVersion: number
   separateNotes: boolean
   roots: R[]
@@ -98,6 +101,7 @@ export interface AssetItem {
   trashedAtMs?: number | null
   status: AssetStatus
   references: AssetRef[]
+  snapshotReferenced?: boolean
   trashRefCount: number
 }
 export interface AssetSummary {
@@ -134,6 +138,7 @@ export interface AssetMutationResult {
   summary: AssetSummary
 }
 export interface Bootstrap {
+  workspaceId?: string
   workspace: Workspace<IndexedRoot>
   tree: RootNode[]
   docTypes: DocType[]

@@ -8,16 +8,17 @@ import { TagExplorer } from './TagExplorer'
 import { TrashPanel } from './TrashPanel'
 
 const titles = { files: '文件', tags: '标签', assets: '图片库', trash: '回收站' }
-export function Sidebar({ newTarget }: { newTarget: TreeTarget | null }) {
+export function Sidebar({ newTarget, compact }: { newTarget: TreeTarget | null; compact: boolean }) {
   const rail = useWorkbench(state => state.rail)
   const width = useWorkbench(state => state.prefs.sidebarWidth)
+  const zenMode = useWorkbench(state => state.zenMode)
   const compactPanel = useWorkbench(state => state.compactPanel)
   const togglePanel = useWorkbench(state => state.togglePanel)
   const closed = useWorkbench(state => state.prefs.sidebarClosed)
   const setPrefs = useWorkbench(state => state.setPrefs)
   const setModal = useWorkbench(state => state.setModal)
-  if (closed && compactPanel !== 'sidebar') return null
-  return <aside className="sidebar panel" aria-label={titles[rail]}>
+  if (closed && (!compact || compactPanel !== 'sidebar')) return null
+  return <aside className="sidebar panel" hidden={compact && compactPanel !== 'sidebar'} inert={zenMode} aria-hidden={zenMode || undefined} aria-label={titles[rail]}>
     <div className="panel-heading">
       <h2>{titles[rail]}</h2>
       <div className="toolbar">
@@ -26,10 +27,10 @@ export function Sidebar({ newTarget }: { newTarget: TreeTarget | null }) {
             onClick={() => { if (newTarget) setModal({ type: 'create', target: newTarget }) }}><FilePlus2 /></button>
           <button className="icon-button" type="button" title="挂载目录" aria-label="挂载目录" onClick={() => setModal({ type: 'mount' })}><FolderPlus /></button>
         </>}
-        <button className="icon-button" type="button" title="隐藏侧栏 · ⌘B" aria-label="隐藏侧栏" onClick={() => togglePanel('sidebar')}><PanelLeftClose /></button>
+        <button className="icon-button" type="button" data-drawer-close title="隐藏侧栏 · ⌘B" aria-label="隐藏侧栏" onClick={() => togglePanel('sidebar')}><PanelLeftClose /></button>
       </div>
     </div>
-    {rail === 'files' && <button type="button" className="sidebar-search" onClick={() => setModal({ type: 'palette' })}><Search /><span>搜索文档</span><kbd>⌘ K</kbd></button>}
+    {rail === 'files' && <button type="button" className="sidebar-search" onClick={() => setModal({ type: 'palette' })}><Search /><span>搜索文档</span><kbd>⌘K</kbd></button>}
     {rail === 'files' ? <FileTree /> : rail === 'tags' ? <TagExplorer /> : rail === 'assets' ? <AssetsPanel /> : <TrashPanel />}
     <ResizeHandle panel="sidebar" width={width} onCommit={sidebarWidth => setPrefs({ sidebarWidth })} />
   </aside>

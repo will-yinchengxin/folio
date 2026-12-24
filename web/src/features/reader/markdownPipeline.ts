@@ -44,12 +44,31 @@ function annotate() {
           }
         }
       }
+      if (node.tagName === 'pre') {
+        node.children.forEach(visit)
+        return
+      }
+      if (node.tagName === 'code' ||
+        (Array.isArray(classes) && classes.includes('math-inline'))) return
+      node.children = node.children.flatMap((child): typeof node.children => {
+        if (child.type !== 'text' || !child.value.includes('==')) return [child]
+        const parts = child.value.split(/==([^=\n]+)==/)
+        if (parts.length === 1) return [child]
+        return parts.flatMap((value, index): typeof node.children => {
+          if (!value) return []
+          if (!(index % 2) || !value.trim()) return [{ type: 'text', value: index % 2 ? '==' + value + '==' : value }]
+          return [{ type: 'element', tagName: 'mark', properties: {}, children: [{ type: 'text', value }] }]
+        })
+      })
       node.children.forEach(visit)
     }
     tree.children.forEach(visit)
   }
 }
-const pipeline = markdownParser().use(remarkRehype).use(annotate)
+const pipeline = markdownParser().use(remarkRehype, {
+  footnoteLabel: '脚注', footnoteLabelProperties: { className: ['footnote-heading'] },
+  footnoteBackLabel: '返回正文',
+}).use(annotate)
   .use(rehypeKatex, { trust: false, maxExpand: 500, maxSize: 20 })
   .use(rehypeHighlight, { plainText: ['mermaid'] }).use(rehypeStringify).freeze()
 
@@ -60,12 +79,13 @@ export function markdownHtml(tree: MarkdownTree) {
     try {
       const fields = load(yaml.value, { schema: JSON_SCHEMA })
       if (fields && typeof fields === 'object' && !Array.isArray(fields)) {
-        const chips = Object.entries(fields).map(([key, value]) => {
+        const properties = Object.entries(fields).map(([key, value]) => {
           const display = Array.isArray(value) ? value.map(v => typeof v === 'object' ? '…' : v).join(', ') :
             value && typeof value === 'object' ? Object.keys(value).join(', ') : String(value ?? '')
-          return '<span><b>' + escapeHtml(key) + '</b> ' + escapeHtml(display) + '</span>'
+          return '<div><dt>' + escapeHtml(key) + '</dt> <dd>' + escapeHtml(display) + '</dd></div>'
         })
-        front = '<div class="frontmatter" data-source-line="1">' + chips.join('') + '</div>'
+        if (properties.length) front = '<section class="frontmatter" data-source-line="1" aria-label="文档属性">' +
+          '<p>文档属性</p><dl>' + properties.join('') + '</dl></section>'
       }
     } catch { front = '<pre data-source-line="1">' + escapeHtml(yaml.value) + '</pre>' }
   }
@@ -164,6 +184,14 @@ export function cleanHtml(raw: string, markdown: boolean, options: RenderOptions
       if (options.interactive) image.setAttribute('loading', 'lazy')
     } else image.replaceWith(image.alt)
   }
+  if (options.interactive) {
+    for (const image of fragment.querySelectorAll<HTMLImageElement>('img[src]')) {
+      image.tabIndex = 0
+      image.setAttribute('role', 'button')
+      image.setAttribute('aria-label', '预览图片：' + (image.alt || '图片'))
+      image.setAttribute('aria-haspopup', 'dialog')
+    }
+  }
   if (options.interactive && markdown) {
     wikiLinks(fragment)
     for (const input of fragment.querySelectorAll<HTMLInputElement>('li.task-list-item input[type=checkbox]')) {
@@ -172,25 +200,53 @@ export function cleanHtml(raw: string, markdown: boolean, options: RenderOptions
       input.dataset.taskLine = line
       input.setAttribute('aria-label', '第 ' + line + ' 行任务')
       input.disabled = !!options.readOnly
-    }
-    for (const pre of fragment.querySelectorAll('pre')) {
-      const code = pre.querySelector('code')
-      if (!code) continue
-      const lang = code.className.match(/(?:^|\s)language-(\S+)/)?.[1] ?? 'text'
-      pre.dataset.codeLang = lang
-      if (lang.toLowerCase() === 'mermaid') {
-        pre.className = 'mermaid-block'
-        continue
+      if (options.readOnly) {
+        const feedback = document.createElement('span')
+        feedback.className = 'readonly-task'
+        feedback.dataset.taskFeedback = line
+        feedback.tabIndex = 0
+        feedback.setAttribute('role', 'button')
+        feedback.setAttribute('aria-label', '第 ' + line + ' 行任务（只读）')
+        input.replaceWith(feedback)
+        feedback.append(input)
       }
-      const bar = document.createElement('span')
-      bar.className = 'code-bar'
-      bar.textContent = lang
-      const copy = document.createElement('button')
-      copy.type = 'button'
-      copy.textContent = '复制'
-      copy.className = 'copy-code'
-      bar.append(copy)
-      pre.prepend(bar)
+    }
+  }
+  for (const pre of fragment.querySelectorAll('pre')) {
+    const code = pre.querySelector('code')
+    if (!code) continue
+    const standalone = pre.classList.contains('code-document')
+    const lang = standalone ? options.ext?.replace(/^\./, '').toLowerCase() || 'text' :
+      code.className.match(/(?:^|\s)language-(\S+)/)?.[1] ?? 'text'
+    if (markdown && lang.toLowerCase() === 'mermaid') {
+      pre.className = 'mermaid-block'
+      continue
+    }
+    if (!options.interactive || (!markdown && !standalone)) continue
+    pre.dataset.codeLang = lang
+    pre.classList.add('reader-code')
+    const bar = document.createElement('div')
+    bar.className = 'code-bar'
+    const language = document.createElement('span')
+    language.textContent = lang
+    const copy = document.createElement('button')
+    copy.type = 'button'
+    copy.textContent = '复制'
+    copy.title = '复制完整代码'
+    copy.className = 'text-button copy-code'
+    bar.append(language, copy)
+    pre.prepend(bar)
+
+    const lines = (code.textContent ?? '').replace(/\n$/, '').split('\n').length
+    if (markdown && lines > 24) {
+      pre.dataset.collapsed = 'true'
+      const fold = document.createElement('button')
+      fold.type = 'button'
+      fold.className = 'text-button code-fold'
+      fold.dataset.lineCount = String(lines)
+      fold.setAttribute('aria-expanded', 'false')
+      fold.textContent = `展开全部 (${lines} 行)`
+      pre.append(fold)
     }
   }
   const container = document.createElement('div')

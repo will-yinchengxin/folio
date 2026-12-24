@@ -56,6 +56,22 @@ impl Server {
 }
 async fn checked(response: Response, status: u16) -> Value {
     let actual = response.status().as_u16();
+    if status >= 400 {
+        for (name, value) in [
+            ("cache-control", "no-store"),
+            ("x-content-type-options", "nosniff"),
+            ("referrer-policy", "strict-origin"),
+            ("x-frame-options", "DENY"),
+        ] {
+            assert_eq!(response.headers()[name], value);
+        }
+        assert!(
+            response.headers()["content-security-policy"]
+                .to_str()
+                .unwrap()
+                .contains("frame-ancestors 'none'")
+        );
+    }
     let body: Value = response.json().await.unwrap();
     assert_eq!(actual, status, "{body}");
     if status >= 400 {
@@ -65,6 +81,8 @@ async fn checked(response: Response, status: u16) -> Value {
             body["code"],
             match status {
                 400 => "VALIDATION_ERROR",
+                401 => "UNAUTHORIZED",
+                413 => "PAYLOAD_TOO_LARGE",
                 403 => "FORBIDDEN",
                 404 => "NOT_FOUND",
                 409 => "CONFLICT",
@@ -84,6 +102,14 @@ async fn loopback_auth_origin_and_static() {
     let url = s.url("bootstrap");
     for req in [
         s.client.post(&url),
+        s.client.get(s.url("events")),
+        s.client.get(s.url("assets/raw")),
+        s.client.get(s.url("unregistered")),
+        s.client.get(format!("http://{}/api/future", s.handle.addr)),
+    ] {
+        checked(req.json(&json!({})).send().await.unwrap(), 401).await;
+    }
+    for req in [
         s.client.post(&url).header("X-Workspace-Token", "wrong"),
         s.request("bootstrap")
             .header("Origin", "https://evil.example"),
@@ -97,7 +123,6 @@ async fn loopback_auth_origin_and_static() {
         s.request("bootstrap").header("User-Agent", "Mozilla/5.0"),
         s.request("bootstrap")
             .header("X-Workspace-Token", &s.handle.token),
-        s.client.get(s.url("events")),
         s.client.get(s.url("assets/raw?token=bad")),
     ] {
         checked(req.json(&json!({})).send().await.unwrap(), 403).await;
@@ -443,9 +468,35 @@ async fn http_folders_roots_images_trash() {
         .post("assets/cleanup", json!({"mode":"trash_unreferenced"}))
         .await;
     assert_eq!(cleaned["affectedCount"], 1);
-    let restored_asset = s
-        .post("assets/restore", json!({"ids":[asset_id]}))
-        .await;
+    for (flag, status) in [
+        ("true", 200),
+        ("1", 200),
+        ("false", 404),
+        ("0", 404),
+        ("invalid", 400),
+    ] {
+        let preview = s
+            .client
+            .get(s.url("assets/raw"))
+            .query(&[
+                ("assetId", asset_id),
+                ("trashed", flag),
+                ("token", s.handle.token.as_str()),
+            ])
+            .send()
+            .await
+            .unwrap();
+        if status == 200 {
+            assert_eq!(preview.status(), 200);
+            assert_eq!(
+                preview.bytes().await.unwrap().as_ref(),
+                b"\x89PNG\r\n\x1a\n"
+            );
+        } else {
+            checked(preview, status).await;
+        }
+    }
+    let restored_asset = s.post("assets/restore", json!({"ids":[asset_id]})).await;
     assert_eq!(restored_asset["affectedCount"], 1);
     let item = s.post("folder/delete", delete).await;
     assert_eq!(
