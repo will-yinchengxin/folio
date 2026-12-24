@@ -5,17 +5,25 @@ import { App } from '../App'
 import { createWorkbenchStore, WorkbenchContext } from '../store/workbenchStore'
 import { fakeBackend } from './fixtures'
 
-it('renders an inaccessible vector signature in the workbench through zen mode', () => {
+it('renders both decorative signature images in the workbench through zen mode', () => {
   const store = createWorkbenchStore(fakeBackend().client)
   const { container } = render(<WorkbenchContext.Provider value={store}><App /></WorkbenchContext.Provider>)
   const workbench = container.querySelector('.workbench')!
-  const signature = workbench.querySelector('svg.signature-watermark')!
+  const signature = workbench.querySelector('div.signature-watermark')!
 
   expect(signature).toHaveAttribute('aria-hidden', 'true')
-  expect(signature).toHaveAttribute('focusable', 'false')
-  expect(signature.querySelectorAll('path').length).toBeGreaterThan(1)
-  expect(signature.querySelectorAll('circle')).toHaveLength(2)
-  expect(signature.querySelector('text')).toBeNull()
+  expect(signature.querySelectorAll('img')).toHaveLength(2)
+  const light = signature.querySelector('img.signature-watermark__img.signature-watermark__img--light')
+  const dark = signature.querySelector('img.signature-watermark__img.signature-watermark__img--dark')
+  expect(light).toHaveAttribute('src', '/signature-will-yin.png')
+  expect(dark).toHaveAttribute('src', '/signature-will-yin-dark.png')
+  for (const image of [light, dark]) {
+    expect(image).toHaveAttribute('alt', '')
+    expect(image).toHaveAttribute('draggable', 'false')
+    expect(image).toHaveAttribute('width', '924')
+    expect(image).toHaveAttribute('height', '288')
+    expect(image).toHaveAttribute('decoding', 'async')
+  }
   expect(workbench).not.toHaveAttribute('data-zen')
 
   act(() => store.getState().setZenMode(true))
@@ -23,6 +31,20 @@ it('renders an inaccessible vector signature in the workbench through zen mode',
   expect(workbench.querySelector('.signature-watermark')).toBe(signature)
   act(() => store.getState().setZenMode(false))
   expect(workbench).not.toHaveAttribute('data-zen')
+})
+
+it('switches to the dark signature in graphite and in auto with a dark system preference', () => {
+  const css = readFileSync('src/styles/components.css', 'utf8')
+  expect(css).toMatch(/\.signature-watermark__img\s*\{\s*display:\s*block;/)
+  expect(css).toMatch(/^\.signature-watermark__img--dark\s*\{\s*display:\s*none;/m)
+  expect(css).toMatch(/:root\[data-theme="graphite"\] \.signature-watermark\s*\{\s*opacity:\s*0\.56;/)
+  expect(css).toMatch(/:root\[data-theme="graphite"\] \.signature-watermark__img--light\s*\{\s*display:\s*none;/)
+  expect(css).toMatch(/:root\[data-theme="graphite"\] \.signature-watermark__img--dark\s*\{\s*display:\s*block;/)
+
+  const darkMedia = css.match(/@media \(prefers-color-scheme: dark\)\s*\{((?:[^{}]*\{[^{}]*\})*)\s*\}/)?.[1]
+  expect(darkMedia).toMatch(/:root\[data-theme="auto"\] \.signature-watermark\s*\{\s*opacity:\s*0\.56;/)
+  expect(darkMedia).toMatch(/:root\[data-theme="auto"\] \.signature-watermark__img--light\s*\{\s*display:\s*none;/)
+  expect(darkMedia).toMatch(/:root\[data-theme="auto"\] \.signature-watermark__img--dark\s*\{\s*display:\s*block;/)
 })
 
 it('keeps the decoration non-interactive and excludes it from print', () => {
