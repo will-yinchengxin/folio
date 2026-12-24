@@ -260,6 +260,30 @@ kbd {
 .metadata-tags { display: flex; flex-wrap: wrap; gap: 5px; margin: 4px; }
 .metadata-tags span { color: var(--accent); background: var(--selected); padding: 2px 5px; border-radius: 4px; font-size: 11px; }
 
+.signature-watermark {
+  position: fixed;
+  right: 18px;
+  bottom: calc(var(--status-height) + 10px);
+  width: 72px;
+  height: 18px;
+  z-index: 1;
+  color: var(--ink);
+  opacity: .36;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+  transition: bottom var(--layout-motion), color var(--theme-motion);
+}
+.signature-watermark__bookmark { fill: var(--accent); opacity: .65; }
+.workbench[data-zen="true"] .signature-watermark { bottom: 16px; }
+:root[data-theme="graphite"] .signature-watermark { opacity: .4; }
+@media (max-width: 480px) {
+  .signature-watermark { right: 12px; width: 64px; height: 16px; }
+}
+@media print {
+  .signature-watermark { display: none !important; }
+}
+
 .status-bar {
   display: flex; justify-content: space-between; min-width: 0; gap: 8px; align-items: center;
   border-block-start: 1px solid var(--border); background: var(--panel); padding-inline: 8px;

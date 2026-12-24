@@ -13,6 +13,7 @@ import { MountDialog } from './components/MountDialog'
 import { Sidebar } from './components/Sidebar'
 import { StageCanvas } from './components/StageCanvas'
 import { StatusBar } from './components/StatusBar'
+import { SignatureWatermark } from './components/SignatureWatermark'
 import { TabBar } from './components/TabBar'
 import { parentPath, useWorkbench, useWorkbenchStore } from './store/workbenchStore'
 import type { TreeTarget } from './types/ui'
@@ -134,6 +135,7 @@ export function App() {
     </main>
     <InspectorPanel compact={compact} tab={tab} headings={headings} current={preview.text === text} stats={stats} />
     <StatusBar tab={tab} stats={liveStats} />
+    <SignatureWatermark />
     {modal?.type === 'palette' && <CommandPalette close={close} newTarget={newTarget} />}
     {modal?.type === 'mount' && <MountDialog close={close} />}
     {modal?.type === 'disk-version' && <ConflictModal key={modal.docId} docId={modal.docId} close={close} />}
