@@ -132,7 +132,9 @@ describe('W2 export and print', () => {
     })
     try {
       act(() => store.getState().edit(alpha, sample))
-      fireEvent.click(screen.getByRole('button', { name: '打印或保存 PDF' }))
+      fireEvent.click(screen.getByRole('button', { name: '更多' }))
+      fireEvent.click(screen.getByRole('menuitem', { name: '打印或保存 PDF' }))
+      expect(screen.queryByRole('menu', { name: '更多操作' })).not.toBeInTheDocument()
       await waitFor(() => expect(print).toHaveBeenCalledOnce())
       expect(print.mock.results[0].type).toBe('return')
     } finally {

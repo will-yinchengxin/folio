@@ -477,16 +477,12 @@ kbd {
 .appearance-menu, .more-popup { position: absolute; z-index: 20; min-width: 210px; padding: 6px; border: 1px solid var(--border); border-radius: var(--radius-menu); background: var(--surface); box-shadow: var(--shadow); }
 .appearance-menu { left: 42px; bottom: 0; }
 .appearance-menu button, .more-popup button { display: flex; align-items: center; gap: 10px; width: 100%; padding: 7px 8px; border: 0; border-radius: var(--radius-control); background: transparent; text-align: left; }
-.appearance-menu button:hover, .more-popup button:hover, .appearance-menu button[aria-checked=true] { background: var(--selected); }
+.appearance-menu button:hover, .more-popup button:where(:not(:disabled)):hover, .appearance-menu button[aria-checked=true] { background: var(--selected); }
 .appearance-menu strong, .appearance-menu small { display: block; }
 .appearance-menu strong { font-size: 12px; font-weight: 600; }
 .appearance-menu small { color: var(--muted); font-size: 11px; }
 .theme-swatch { display: flex; flex: none; width: 48px; height: 28px; overflow: hidden; border: 1px solid var(--border); border-radius: 4px; }
 .theme-swatch i { flex: 1; }
-.more-menu { position: relative; }
-.more-menu summary { list-style: none; display: grid; place-items: center; cursor: pointer; }
-.more-menu summary::-webkit-details-marker { display: none; }
-.more-popup { right: 0; top: 32px; }
 .more-popup button { font-size: 12px; }
 .tree-row.selected { color: var(--ink); font-weight: 500; }
 :root[data-theme="pro"] .tree-row { min-height: 30px; }
