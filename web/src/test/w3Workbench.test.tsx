@@ -30,7 +30,7 @@ describe('toolbar more menu', () => {
     expect(more()).toHaveAttribute('aria-expanded', 'false')
   }
 
-  it('opens the six actions in order and toggles closed from either the button or its icon', async () => {
+  it('opens the eight actions in order and toggles closed from either the button or its icon', async () => {
     await start()
     expect(more()).toHaveAttribute('aria-haspopup', 'menu')
     expect(more()).toHaveAttribute('data-tooltip', '更多操作')
@@ -41,7 +41,7 @@ describe('toolbar more menu', () => {
       expect(more()).toHaveAttribute('aria-expanded', 'true')
       expect(menu().parentElement).toBe(document.body)
       expect(within(menu()).getAllByRole('menuitem').map(item => item.textContent)).toEqual([
-        '历史快照', '导出 HTML', '打印或保存 PDF', '复制全文', '保存', '在文件管理器中显示',
+        '历史快照', '复制为富文本', '导出标准 Markdown (.zip)', '导出 HTML', '打印或保存 PDF', '复制全文', '保存', '在文件管理器中显示',
       ])
       expect(item('历史快照')).toHaveFocus()
       fireEvent.pointerDown(target)
@@ -421,4 +421,76 @@ it('folds individual branches and all outline branches, and opens shortcut help 
   fireEvent.change(search, { target: { value: '> shortcuts' } })
   fireEvent.keyDown(search, { key: 'Enter' })
   expect(help()).toBeVisible()
+})
+
+it.each(['menu', 'palette'])('copies and downloads unsaved text through the %s', async entry => {
+  const { store, backend } = await start()
+  const draft = '# 草稿'
+  act(() => store.getState().edit(alpha, draft))
+  function choose(label: string, term: string) {
+    if (entry === 'menu') {
+      click('更多')
+      fireEvent.click(screen.getByRole('menuitem', { name: label }))
+    } else {
+      fireEvent.keyDown(window, { key: 'k', ctrlKey: true })
+      const input = screen.getByRole('combobox', { name: '搜索文档或命令' })
+      fireEvent.change(input, { target: { value: '> ' + term } })
+      fireEvent.click(screen.getByRole('option', { name: label }))
+    }
+  }
+  const write = vi.fn(async (_items: { data: Record<string, Blob> }[]) => {})
+  class Item { constructor(readonly data: Record<string, Blob>) {} }
+  Object.defineProperty(globalThis, 'ClipboardItem', { configurable: true, value: Item })
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { write } })
+  const create = vi.fn(() => 'blob:test')
+  const originalURL = globalThis.URL
+  globalThis.URL = class extends originalURL {
+    static override createObjectURL = create
+    static override revokeObjectURL = vi.fn()
+  }
+  const download = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+  try {
+    choose('复制为富文本', 'feishu')
+    await screen.findByText('已复制为富文本')
+    expect(write.mock.calls[0][0][0].data['text/plain'].size).toBe(new Blob([draft]).size)
+    const warnings = entry === 'menu' ? 0 : 1
+    backend.fetcher.mockResolvedValueOnce(new Response('zip', { headers: {
+      'Content-Disposition': "attachment; filename=\"fallback.zip\"; filename*=UTF-8''%E8%8D%89%E7%A8%BF.zip",
+      'X-Folio-Export-Assets': '2', 'X-Folio-Export-Warnings': String(warnings),
+    } }))
+    choose('导出标准 Markdown (.zip)', 'portable assets')
+    await screen.findByText(warnings ? /已导出标准 Markdown.*1 张图片未能打包/ : '已导出标准 Markdown（含 2 张图片）')
+    expect(backend.requests('doc/export-markdown')).toEqual([{ docId: alpha, text: draft }])
+    expect(backend.fetcher).toHaveBeenCalledWith('/api/v1/doc/export-markdown', expect.objectContaining({
+      method: 'POST', headers: { 'X-Workspace-Token': 'test', 'Content-Type': 'application/json' },
+    }))
+    expect(download).toHaveBeenCalledOnce()
+    expect(download.mock.contexts[0]).toMatchObject({ download: '草稿.zip', href: 'blob:test', isConnected: false })
+    expect(backend.requests('doc/save')).toEqual([])
+  } finally {
+    download.mockRestore()
+    Reflect.deleteProperty(navigator, 'clipboard')
+    Reflect.deleteProperty(globalThis, 'ClipboardItem')
+    globalThis.URL = originalURL
+  }
+})
+
+it.each(['code', 'structured-txt'] as const)('offers rich text for %s and limits portable ZIP to notes', async kind => {
+  const backend = fakeBackend()
+  const response = docResponse(alpha)
+  response.doc.kind = kind
+  response.doc.readOnly = true
+  backend.docs.set(alpha, response)
+  await start(backend)
+  click('更多')
+  expect(screen.getByRole('menuitem', { name: '复制为富文本' })).toBeEnabled()
+  const zip = '导出标准 Markdown (.zip)'
+  expect(!!screen.queryByRole('menuitem', { name: zip })).toBe(kind === 'structured-txt')
+  click('更多')
+  fireEvent.keyDown(window, { key: 'k', ctrlKey: true })
+  const input = screen.getByRole('combobox', { name: '搜索文档或命令' })
+  fireEvent.change(input, { target: { value: '> copy rich text html wechat feishu' } })
+  expect(screen.getByRole('option', { name: '复制为富文本' })).toBeVisible()
+  fireEvent.change(input, { target: { value: '> export markdown zip portable assets' } })
+  expect(!!screen.queryByRole('option', { name: zip })).toBe(kind === 'structured-txt')
 })

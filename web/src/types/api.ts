@@ -185,7 +185,30 @@ export interface DocumentDto extends DocId {
   mtimeMs: number
 }
 export interface Link { target: string; alias: string | null; section: string | null; lineNumber: number }
-export interface Metadata { frontmatter: Fields; tags: string[]; links: Link[] }
+export interface TaskItem {
+  lineNumber: number
+  checked: boolean
+  text: string
+  sectionTitle: string
+}
+export interface IndexedTask extends TaskItem {
+  docId: string
+  name: string
+  rootId: string
+  rootName: string
+  relPath: string
+  readOnly: boolean
+}
+export type TaskStatus = 'all' | 'open' | 'done'
+export interface TaskQuery { rootId?: string; status?: TaskStatus; tag?: string; query?: string }
+export interface TaskResult {
+  total: number
+  openCount: number
+  doneCount: number
+  truncated: boolean
+  items: IndexedTask[]
+}
+export interface Metadata { frontmatter: Fields; tags: string[]; links: Link[]; tasks: TaskItem[] }
 export interface LinkCandidate extends DocId { name: string; rootName: string; relPath: string }
 export interface Backlink extends LinkCandidate { lineNumber: number; line: string }
 export interface DocumentResult { doc: DocumentDto; docPrefs: Fields; metadata: Metadata; backlinks: Backlink[] }
@@ -358,6 +381,7 @@ export interface PostRoutes {
   'prefs/update': [PrefsPatch, { workspace: Workspace }]
   search: [SearchQuery, SearchResult]
   tags: [{ rootId?: string | null }, { tags: Tag[] }]
+  tasks: [TaskQuery, TaskResult]
   'doc/read': [DocId & { imagePath?: string | null }, DocumentResult | { image: string }]
   'assets/upload': [DocId & { filename: string; contentBase64: string; originalSize?: number }, UploadAssetResult]
   'assets/list': [Empty, AssetsListResult]

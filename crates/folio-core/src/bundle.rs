@@ -4,6 +4,7 @@ mod export;
 mod import;
 mod links;
 mod plan;
+mod portable;
 #[cfg(test)]
 mod tests;
 mod transaction;
@@ -18,6 +19,8 @@ use std::path::{Path, PathBuf};
 
 pub(crate) use archive::Bundle;
 pub(crate) use export::export;
+pub use portable::PortableExport;
+pub(crate) use portable::{export_markdown, snapshot};
 
 const FORMAT: &str = "folio-bundle";
 const MAX_ARCHIVE: u64 = 512 * 1024 * 1024;

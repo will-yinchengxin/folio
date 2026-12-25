@@ -1,6 +1,6 @@
 import { useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { basicSetup } from 'codemirror'
-import { EditorView } from '@codemirror/view'
+import { EditorView, placeholder } from '@codemirror/view'
 import { Compartment, EditorState, Transaction } from '@codemirror/state'
 import { LanguageDescription } from '@codemirror/language'
 import { searchPanelOpen } from '@codemirror/search'
@@ -20,8 +20,18 @@ import { imagePlaceholders, insertImageUploads } from './imagePlaceholders'
 import { copyText } from '../../utils/clipboard'
 
 const theme = new Compartment(), language = new Compartment(), access = new Compartment(), wrapping = new Compartment()
+const inputHint = new Compartment()
 const permissions = (readOnly: boolean) => [EditorState.readOnly.of(readOnly), EditorView.editable.of(!readOnly),
   EditorView.contentAttributes.of({ 'aria-label': '文档编辑器', 'aria-readonly': String(readOnly), tabindex: '0' })]
+
+function placeholderFor(kind: DocumentDto['kind'], readOnly: boolean) {
+  if (readOnly) return []
+  switch (kind) {
+    case 'markdown': return placeholder('输入 / 插入标题、表格或流程图，[[ 关联笔记，直接粘贴截图…')
+    case 'structured-txt': return placeholder('开始记录内容，或直接粘贴截图…')
+    default: return placeholder('在此输入内容…')
+  }
+}
 
 export function CodeMirrorEditor({ doc, value, jump, view, onView }: {
   doc: DocumentDto; value: string; jump: ContentTarget | null
@@ -47,7 +57,7 @@ export function CodeMirrorEditor({ doc, value, jump, view, onView }: {
     const editor = new EditorView({
       parent: host.current!, doc: value,
       extensions: [basicSetup, EditorState.allowMultipleSelections.of(true), wrapping.of(EditorView.lineWrapping), imagePlaceholders,
-        theme.of(cmTheme(dark)), language.of([]),
+        theme.of(cmTheme(dark)), language.of([]), inputHint.of(placeholderFor(kind, readOnly)),
         access.of(permissions(readOnly)), EditorView.updateListener.of(update => {
           if (searchPanelOpen(update.state) && !searchPanelOpen(update.startState)) {
             const close = update.view.dom.querySelector<HTMLButtonElement>('.cm-search button[name="close"]')
@@ -112,8 +122,9 @@ export function CodeMirrorEditor({ doc, value, jump, view, onView }: {
 
   useLayoutEffect(() => {
     if (!view || view.dom.parentNode !== host.current) return
-    view.dispatch({ effects: [theme.reconfigure(cmTheme(dark)), access.reconfigure(permissions(readOnly))] })
-  }, [view, dark, readOnly])
+    view.dispatch({ effects: [theme.reconfigure(cmTheme(dark)), access.reconfigure(permissions(readOnly)),
+      inputHint.reconfigure(placeholderFor(kind, readOnly))] })
+  }, [view, dark, readOnly, kind])
   useLayoutEffect(() => {
     if (!view || view.dom.parentNode !== host.current) return
     let active = true

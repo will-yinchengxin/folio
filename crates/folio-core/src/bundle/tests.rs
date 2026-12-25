@@ -1343,3 +1343,254 @@ fn overwrite_digest_rejects_same_size_external_edits_to_docs_and_attachments() {
         );
     }
 }
+
+#[test]
+fn portable_markdown_preserves_source_except_visible_image_destinations() {
+    let t = TempDir::new().unwrap();
+    let (src, _, asset, disk) = fixture(&t);
+    let dir = t.path().join("src/notes/上级/运维");
+    for folder in ["a", "b"] {
+        fs::create_dir(dir.join(folder)).unwrap();
+        fs::write(
+            dir.join(folder).join("x.png"),
+            [PNG, folder.as_bytes()].concat(),
+        )
+        .unwrap();
+    }
+    let examples = format!(
+        "`![demo](icon.png)` ``<img src='icon.png'>``\r\n```md\r\n![](folio-asset://{asset})\r\n```\r\n~~~\n<img src='icon.png'>\n~~~\n[unused]: icon.png\n![](https://e.org/logo.png) ![](http://e.org/logo.png) ![](data:image/png;base64,AA==)"
+    );
+    let draft = format!(
+        "# 草稿\r\n![图](<folio-asset://{asset}> \"标题\") ![again](folio-asset://{asset})\n![a](./a/x.png) ![dup](a/./x.png#part) ![b][REF]\n[ref]: b/x.png 'title'\n<img alt='图' src='./imgs/a%20b.png'>\n![](<imgs/a b.png>)\n{examples}"
+    );
+    let id = "default:上级/运维/K8s.md";
+    let export = src.export_markdown(id, Some(draft)).unwrap();
+    assert_eq!((export.asset_count, export.warning_count), (4, 0));
+    assert_eq!(export.file_name, "K8s.zip");
+    let mut zip = ZipArchive::new(export.file).unwrap();
+    assert_eq!(zip.len(), 5);
+    let mut text = String::new();
+    zip.by_name("K8s.md")
+        .unwrap()
+        .read_to_string(&mut text)
+        .unwrap();
+    assert_eq!(
+        text,
+        format!(
+            "# 草稿\r\n![图](<./assets/diagram.png> \"标题\") ![again](./assets/diagram.png)\n![a](./assets/x.png) ![dup](./assets/x.png#part) ![b][REF]\n[ref]: ./assets/x-2.png 'title'\n<img alt='图' src='./assets/a_b.png'>\n![](<./assets/a_b.png>)\n{examples}"
+        )
+    );
+    for (name, suffix) in [
+        ("diagram.png", ""),
+        ("a_b.png", ""),
+        ("x.png", "a"),
+        ("x-2.png", "b"),
+    ] {
+        let mut bytes = vec![];
+        zip.by_name(&format!("assets/{name}"))
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .unwrap();
+        assert_eq!(bytes, [PNG, suffix.as_bytes()].concat());
+    }
+    assert_eq!(fs::read_to_string(dir.join("K8s.md")).unwrap(), disk);
+}
+
+#[test]
+fn portable_markdown_reads_disk_but_never_packages_invalid_or_escaping_files() {
+    let t = TempDir::new().unwrap();
+    let src = workspace(&t, "src");
+    let dir = t.path().join("src/notes/nested");
+    fs::create_dir(&dir).unwrap();
+    fs::write(t.path().join("src/secret.png"), PNG).unwrap();
+    fs::write(dir.join("fake.png"), b"not a png").unwrap();
+    fs::write(dir.join("other.txt"), PNG).unwrap();
+    fs::write(dir.join("large.png"), PNG).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(dir.join("large.png"))
+        .unwrap()
+        .set_len(crate::storage::IMAGE_LIMIT as u64 + 1)
+        .unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(t.path().join("src"), dir.join("link")).unwrap();
+    let source = "\u{feff}# Test\r\n![](../../secret.png) ![](%2e%2e/%2e%2e/secret.png) ![](missing.png) ![](fake.png) ![](large.png) ![](link/secret.png) ![](other.txt) ![](folio-asset://invalid) ![](folio-asset://0123456789abcdef.png)";
+    fs::write(dir.join("Test.md"), source).unwrap();
+    let export = src.export_markdown("default:nested/Test.md", None).unwrap();
+    assert_eq!((export.asset_count, export.warning_count), (0, 9));
+    let mut zip = ZipArchive::new(export.file).unwrap();
+    assert_eq!(zip.len(), 1);
+    let mut text = String::new();
+    zip.by_name("Test.md")
+        .unwrap()
+        .read_to_string(&mut text)
+        .unwrap();
+    assert_eq!(text, source);
+}
+
+#[test]
+fn portable_markdown_skips_nested_fences_and_multiline_code_in_text_notes() {
+    let t = TempDir::new().unwrap();
+    let src = workspace(&t, "src");
+    let dir = t.path().join("src/notes");
+    fs::create_dir(dir.join("chapter")).unwrap();
+    fs::write(dir.join("real.png"), PNG).unwrap();
+    fs::write(dir.join("chapter/private.png"), PNG).unwrap();
+    let examples = concat!(
+        "```md\n> ```\n![](private.png)\n```\n\n",
+        "> ```md\n> ![](private.png)\n> ```\n\n",
+        "- ~~~\n  <img src='private.png'>\n  ~~~\n\n",
+        "Code `line\n![](private.png)\nend`\n\n",
+    );
+    fs::write(
+        dir.join("chapter/Note.txt"),
+        format!("{examples}![real](../real.png)"),
+    )
+    .unwrap();
+    let export = src
+        .export_markdown("default:chapter/Note.txt", None)
+        .unwrap();
+    assert_eq!((export.asset_count, export.warning_count), (1, 0));
+    let mut zip = ZipArchive::new(export.file).unwrap();
+    let mut text = String::new();
+    zip.by_name("Note.md")
+        .unwrap()
+        .read_to_string(&mut text)
+        .unwrap();
+    assert_eq!(text, format!("{examples}![real](./assets/real.png)"));
+    assert!(zip.by_name("assets/private.png").is_err());
+}
+
+#[test]
+fn portable_markdown_keeps_hidden_images_verbatim() {
+    let t = TempDir::new().unwrap();
+    let src = workspace(&t, "src");
+    let dir = t.path().join("src/notes");
+    fs::write(dir.join("private.png"), PNG).unwrap();
+    let examples = concat!(
+        "\u{feff}    ![示例](private.png)\r\n\t<img src='private.png'>\r\n\n",
+        "正文 <!-- ![](private.png) --> 末尾\n",
+        "<!--\n```\n<img src='private.png'>\n-->\n",
+        "\\![转义](private.png) \\\\\\![odd][ref]\n[ref]: private.png\n\n",
+        "- > 1. > ~~~\n  >    > ![](private.png)\n  >    > ~~~\n",
+        "行内 ``a```\n![](private.png)\nb``\n\n",
+        "    ![](private.png)\n",
+        "未闭合的行内标记 ```\n```md\n![](private.png)\n```\n",
+        "未闭合的行内标记 ```\n- > ```md\n  > ![](private.png)\n  > ```\n",
+    );
+    fs::write(dir.join("Note.md"), examples).unwrap();
+    let export = src.export_markdown("default:Note.md", None).unwrap();
+    assert_eq!((export.asset_count, export.warning_count), (0, 0));
+    let mut zip = ZipArchive::new(export.file).unwrap();
+    assert_eq!(zip.len(), 1);
+    let mut text = String::new();
+    zip.by_name("Note.md")
+        .unwrap()
+        .read_to_string(&mut text)
+        .unwrap();
+    assert_eq!(text, examples);
+
+    fs::write(dir.join("real.png"), PNG).unwrap();
+    let visible = "```inline``` ![](real.png)\n<!-- ``` --> ![](real.png)\n- 父项\n    ![](real.png)\n\n    ![](real.png)\n\\\\![](real.png)";
+    let export = src
+        .export_markdown("default:Note.md", Some(visible.into()))
+        .unwrap();
+    assert_eq!((export.asset_count, export.warning_count), (1, 0));
+    let mut zip = ZipArchive::new(export.file).unwrap();
+    text.clear();
+    zip.by_name("Note.md")
+        .unwrap()
+        .read_to_string(&mut text)
+        .unwrap();
+    assert_eq!(text, visible.replace("real.png", "./assets/real.png"));
+}
+
+#[test]
+fn portable_markdown_warns_once_per_missing_asset() {
+    let t = TempDir::new().unwrap();
+    let paths = paths(&t.path().join("src"));
+    let cfg = WorkspaceConfig::load(&paths).unwrap();
+    let assets = AssetStore::new(paths.base.clone());
+    let images = "![](folio-asset://0123456789abcdef.png)\n".repeat(100);
+    fs::write(t.path().join("src/notes/Test.md"), &images).unwrap();
+    let source = snapshot(&cfg, "default:Test.md", None).unwrap();
+    let export = export_markdown(source, &assets).unwrap();
+    assert_eq!(assets.scans.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert_eq!((export.asset_count, export.warning_count), (0, 1));
+    let mut zip = ZipArchive::new(export.file).unwrap();
+    let mut text = String::new();
+    zip.by_name("Test.md")
+        .unwrap()
+        .read_to_string(&mut text)
+        .unwrap();
+    assert_eq!(text, images);
+}
+
+#[cfg(unix)]
+#[test]
+fn portable_directory_pins_root_and_rejects_unsafe_components() {
+    use std::os::unix::{fs::symlink, net::UnixListener};
+    let t = TempDir::new().unwrap();
+    let base = t.path().canonicalize().unwrap();
+    let root = base.join("root");
+    fs::create_dir_all(root.join("a/b")).unwrap();
+    fs::write(root.join("a/b/image.png"), PNG).unwrap();
+    fs::write(base.join("outside.png"), b"outside").unwrap();
+    symlink(&base, root.join("a/link")).unwrap();
+    symlink(base.join("outside.png"), root.join("a/leaf.png")).unwrap();
+    let _socket = UnixListener::bind(root.join("a/socket.png")).unwrap();
+    let dir = fileio::Directory::open(&root).unwrap();
+    for rel in [
+        "a/link/outside.png",
+        "a/leaf.png",
+        "../outside.png",
+        "a/../../outside.png",
+        "a/b",
+        "a/socket.png",
+    ] {
+        assert!(dir.regular(Path::new(rel)).is_err(), "{rel}");
+    }
+    assert!(dir.regular(&base.join("outside.png")).is_err());
+    let read = || fileio::read_file(dir.regular(Path::new("a/b/image.png")).unwrap(), 128).unwrap();
+    assert_eq!(read(), PNG);
+    fs::rename(&root, base.join("old")).unwrap();
+    fs::create_dir_all(root.join("a/b")).unwrap();
+    fs::write(root.join("a/b/image.png"), b"substitution").unwrap();
+    assert_eq!(read(), PNG);
+}
+
+#[test]
+fn commonmark_block_boundaries_preserve_private_images_verbatim() {
+    let t = TempDir::new().unwrap();
+    let src = workspace(&t, "src");
+    let dir = t.path().join("src/notes");
+    fs::write(dir.join("private.png"), PNG).unwrap();
+    fs::write(dir.join("Note.md"), "").unwrap();
+    for source in [
+        "***\n    ![](private.png)",
+        "   * \t* *\n\t![](private.png)",
+        "- - -\n    ![](private.png)",
+        "_\t_ _\n    ![](private.png)",
+        "Title\n===\n    ![](private.png)",
+        "Title\n   -- \t\n\t![](private.png)",
+        "> ~~~\n> ~~~\u{00a0}\n> ![](private.png)\n> - [ ] fake\n> ~~~",
+        "```\n\u{00a0}```\n![](private.png)\n```",
+    ] {
+        let export = src
+            .export_markdown("default:Note.md", Some(source.into()))
+            .unwrap();
+        assert_eq!(
+            (export.asset_count, export.warning_count),
+            (0, 0),
+            "{source:?}"
+        );
+        let mut zip = ZipArchive::new(export.file).unwrap();
+        assert_eq!(zip.len(), 1);
+        let mut text = String::new();
+        zip.by_name("Note.md")
+            .unwrap()
+            .read_to_string(&mut text)
+            .unwrap();
+        assert_eq!(text, source);
+    }
+}

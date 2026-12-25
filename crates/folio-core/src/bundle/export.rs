@@ -18,12 +18,11 @@ static IMAGES: LazyLock<Regex> = LazyLock::new(|| {
     ).expect("静态图片正则表达式")
 });
 
-pub(super) fn images(text: &str) -> impl Iterator<Item = (std::ops::Range<usize>, String)> + '_ {
+// Locate destinations before applying format-specific path and error policies.
+pub(super) fn image_sources(text: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
     static REFS: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"!\[([^\]\n]*)\](?:\[([^\]\n]*)\])?").expect("静态图片引用正则表达式")
     });
-    let visible = crate::metadata::visible_body(text);
-    let text = visible.as_ref();
     let mut labels = REFS
         .captures_iter(text)
         .filter_map(|c| {
@@ -37,22 +36,30 @@ pub(super) fn images(text: &str) -> impl Iterator<Item = (std::ops::Range<usize>
                 .map(|m| m.as_str().trim().to_lowercase())
         })
         .collect::<BTreeSet<_>>();
-    IMAGES
-        .captures_iter(text)
-        .filter_map(move |caps| {
-            if let Some(label) = caps.get(1)
-                && !labels.remove(&label.as_str().trim().to_lowercase())
-            {
-                return None;
-            }
-            let m = caps.iter().skip(2).flatten().next()?;
-            let src = m.as_str().split(['?', '#']).next()?;
-            let decoded = percent_decode_str(src).decode_utf8().ok()?;
+    IMAGES.captures_iter(text).filter_map(move |caps| {
+        if let Some(label) = caps.get(1)
+            && !labels.remove(&label.as_str().trim().to_lowercase())
+        {
+            return None;
+        }
+        let m = caps.iter().skip(2).flatten().next()?;
+        let src = m.as_str().split(['?', '#']).next()?;
+        Some(m.start()..m.start() + src.len())
+    })
+}
+
+pub(super) fn images(text: &str) -> impl Iterator<Item = (std::ops::Range<usize>, String)> + '_ {
+    let visible = crate::metadata::visible_body(text);
+    image_sources(&visible)
+        .filter_map(|range| {
+            let decoded = percent_decode_str(&visible[range.clone()])
+                .decode_utf8()
+                .ok()?;
             let path = decoded.strip_prefix("./").unwrap_or(&decoded);
             if relative(path).is_err() || storage::image_extension(path).is_none() {
                 return None;
             }
-            Some((m.start()..m.start() + src.len(), path.to_owned()))
+            Some((range, path.to_owned()))
         })
         .collect::<Vec<_>>()
         .into_iter()
@@ -137,30 +144,77 @@ fn selections<'a>(
     Ok(selected)
 }
 
+pub(super) fn read_relative_image(file: File, rel: &str, size: u64) -> Result<Vec<u8>> {
+    use std::io::Read;
+    if size > storage::IMAGE_LIMIT as u64 {
+        return Err(Error::too_large("相对图片超过 10 MiB"));
+    }
+    let mut bytes = vec![];
+    file.take(size + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != size {
+        return Err(Error::conflict("导出期间图片已变化"));
+    }
+    storage::mime(rel, &bytes)?;
+    Ok(bytes)
+}
+
+pub(super) fn read_asset(assets: &AssetStore, id: String) -> Result<(BundleAsset, Vec<u8>)> {
+    let (record, raw) = assets
+        .bundle_asset(&id)
+        .map_err(|e| Error::invalid(format!("无法读取集中图片 {id}：{e}")))?;
+    let asset = BundleAsset {
+        archive_path: format!("assets/{id}"),
+        asset_id: id,
+        sha256: record.sha256,
+        mime: record.mime,
+        original_name: record.original_name,
+        width: record.width,
+        height: record.height,
+        size: raw.len() as u64,
+    };
+    asset.validate(&raw)?;
+    Ok((asset, raw))
+}
+
 struct Writer<'a> {
     zip: ZipWriter<&'a mut File>,
     manifest: BundleManifest,
     ids: BTreeSet<String>,
     warnings: Vec<String>,
+    budget: Budget,
+}
+
+#[derive(Default)]
+pub(super) struct Budget {
     bytes: u64,
     count: usize,
 }
 
-impl Writer<'_> {
-    fn start(&mut self, name: &str, size: u64) -> Result<()> {
+impl Budget {
+    pub(super) fn start(
+        &mut self,
+        zip: &mut ZipWriter<impl Write + io::Seek>,
+        name: &str,
+        size: u64,
+    ) -> Result<()> {
         relative(name)?;
         if size > MAX_EXPANDED - self.bytes || self.count >= MAX_FILES {
             return Err(Error::too_large("分享包解压大小或文件数超限"));
         }
         self.count += 1;
         self.bytes += size;
-        self.zip
-            .start_file(
-                name,
-                SimpleFileOptions::default().large_file(size >= u32::MAX as u64),
-            )
-            .map_err(archive::invalid_zip)?;
+        zip.start_file(
+            name,
+            SimpleFileOptions::default().large_file(size >= u32::MAX as u64),
+        )
+        .map_err(archive::invalid_zip)?;
         Ok(())
+    }
+}
+
+impl Writer<'_> {
+    fn start(&mut self, name: &str, size: u64) -> Result<()> {
+        self.budget.start(&mut self.zip, name, size)
     }
 
     fn entry(&mut self, s: Selection, home: &Path, output: &Path) -> Result<()> {
@@ -244,16 +298,7 @@ impl Writer<'_> {
             let size = file.metadata()?.len();
             let archive_path = storage::join(&prefix, &rel);
             if kind == BundleFileKind::RelativeAsset {
-                use std::io::Read;
-                if size > storage::IMAGE_LIMIT as u64 {
-                    return Err(Error::too_large("相对图片超过 10 MiB"));
-                }
-                let mut bytes = vec![];
-                file.take(size + 1).read_to_end(&mut bytes)?;
-                if bytes.len() as u64 != size {
-                    return Err(Error::conflict("导出期间图片已变化"));
-                }
-                storage::mime(&rel, &bytes)?;
+                let bytes = read_relative_image(file, &rel, size)?;
                 self.start(&archive_path, size)?;
                 self.zip.write_all(&bytes)?;
             } else {
@@ -283,20 +328,7 @@ impl Writer<'_> {
 
     fn finish(mut self, assets: &AssetStore, output_path: PathBuf) -> Result<BundleExportResult> {
         for id in std::mem::take(&mut self.ids) {
-            let (record, raw) = assets
-                .bundle_asset(&id)
-                .map_err(|e| Error::invalid(format!("无法读取集中图片 {id}：{e}")))?;
-            let asset = BundleAsset {
-                archive_path: format!("assets/{id}"),
-                asset_id: id,
-                sha256: record.sha256,
-                mime: record.mime,
-                original_name: record.original_name,
-                width: record.width,
-                height: record.height,
-                size: raw.len() as u64,
-            };
-            asset.validate(&raw)?;
+            let (asset, raw) = read_asset(assets, id)?;
             self.start(&asset.archive_path, asset.size)?;
             self.zip.write_all(&raw)?;
             self.manifest.assets.push(asset);
@@ -353,8 +385,7 @@ pub(crate) fn export(
         zip: ZipWriter::new(tmp.as_file_mut()),
         warnings,
         ids: BTreeSet::new(),
-        bytes: 0,
-        count: 0,
+        budget: Budget::default(),
         manifest: BundleManifest {
             schema_version: 1,
             format: FORMAT.into(),

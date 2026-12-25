@@ -1,4 +1,4 @@
-import { FolderOpen, FolderPlus, Image, Keyboard, Search, Settings2, SunMoon, Tags, Trash2 } from 'lucide-react'
+import { FolderOpen, FolderPlus, Image, Keyboard, ListTodo, Search, Settings2, SunMoon, Tags, Trash2 } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { useWorkbench } from '../store/workbenchStore'
 import type { RailView } from '../types/ui'
@@ -7,6 +7,7 @@ import { TabPopup, type TabPopupAnchor } from './TabPopup'
 const views = [
   { id: 'files', label: '文件', Icon: FolderOpen },
   { id: 'tags', label: '标签', Icon: Tags },
+  { id: 'tasks', label: '待办', Icon: ListTodo },
   { id: 'assets', label: '图片', Icon: Image },
   { id: 'trash', label: '回收站', Icon: Trash2 },
 ] satisfies { id: RailView; label: string; Icon: typeof FolderOpen }[]

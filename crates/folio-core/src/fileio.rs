@@ -41,7 +41,10 @@ pub fn regular(path: &Path) -> Result<fs::File> {
     Ok(file)
 }
 pub fn read(path: &Path, limit: usize) -> Result<Vec<u8>> {
-    let f = regular(path)?;
+    read_file(regular(path)?, limit)
+}
+
+pub(crate) fn read_file(f: fs::File, limit: usize) -> Result<Vec<u8>> {
     let size = f.metadata()?.len();
     if size > limit as u64 {
         return Err(Error::invalid("文件过大"));
@@ -178,4 +181,70 @@ pub fn rename_new(src: &Path, dst: &Path) -> Result<()> {
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     fs::rename(src, dst)?;
     Ok(())
+}
+
+// Pin the canonical workspace root before releasing the workspace lock. Traversing
+// from / also prevents following a substituted ancestor of the root itself.
+#[cfg(unix)]
+pub(crate) struct Directory(fs::File);
+
+#[cfg(unix)]
+impl Directory {
+    pub(crate) fn open(path: &Path) -> Result<Self> {
+        let relative = path
+            .strip_prefix("/")
+            .map_err(|_| Error::invalid("需要绝对目录"))?;
+        let mut dir = fs::File::open("/")?;
+        for part in relative.components() {
+            dir = Self::child(&dir, part, libc::O_DIRECTORY)?;
+        }
+        Ok(Self(dir))
+    }
+
+    fn child(
+        dir: &fs::File,
+        part: std::path::Component<'_>,
+        flags: libc::c_int,
+    ) -> Result<fs::File> {
+        use std::{
+            ffi::CString,
+            os::{
+                fd::{AsRawFd, FromRawFd},
+                unix::ffi::OsStrExt,
+            },
+        };
+        let std::path::Component::Normal(name) = part else {
+            return Err(Error::invalid("图片路径越界"));
+        };
+        let name = CString::new(name.as_bytes()).map_err(|_| Error::invalid("路径包含空字节"))?;
+        let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK | flags;
+        // SAFETY: dir and the NUL-terminated single component live through openat.
+        // Neither caller passes O_CREAT or O_TMPFILE, so no mode argument is needed.
+        let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        // SAFETY: successful openat returned a new descriptor owned solely by this File.
+        Ok(unsafe { fs::File::from_raw_fd(fd) })
+    }
+
+    pub(crate) fn regular(&self, relative: &Path) -> Result<fs::File> {
+        let mut parts = relative.components();
+        let leaf = parts
+            .next_back()
+            .ok_or_else(|| Error::invalid("缺少文件名"))?;
+        let mut parent = None;
+        for part in parts {
+            parent = Some(Self::child(
+                parent.as_ref().unwrap_or(&self.0),
+                part,
+                libc::O_DIRECTORY,
+            )?);
+        }
+        let file = Self::child(parent.as_ref().unwrap_or(&self.0), leaf, 0)?;
+        if !file.metadata()?.is_file() {
+            return Err(Error::invalid("需要普通文件"));
+        }
+        Ok(file)
+    }
 }

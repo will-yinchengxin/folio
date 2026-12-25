@@ -121,7 +121,7 @@ it('labels every activity and file toolbar button without a native tooltip', asy
   const { container, unmount } = render(<WorkbenchContext.Provider value={store}><App /></WorkbenchContext.Provider>)
   try {
     const rail = within(screen.getByRole('navigation', { name: '工作台导航' }))
-    const activityNames = ['文件', '搜索', '标签', '图片', '回收站', '挂载目录', '外观主题', '快捷键速查', '偏好设置']
+    const activityNames = ['文件', '搜索', '标签', '待办', '图片', '回收站', '挂载目录', '外观主题', '快捷键速查', '偏好设置']
     expect(rail.getAllByRole('button')).toHaveLength(activityNames.length)
     for (const name of activityNames) {
       const control = rail.getByRole('button', { name })
@@ -133,7 +133,7 @@ it('labels every activity and file toolbar button without a native tooltip', asy
     expect(rail.getByRole('button', { name: '搜索' })).toHaveAttribute('data-tooltip-shortcut', '⌘K')
 
     const toolbar = within(container.querySelector<HTMLElement>('.sidebar .panel-heading .toolbar')!)
-    const sidebarNames = ['新建文档', '挂载目录', '打包导出', '导入分享包', '隐藏侧栏']
+    const sidebarNames = ['新建文档', '今日笔记', '挂载目录', '打包导出', '导入分享包', '隐藏侧栏']
     expect(toolbar.getAllByRole('button')).toHaveLength(sidebarNames.length)
     for (const name of sidebarNames) {
       const control = toolbar.getByRole('button', { name })
@@ -143,6 +143,7 @@ it('labels every activity and file toolbar button without a native tooltip', asy
       expect(control).not.toHaveAttribute('title')
     }
     expect(toolbar.getByRole('button', { name: '隐藏侧栏' })).toHaveAttribute('data-tooltip-shortcut', '⌘B')
+    expect(toolbar.getByRole('button', { name: '今日笔记' })).toHaveAttribute('data-tooltip-shortcut', '⌘⇧D')
   } finally {
     unmount()
     store.dispose()

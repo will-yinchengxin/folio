@@ -31,7 +31,8 @@ pub(super) fn router(s: AppState) -> Router {
     }
     const MIB: usize = 1024 * 1024;
     // Six bytes per escaped control character, plus room for the JSON envelope.
-    let document = post(command).layer(DefaultBodyLimit::max(97 * MIB));
+    let document_limit = DefaultBodyLimit::max(97 * MIB);
+    let document = post(command).layer(document_limit);
     let upload = post(command).layer(DefaultBodyLimit::max(24 * MIB));
     Router::new()
         .route(
@@ -42,6 +43,10 @@ pub(super) fn router(s: AppState) -> Router {
         .route("/api/v1/assets/raw", get(raw))
         .route("/api/asset", get(raw))
         .route("/api/v1/doc/save", document.clone())
+        .route(
+            "/api/v1/doc/export-markdown",
+            post(download_markdown).layer(document_limit),
+        )
         .route("/api/v1/doc/create", document.clone())
         .route("/api/v1/doc/diff", document)
         .route("/api/v1/assets/upload", upload)
@@ -97,18 +102,20 @@ struct Reveal {
     folder_path: Option<String>,
 }
 
+fn json_error(e: JsonRejection) -> Error {
+    if e.status() == axum::http::StatusCode::PAYLOAD_TOO_LARGE {
+        Error::too_large("请求正文超过接口大小限制")
+    } else {
+        Error::invalid("需要合法的 JSON 请求")
+    }
+}
+
 async fn command(
     State(s): State<AppState>,
     OriginalUri(uri): OriginalUri,
     payload: std::result::Result<Json<Value>, JsonRejection>,
 ) -> ApiResult<Json<Value>> {
-    let Json(body) = payload.map_err(|e| {
-        if e.status() == axum::http::StatusCode::PAYLOAD_TOO_LARGE {
-            Error::too_large("请求正文超过接口大小限制")
-        } else {
-            Error::invalid("需要合法的 JSON 请求")
-        }
-    })?;
+    let Json(body) = payload.map_err(json_error)?;
     if !body.is_object() {
         return Err(Error::invalid("请求正文必须是对象").into());
     }
@@ -139,6 +146,7 @@ async fn command(
         "prefs/update" => "Preferences",
         "search" => "Search",
         "tags" => "Tags",
+        "tasks" => "Tasks",
         "doc/read" => "Read",
         "assets/upload" => "Upload",
         "assets/list" => "AssetsList",
@@ -531,9 +539,6 @@ async fn download_bundle(
 ) -> ApiResult<Response> {
     let Json(request) = payload.map_err(|_| Error::invalid("需要合法的导出请求"))?;
     let name = bundle_name(request.file_name.as_deref());
-    let ascii = if name.is_ascii() { &name } else { DEFAULT_NAME };
-    let encoded = percent_encoding::utf8_percent_encode(&name, percent_encoding::NON_ALPHANUMERIC);
-    let disposition = format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{encoded}");
     let (dir, file, size) = blocking(move || {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join(DEFAULT_NAME);
@@ -548,6 +553,54 @@ async fn download_bundle(
         Ok((dir, file, size))
     })
     .await?;
+    Ok(zip_response(file, size, Some(dir), &name, DEFAULT_NAME))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct MarkdownDownload {
+    doc_id: String,
+    text: Option<String>,
+}
+
+async fn download_markdown(
+    State(s): State<AppState>,
+    payload: std::result::Result<Json<MarkdownDownload>, JsonRejection>,
+) -> ApiResult<Response> {
+    let Json(request) = payload.map_err(json_error)?;
+    let export = blocking(move || s.service.export_markdown(&request.doc_id, request.text)).await?;
+    let response = zip_response(
+        export.file,
+        export.archive_bytes,
+        None,
+        &export.file_name,
+        "folio-export.zip",
+    );
+    Ok((
+        [
+            ("X-Folio-Export-Assets", export.asset_count.to_string()),
+            ("X-Folio-Export-Warnings", export.warning_count.to_string()),
+            (
+                "Access-Control-Expose-Headers",
+                "Content-Disposition, X-Folio-Export-Assets, X-Folio-Export-Warnings".to_owned(),
+            ),
+        ],
+        response,
+    )
+        .into_response())
+}
+
+fn zip_response(
+    file: fs::File,
+    size: u64,
+    dir: Option<tempfile::TempDir>,
+    name: &str,
+    fallback: &str,
+) -> Response {
+    let ascii = if name.is_ascii() { name } else { fallback };
+    const ENCODE: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC.remove(b'.');
+    let encoded = percent_encoding::utf8_percent_encode(name, ENCODE);
+    let disposition = format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{encoded}");
     let stream = async_stream::stream! {
         // Keep the directory alive until EOF or cancellation.
         let _dir=dir;
@@ -561,7 +614,7 @@ async fn download_bundle(
             }
         }
     };
-    Ok((
+    (
         [
             (CONTENT_TYPE, "application/zip".to_owned()),
             (CONTENT_DISPOSITION, disposition),
@@ -569,7 +622,7 @@ async fn download_bundle(
         ],
         Body::from_stream(stream),
     )
-        .into_response())
+        .into_response()
 }
 
 #[cfg(test)]

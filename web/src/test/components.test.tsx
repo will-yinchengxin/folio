@@ -149,6 +149,9 @@ describe('Swiss Ink workbench interactions', () => {
     const rail = screen.getByRole('navigation', { name: '工作台导航' })
     fireEvent.click(within(rail).getByRole('button', { name: '挂载目录' }))
     const dialog = screen.getByRole('dialog', { name: '挂载目录' })
+    expect(within(dialog).getByText(/直接读写本地文件夹中的原文件，不会复制文件。.*磁盘中的原文件会保留/)).toBeVisible()
+    const readOnly = within(dialog).getByRole('checkbox', { name: '以只读方式挂载' })
+    expect(readOnly).toHaveAccessibleDescription('只读挂载可浏览和搜索，不会修改磁盘文件。')
     fireEvent.click(within(dialog).getByRole('button', { name: '选择文件夹' }))
     const path = within(dialog).getByLabelText('目录路径')
     await waitFor(() => expect(path).toHaveValue('/tmp/new-notes'))
@@ -157,6 +160,13 @@ describe('Swiss Ink workbench interactions', () => {
     fireEvent.click(within(dialog).getByRole('button', { name: '挂载目录' }))
     await waitFor(() => expect(dialog).not.toBeInTheDocument())
     expect(backend.requests('roots/add')).toEqual([{ path: '/tmp/new-notes', name: 'My archive', readOnly: true }])
+  })
+
+  it('explains that removing a mount preserves the original files', async () => {
+    const { store } = await start()
+    act(() => store.getState().setModal({ type: 'unmount', target: { rootId: 'archive', folderPath: '', name: 'My archive', root: true } }))
+    const dialog = within(screen.getByRole('dialog', { name: '移除挂载' }))
+    expect(dialog.getByText('仅从工作台移除「My archive」的挂载入口，磁盘中的原文件不会被删除。')).toBeVisible()
   })
 
   it('exports a Blob from the action bar and exposes print', async () => {

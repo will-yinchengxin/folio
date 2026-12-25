@@ -6,7 +6,7 @@ use crate::{
     },
     fileio,
     history::{self, SnapshotStore},
-    indexer::{Search, WorkspaceIndex, collect_strict_asset_references},
+    indexer::{Search, Tasks, WorkspaceIndex, collect_strict_asset_references},
     metadata, registry, security,
     storage::{self, MoveTo, Revision},
     trash::TrashStore,
@@ -55,6 +55,7 @@ pub enum Command {
     },
     Preferences(Map<String, Value>),
     Search(Search),
+    Tasks(Tasks),
     Tags {
         root_id: Option<String>,
     },
@@ -256,6 +257,14 @@ impl FolioService {
     pub fn subscribe(&self) -> broadcast::Receiver<WorkspaceEvent> {
         self.shared.events.subscribe()
     }
+    pub fn export_markdown(
+        &self,
+        id: &str,
+        text: Option<String>,
+    ) -> Result<bundle::PortableExport> {
+        let snapshot = bundle::snapshot(&self.shared.state.read().cfg, id, text)?;
+        bundle::export_markdown(snapshot, &self.assets)
+    }
     pub fn image(&self, id: &str, path: &str) -> Result<(&'static str, Vec<u8>)> {
         let state = self.shared.state.read();
         if let Some(asset_id) = assets::parse_asset_uri(path) {
@@ -291,7 +300,7 @@ impl FolioService {
         }
     }
     fn document(&self, s: &State, id: &str, doc: Value) -> Result<Value> {
-        let meta = metadata::parse(doc["text"].as_str().unwrap());
+        let meta = metadata::document_metadata(doc["text"].as_str().unwrap());
         let prefs = s.cfg.doc_prefs.get(id).cloned().unwrap_or_default();
         Ok(json!({"doc":doc,"docPrefs":prefs,"metadata":meta,"backlinks":s.index.backlinks(id)}))
     }
@@ -362,6 +371,7 @@ impl FolioService {
             Tree {} => Ok(s.view()),
             Tags { root_id } => Ok(json!({"tags":idx.tags(root_id.as_deref())})),
             Search(search) => Ok(idx.search(&search)),
+            Tasks(filters) => idx.tasks(&cfg.roots, &filters),
             AssetsList {} => self.assets.list(&self.asset_references(&s)?),
             Read {
                 doc_id,

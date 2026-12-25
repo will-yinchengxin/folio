@@ -10,6 +10,8 @@ export function StatusBar({ tab, stats }: { tab: Tab | undefined; stats: { words
   const view = useWorkbench(state => state.view)
   const zenMode = useWorkbench(state => state.zenMode)
   const toggleZenMode = useWorkbench(state => state.toggleZenMode)
+  const autoSave = useWorkbench(state => state.uiPrefs.autoSave)
+  const setUiPrefs = useWorkbench(state => state.setUiPrefs)
   const cursor = useWorkbench(state => tab && state.cursorByDocId[tab.id]) ?? tab?.cursor
   const doc = tab?.document?.doc
   const sync = tab?.saving ? '正在保存' : tab?.externalChanged ? '外部变更' : tab?.dirty ? '草稿未保存' :
@@ -25,6 +27,9 @@ export function StatusBar({ tab, stats }: { tab: Tab | undefined; stats: { words
       {view !== 'read' && cursor && <span className="cursor-status">行 {cursor.line}, 列 {cursor.column}</span>}
       <span className="document-kind">{types.find(type => type.kind === doc.kind)?.label ?? doc.kind}</span>
     </div>}
+    <button type="button" className="status-autosave" aria-pressed={autoSave}
+      data-tooltip={autoSave ? '停止编辑 2 秒后自动保存，点击关闭' : '手动 ⌘S 保存（本地草稿会自动保留），点击开启自动保存'}
+      data-tooltip-pos="top" onClick={() => setUiPrefs({ autoSave: !autoSave })}>自动保存：{autoSave ? '开' : '关'}</button>
     <button type="button" className="icon-button status-button" aria-label="专注模式" aria-pressed={zenMode}
       data-tooltip="切换专注模式" data-tooltip-shortcut="⌘⇧F" onClick={() => {
         toggleZenMode()

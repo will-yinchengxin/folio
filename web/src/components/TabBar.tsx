@@ -2,7 +2,7 @@ import { ArrowLeft, ArrowRight, BookOpen, Columns2, FileText, PanelRight, Pencil
 import { useEffect, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
 import { documentName, errorMessage, idPath, parentPath, useWorkbench, useWorkbenchStore } from '../store/workbenchStore'
-import { downloadHtml, printPdf } from '../utils/export'
+import { downloadHtml, printPdf, shareActions } from '../utils/export'
 import { copyText } from '../utils/clipboard'
 import { TabPopup, type TabPopupAnchor } from './TabPopup'
 
@@ -139,6 +139,10 @@ export function TabBar() {
         closeMenu(false)
         setModal({ type: 'history', docId: tab.id })
       }}>历史快照</button>
+      {shareActions(tab, store.getState()).map(action => <button key={action.label} type="button" role="menuitem" onClick={() => {
+        closeMenu(true)
+        void action.run().catch(error => notify(errorMessage(error)))
+      }}>{action.label}</button>)}
       <button type="button" role="menuitem" onClick={() => {
         closeMenu(true)
         void downloadHtml(documentName(tab), tab.text, doc.kind, path => readImage(tab.id, path), doc.ext).catch(error => notify(errorMessage(error)))

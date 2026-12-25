@@ -25,6 +25,15 @@ pub struct Search {
     pub tag: Option<String>,
 }
 
+#[derive(Deserialize, Debug)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Tasks {
+    pub root_id: Option<String>,
+    pub status: Option<String>,
+    pub tag: Option<String>,
+    pub query: Option<String>,
+}
+
 struct Entry {
     root: String,
     root_name: String,
@@ -53,12 +62,8 @@ impl Entry {
         let mut count = 0;
         let mut matches = vec![];
         for (i, (line, folded)) in self.text.lines().zip(self.folded.lines()).enumerate() {
-            let head = line.trim_start();
-            let rest = head.trim_start_matches('#');
-            if head.len() != rest.len()
-                && (rest.starts_with(char::is_whitespace) || head.len() - rest.len() >= 7)
-            {
-                title = rest.trim_matches([' ', '\t', '-', '#', '=']);
+            if let Some(heading) = metadata::heading_title(line) {
+                title = heading;
             }
             if words.iter().any(|s| folded.contains(s)) {
                 count += 1;
@@ -299,7 +304,7 @@ impl WorkspaceIndex {
                     kind: fmt.kind,
                     folded_path: path.to_lowercase(),
                     folded: text.to_lowercase(),
-                    metadata: metadata::parse(&text),
+                    metadata: metadata::for_index(&text, fmt.kind),
                     text,
                     version: version.clone(),
                 };
@@ -387,6 +392,83 @@ impl WorkspaceIndex {
         }
         groups.sort_by_key(|g| std::cmp::Reverse(g["count"].as_u64()));
         groups
+    }
+    pub fn tasks(&self, roots: &[Root], filters: &Tasks) -> Result<Value> {
+        let status = match filters.status.as_deref() {
+            None | Some("" | "all") => None,
+            Some("open") => Some(false),
+            Some("done") => Some(true),
+            _ => return Err(Error::invalid("无效的任务状态筛选")),
+        };
+        let query = filters.query.as_deref().unwrap_or("").to_lowercase();
+        let words: Vec<_> = query.split_whitespace().collect();
+        let tag = filters
+            .tag
+            .as_deref()
+            .map(|tag| tag.trim_start_matches('#'));
+        const LIMIT: usize = 500;
+        let mut matches = BTreeMap::new();
+        let mut total = 0usize;
+        let (mut open_count, mut done_count) = (0, 0);
+        for (id, doc) in &self.docs {
+            if doc.kind != "markdown"
+                || filters
+                    .root_id
+                    .as_ref()
+                    .is_some_and(|root| *root != doc.root)
+                || tag.is_some_and(|tag| !doc.metadata.tags.contains(tag))
+            {
+                continue;
+            }
+            // The folded relative path also contains the file name.
+            let task_words: Vec<_> = words
+                .iter()
+                .filter(|word| !doc.folded_path.contains(**word))
+                .collect();
+            for task in &doc.metadata.tasks {
+                if !task_words.is_empty() {
+                    let text = task.text.to_lowercase();
+                    let section = task.section_title.to_lowercase();
+                    if !task_words
+                        .iter()
+                        .all(|word| text.contains(**word) || section.contains(**word))
+                    {
+                        continue;
+                    }
+                }
+                if task.checked {
+                    done_count += 1;
+                } else {
+                    open_count += 1;
+                }
+                if status.is_none_or(|checked| checked == task.checked) {
+                    let key = (task.checked, &doc.root_name, &doc.rel, task.line_number, id);
+                    total += 1;
+                    if matches.len() == LIMIT {
+                        if matches
+                            .last_key_value()
+                            .is_some_and(|(last, _)| *last <= key)
+                        {
+                            continue;
+                        }
+                        matches.pop_last();
+                    }
+                    matches.insert(key, (doc, task));
+                }
+            }
+        }
+        let read_only: HashMap<_, _> = roots
+            .iter()
+            .map(|root| (&root.id, root.read_only))
+            .collect();
+        let items: Vec<_> = matches.into_iter().map(|((_, _, _, _, id), (doc, task))| json!({
+            "docId": id, "name": doc.name, "rootId": doc.root, "rootName": doc.root_name, "relPath": doc.rel,
+            "lineNumber": task.line_number, "checked": task.checked, "text": task.text,
+            "sectionTitle": task.section_title.as_ref(), "readOnly": read_only.get(&doc.root).copied().unwrap_or(true),
+        })).collect();
+        Ok(
+            json!({"total": total, "openCount": open_count, "doneCount": done_count, "truncated": total > LIMIT, "items": items}),
+        )
     }
     pub fn search(&self, s: &Search) -> Value {
         let folded = s.query.to_lowercase();

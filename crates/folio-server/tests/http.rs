@@ -94,6 +94,166 @@ async fn checked(response: Response, status: u16) -> Value {
 }
 
 #[tokio::test]
+async fn tasks_route_filters_markdown_and_tracks_versioned_writes() {
+    let s = Server::new().await;
+    checked(
+        s.client
+            .post(s.url("tasks"))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap(),
+        401,
+    )
+    .await;
+    let invalid = s.send("tasks", json!({"status":"later"}), 400).await;
+    assert_eq!(invalid["error"], "无效的任务状态筛选");
+
+    s.post("doc/folder", json!({"rootId":"default","name":"Roadmap"}))
+        .await;
+    let body = "---\ntags: [task-demo]\nexample: |\n  - [ ] YAML fake\n---\n## Sprint\n> > 2) [ ] Launch\n  + [X] Review\n~~~md\n- [ ] fence fake\n~~~\n";
+    let local = s
+        .post(
+            "doc/create",
+            json!({
+                "rootId":"default","folderPath":"Roadmap","name":"Plan.md","content":body,
+            }),
+        )
+        .await;
+    for (name, content) in [
+        ("Code.yaml", "#task-demo\n- [ ] config"),
+        ("Text.txt", "#task-demo\n- [ ] text"),
+        ("Other.md", "#task-demo\n- [ ] Assemble"),
+    ] {
+        s.post(
+            "doc/create",
+            json!({"rootId":"default","name":name,"content":content}),
+        )
+        .await;
+    }
+    let external = TempDir::new().unwrap();
+    fs::write(
+        external.path().join("Remote.markdown"),
+        "#task-demo\n* [ ] Remote task",
+    )
+    .unwrap();
+    let mounted = s
+        .post(
+            "roots/add",
+            json!({
+                "path":external.path(),"name":"Archive","readOnly":true,
+            }),
+        )
+        .await;
+    let root = &mounted["root"]["id"];
+    let all = s
+        .post("tasks", json!({"status":"all","tag":"#task-demo"}))
+        .await;
+    assert_eq!(all["total"], 4);
+    assert_eq!(all["openCount"], 3);
+    assert_eq!(all["doneCount"], 1);
+    assert_eq!(all["truncated"], false);
+    let items = all["items"].as_array().unwrap();
+    assert_eq!(
+        items
+            .iter()
+            .map(|item| item["text"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["Remote task", "Assemble", "Launch", "Review"]
+    );
+    assert_eq!(items[0]["rootId"], *root);
+    assert_eq!(items[0]["readOnly"], true);
+    assert_eq!(
+        items[2],
+        json!({
+            "docId":"default:Roadmap/Plan.md", "name":"Plan.md", "rootId":"default",
+            "rootName":local["doc"]["rootName"], "relPath":"Roadmap/Plan.md", "lineNumber":7,
+            "checked":false, "text":"Launch", "sectionTitle":"Sprint", "readOnly":false,
+        })
+    );
+
+    let open = s
+        .post(
+            "tasks",
+            json!({"rootId":"default","status":"open","tag":"task-demo"}),
+        )
+        .await;
+    assert_eq!(open["total"], 2);
+    assert_eq!(open["openCount"], 2);
+    assert_eq!(open["doneCount"], 1);
+    let done = s
+        .post(
+            "tasks",
+            json!({"status":"done","tag":"task-demo","query":"sPRINT ROAD plan.MD REVIEW"}),
+        )
+        .await;
+    assert_eq!(done["total"], 1);
+    assert_eq!(done["openCount"], 0);
+    assert_eq!(done["items"], json!([items[3]]));
+    let filtered = s
+        .post(
+            "tasks",
+            json!({"status":"done","tag":"task-demo","query":"road launch"}),
+        )
+        .await;
+    assert_eq!(filtered["total"], 0);
+    assert_eq!(filtered["openCount"], 1);
+    assert_eq!(filtered["doneCount"], 0);
+    assert_eq!(
+        s.post("tasks", json!({"rootId":root,"query":"remote"}))
+            .await["total"],
+        1
+    );
+    assert_eq!(
+        s.post("tasks", json!({"tag":"task-demo","status":""}))
+            .await,
+        all
+    );
+
+    let id = &local["doc"]["docId"];
+    let version = &local["doc"]["version"];
+    let text = body.replace("[ ] Launch", "[x] Launch");
+    s.post(
+        "doc/save",
+        json!({"docId":id,"version":version,"text":text}),
+    )
+    .await;
+    assert_eq!(
+        fs::read_to_string(s.dir.path().join("notes/Roadmap/Plan.md")).unwrap(),
+        text
+    );
+    assert_eq!(
+        s.post(
+            "doc/preview",
+            json!({"docId":id,"snapshotId":"original.bak"})
+        )
+        .await["text"],
+        body
+    );
+    s.send(
+        "doc/save",
+        json!({"docId":id,"version":version,"text":body}),
+        409,
+    )
+    .await;
+    let updated = s
+        .post(
+            "tasks",
+            json!({"status":"done","query":"Launch","tag":"task-demo"}),
+        )
+        .await;
+    assert_eq!(updated["total"], 1);
+    assert_eq!(updated["items"][0]["checked"], true);
+    s.send(
+        "doc/save",
+        json!({"docId":items[0]["docId"],"version":"stale","text":"modified"}),
+        403,
+    )
+    .await;
+    s.stop().await;
+}
+
+#[tokio::test]
 async fn loopback_auth_origin_and_static() {
     let s = Server::new().await;
     let health = checked(s.client.get(s.url("health")).send().await.unwrap(), 200).await;
@@ -744,4 +904,89 @@ async fn bundle_browser_roundtrip_and_authentication() {
         .await;
     src.stop().await;
     dst.stop().await;
+}
+
+#[tokio::test]
+async fn portable_markdown_guards_and_downloads_read_only_drafts() {
+    let s = Server::new().await;
+    let route = "doc/export-markdown";
+    checked(s.client.post(s.url(route)).send().await.unwrap(), 401).await;
+    for (header, value) in [("origin", "https://example.org"), ("host", "example.org")] {
+        checked(
+            s.request(route).header(header, value).send().await.unwrap(),
+            403,
+        )
+        .await;
+    }
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("方案.md"), "disk").unwrap();
+    fs::write(dir.path().join("local.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+    let mount = s
+        .post(
+            "roots/add",
+            json!({"path":dir.path(),"name":"Archive","readOnly":true}),
+        )
+        .await;
+    let root = mount["root"]["id"].as_str().unwrap();
+    let id = format!("{root}:方案.md");
+    s.send(
+        route,
+        json!({"docId":format!("{root}:missing.md"),"text":"draft"}),
+        404,
+    )
+    .await;
+    s.send(
+        route,
+        json!({"docId":id,"text":"界".repeat(16 * 1024 * 1024 / 3 + 1)}),
+        413,
+    )
+    .await;
+    let draft = format!(
+        "{}\n![](local.png) ![](missing.png) ![](../../secret.png)",
+        "x".repeat(2 * 1024 * 1024)
+    );
+    let response = s
+        .request(route)
+        .json(&json!({"docId":id,"text":draft}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let headers = response.headers();
+    assert_eq!(headers["content-type"], "application/zip");
+    assert_eq!(headers["x-folio-export-assets"], "1");
+    assert_eq!(headers["x-folio-export-warnings"], "2");
+    assert!(
+        headers["access-control-expose-headers"]
+            .to_str()
+            .unwrap()
+            .to_lowercase()
+            .contains("x-folio-export-warnings")
+    );
+    let name = headers["content-disposition"].to_str().unwrap();
+    assert!(name.starts_with(
+        "attachment; filename=\"folio-export.zip\"; filename*=UTF-8''%E6%96%B9%E6%A1%88.zip"
+    ));
+    let size = headers["content-length"]
+        .to_str()
+        .unwrap()
+        .parse::<usize>()
+        .unwrap();
+    let raw = response.bytes().await.unwrap();
+    assert_eq!(raw.len(), size);
+    assert!(raw.starts_with(b"PK\x03\x04"));
+    assert_eq!(
+        fs::read_to_string(dir.path().join("方案.md")).unwrap(),
+        "disk"
+    );
+    let disk = s
+        .request(route)
+        .json(&json!({"docId":id}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(disk.status(), 200);
+    assert_eq!(disk.headers()["x-folio-export-assets"], "0");
+    assert_eq!(disk.headers()["x-folio-export-warnings"], "0");
+    s.stop().await;
 }

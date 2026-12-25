@@ -1,3 +1,4 @@
+import { downloadBundleFile } from '../features/bundle/bundleHelpers'
 import type { ApiProblem, BundleExportItem, BundleUploadResult, DocumentResult, Health, Json, PostRoutes } from '../types/api'
 import type { Runtime } from './runtime'
 
@@ -83,6 +84,16 @@ export function createClient(runtime: Runtime, request: typeof fetch = globalThi
     post,
     pickSaveBundleFile: runtime.pickSaveBundleFile,
     pickOpenBundleFile: runtime.pickOpenBundleFile,
+    async exportPortableMarkdown(docId: string, text?: string): Promise<{ fileName: string; assetCount: number; warningCount: number }> {
+      const response = await sendRequest(endpoint('doc/export-markdown'), {
+        method: 'POST', headers: jsonHeaders, body: JSON.stringify({ docId, text }),
+      })
+      const fileName = downloadFileName(response.headers.get('Content-Disposition'), 'folio-export.zip')
+      const assetCount = Number(response.headers.get('X-Folio-Export-Assets'))
+      const warningCount = Number(response.headers.get('X-Folio-Export-Warnings'))
+      downloadBundleFile(await response.blob(), fileName)
+      return { fileName, assetCount, warningCount }
+    },
     async downloadBundle(payload: { items: BundleExportItem[]; includeAttachments?: boolean; fileName?: string }): Promise<{ blob: Blob; fileName: string }> {
       const response = await sendRequest(endpoint('bundle/export-download'), {
         method: 'POST', headers: jsonHeaders, body: JSON.stringify(payload),

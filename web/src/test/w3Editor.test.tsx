@@ -12,7 +12,8 @@ import { alpha, docResponse, fakeBackend } from './fixtures'
 async function start(text: string, kind: DocKind = 'markdown', readOnly = false) {
   const backend = fakeBackend()
   const doc = docResponse(alpha, text)
-  Object.assign(doc.doc, { kind, readOnly, ext: kind === 'code' ? '.js' : '.md', relPath: kind === 'code' ? 'code.js' : doc.doc.relPath })
+  const ext = { markdown: '.md', 'structured-txt': '.txt', code: '.js' }[kind]
+  Object.assign(doc.doc, { kind, readOnly, ext, relPath: `Alpha${ext}` })
   backend.docs.set(alpha, doc)
   const store = createWorkbenchStore(backend.client)
   render(<WorkbenchContext.Provider value={store}><App /></WorkbenchContext.Provider>)
@@ -33,6 +34,36 @@ function deferredUpload() {
   const promise = new Promise<UploadAssetResult>(done => { resolve = done })
   return { promise, resolve }
 }
+
+it.each([
+  ['markdown', '输入 / 插入标题、表格或流程图，[[ 关联笔记，直接粘贴截图…'],
+  ['structured-txt', '开始记录内容，或直接粘贴截图…'],
+  ['code', '在此输入内容…'],
+] as const)('shows the %s placeholder only while the writable document is empty', async (kind, hint) => {
+  await start('', kind)
+  const view = await editor()
+  expect(view.contentDOM.querySelector('.cm-placeholder')).toHaveTextContent(hint)
+  act(() => view.dispatch({ changes: { from: 0, insert: '记录' } }))
+  expect(view.contentDOM.querySelector('.cm-placeholder')).toBeNull()
+  act(() => view.dispatch({ changes: { from: 0, to: view.state.doc.length } }))
+  expect(view.contentDOM.querySelector('.cm-placeholder')).toHaveTextContent(hint)
+})
+
+it('updates the placeholder when an empty document switches between read-only and writable', async () => {
+  const { store } = await start('', 'markdown', true)
+  const view = await editor()
+  expect(view.contentDOM).toHaveAttribute('aria-readonly', 'true')
+  expect(view.contentDOM.querySelector('.cm-placeholder')).toBeNull()
+
+  for (const readOnly of [false, true]) {
+    act(() => store.setState(state => ({ tabs: state.tabs.map(tab => ({
+      ...tab, document: { ...tab.document!, doc: { ...tab.document!.doc, readOnly } },
+    })) })))
+    expect(EditorView.findFromDOM(screen.getByLabelText('文档编辑器'))).toBe(view)
+    expect(view.contentDOM).toHaveAttribute('aria-readonly', String(readOnly))
+    expect(view.contentDOM.querySelector('.cm-placeholder') !== null).toBe(!readOnly)
+  }
+})
 
 it('shows the focused Markdown selection toolbar and formats every selection in one transaction', async () => {
   await start('alpha beta')

@@ -1,7 +1,7 @@
 import type { Draft } from '../store/drafts'
 import type { AssetItem, BundleExportItem, DocumentResult, Fields, FolderLocation, TrashItem } from './api'
 
-export type RailView = 'files' | 'tags' | 'assets' | 'trash'
+export type RailView = 'files' | 'tags' | 'tasks' | 'assets' | 'trash'
 export type InspectorTab = 'outline' | 'backlinks' | 'info'
 export type ViewMode = 'read' | 'edit' | 'split'
 export type Theme = 'auto' | 'native' | 'paper' | 'pro' | 'graphite'

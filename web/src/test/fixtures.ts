@@ -14,7 +14,7 @@ export const docResponse = (docId: string, text = '# Alpha\n\nA note about #rese
       kind: 'markdown', readOnly: false, version, text, size: text.length, mtimeMs: 1000,
     },
     docPrefs: {},
-    metadata: { frontmatter: { project: 'Folio' }, tags: ['research'], links: [] },
+    metadata: { frontmatter: { project: 'Folio' }, tags: ['research'], links: [], tasks: [] },
     backlinks: docId === alpha ? [{ docId: beta, name: 'Beta.md', relPath: 'Beta.md', rootName: 'Notes', lineNumber: 3, line: 'See [[Alpha]]' }] : [],
   }
 }
@@ -58,7 +58,10 @@ export function fakeBackend(preferences?: Fields) {
     const route = String(url).split('/api/v1/')[1]
     const body = JSON.parse(String(init?.body ?? '{}'))
     const handler = handlers.get(route)
-    if (handler) return Response.json(await handler(body))
+    if (handler) {
+      const result = await handler(body)
+      return result instanceof Response ? result : Response.json(result)
+    }
     switch (route) {
       case 'bootstrap': return Response.json(bootstrap)
       case 'tree': return Response.json({ roots: bootstrap.workspace.roots, tree })
@@ -80,7 +83,8 @@ export function fakeBackend(preferences?: Fields) {
     }
   })
   const client = createClient(browserRuntime('', 'test'), fetcher)
-  function on<K extends keyof PostRoutes>(route: K, handler: (body: PostRoutes[K][0]) => PostRoutes[K][1] | Promise<PostRoutes[K][1]>) {
+  function on<K extends keyof PostRoutes>(route: K, handler: (body: PostRoutes[K][0]) =>
+    PostRoutes[K][1] | Response | Promise<PostRoutes[K][1] | Response>) {
     handlers.set(route, body => handler(body as PostRoutes[K][0]))
   }
   const requests = (route: string) => fetcher.mock.calls

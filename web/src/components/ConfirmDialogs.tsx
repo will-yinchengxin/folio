@@ -51,7 +51,7 @@ export function ConfirmDialogs({ modal, close }: { modal: ConfirmModal; close: (
   const explanation = (() => {
     switch (modal.type) {
       case 'delete': return `将「${modal.target.name}」移入回收站。此路径下的草稿也会移除。`
-      case 'unmount': return `从工作台移除「${modal.target.name}」的挂载。磁盘中的文件会保留。`
+      case 'unmount': return `仅从工作台移除「${modal.target.name}」的挂载入口，磁盘中的原文件不会被删除。`
       case 'restore': return `为「${modal.item.name}」选择一个可写目录。恢复时保留原有名称。`
       case 'trash-delete': return `永久删除「${modal.item.name}」。该操作无法撤销。`
       case 'empty-trash': return '永久删除回收站内的所有项目。该操作无法撤销。'

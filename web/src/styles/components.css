@@ -149,6 +149,7 @@ kbd {
 .sidebar .panel-heading h2 { flex: none; white-space: nowrap; }
 .sidebar .panel-heading .toolbar { flex: 0 1 auto; min-width: 0; gap: 2px; }
 .sidebar .panel-heading .icon-button { flex: 0 1 28px; min-width: 24px; }
+.sidebar .panel-heading .files-toolbar .icon-button { min-width: 22px; }
 .sidebar-controls { padding: 6px 10px 7px; display: grid; gap: 7px; }
 .segmented { display: flex; align-items: stretch; padding: 3px; gap: 2px; background: var(--rail); border: 1px solid var(--border); border-radius: 11px; }
 .segmented button {
@@ -216,6 +217,19 @@ kbd {
 .row-count { margin-inline-start: auto; color: var(--muted); flex: none; font-size: var(--size-caption); }
 .tag-back { display: flex; align-items: center; gap: 5px; justify-self: start; }
 .panel-empty { margin: 14px 8px; color: var(--muted); font-size: 12px; line-height: 1.6; }
+.task-status button { flex: 1 1 0; flex-direction: column; min-width: 0; gap: 1px; padding-inline: 3px; }
+.task-status button span { color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.task-group + .task-group { margin-block-start: 12px; padding-block-start: 8px; border-block-start: 1px solid var(--border); }
+.task-group .list-heading { margin-block-end: 2px; }
+.task-path { margin: 0 6px 5px 25px; color: var(--muted); font-size: 11px; }
+.task-group ul { list-style: none; margin: 0; padding: 0; }
+.task-row { display: flex; align-items: flex-start; gap: 2px; }
+.task-checkbox { display: grid; place-items: center; flex: 0 0 25px; height: 30px; }
+.task-checkbox input { margin: 0; width: 14px; height: 14px; accent-color: var(--accent); }
+.task-checkbox input:disabled { pointer-events: none; }
+.task-link { display: grid; align-content: center; gap: 1px; flex: 1; min-width: 0; padding-inline: 3px 6px; overflow-wrap: anywhere; }
+.task-link small { justify-self: start; max-width: 100%; padding-inline: 4px; border-radius: 4px; background: var(--rail); color: var(--muted); }
+.task-row:has(input:checked) .task-link > span { color: var(--muted); text-decoration: line-through; }
 .trash-tools { display: flex; justify-content: space-between; align-items: center; gap: 5px; padding: 8px 10px; color: var(--muted); font-size: 12px; }
 .trash-row { display: flex; align-items: center; gap: 6px; min-height: 46px; padding: 5px; border-block-end: 1px solid var(--border); }
 .trash-row > svg { width: 15px; height: 15px; flex: none; color: var(--secondary); }
@@ -382,6 +396,7 @@ kbd {
   color: var(--secondary); font-size: var(--size-caption);
 }
 .status-group { display: flex; align-items: center; min-width: 0; gap: 10px; white-space: nowrap; }
+.status-start, .status-button { flex-shrink: 0; }
 .status-end { justify-content: flex-end; }
 .connection-state, .status-indicator, .status-control { display: inline-flex; align-items: center; gap: 4px; }
 .connection-state svg, .status-indicator svg, .status-control svg, .status-button svg { width: 12px; height: 12px; flex: none; }
@@ -396,6 +411,12 @@ kbd {
 .status-indicator[data-online="true"] i { background: var(--positive); }
 .status-details { margin-inline-start: auto; overflow-x: auto; scrollbar-width: none; }
 .sync-status { color: var(--ink); }
+.status-autosave {
+  flex: none; white-space: nowrap; padding: 2px 5px; border: 0; border-radius: 4px;
+  background: transparent; color: inherit;
+}
+.status-autosave[aria-pressed="true"] { color: var(--accent); }
+.status-autosave:hover { background: var(--selected); }
 
 .status-control select:hover, .status-button:hover { color: var(--accent); }
 @media (max-width: 440px) {
@@ -420,6 +441,8 @@ kbd {
 .dialog-body label:not(.checkbox-label) { display: grid; gap: 5px; font-size: 12px; }
 .dialog-body small { color: var(--muted); }
 .dialog-body .checkbox-label { display: flex; align-items: center; gap: 6px; }
+.mount-access { display: grid; gap: 3px; }
+.mount-access small { color: var(--secondary); }
 .dialog-body input[type="checkbox"] { accent-color: var(--accent); }
 .dialog-body :is(input:not([type="checkbox"]), select) { min-height: 33px; }
 .dialog-body .form-error { color: var(--danger); }

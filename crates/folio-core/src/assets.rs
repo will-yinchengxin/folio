@@ -233,7 +233,9 @@ impl AssetReferences {
 
 pub struct AssetStore {
     base: PathBuf,
-    // Always acquired after the service lock, never the other way around.
+    #[cfg(test)]
+    pub(crate) scans: std::sync::atomic::AtomicUsize,
+    // When both locks are required, always take the service lock first.
     index: RwLock<Option<AssetIndex>>,
 }
 
@@ -242,6 +244,8 @@ impl AssetStore {
         Self {
             base,
             index: RwLock::new(None),
+            #[cfg(test)]
+            scans: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -290,6 +294,9 @@ impl AssetStore {
     }
 
     fn load_synced(&self, importing: Option<&BTreeSet<&str>>) -> Result<AssetIndex> {
+        #[cfg(test)]
+        self.scans
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let index_path = self.index_path()?;
         let mut index = if index_path.try_exists()? {
             fileio::read(&index_path, MAX_BYTES)

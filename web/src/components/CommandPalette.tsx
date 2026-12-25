@@ -3,7 +3,7 @@ import { useEffect, useId, useMemo, useState } from 'react'
 import { errorMessage, useWorkbench, useWorkbenchStore } from '../store/workbenchStore'
 import type { SearchMatch, SearchQuery, SearchResult } from '../types/api'
 import type { TreeTarget } from '../types/ui'
-import { downloadHtml, printPdf } from '../utils/export'
+import { downloadHtml, printPdf, shareActions } from '../utils/export'
 import { Dialog } from './Dialog'
 
 export function parseSearch(input: string, filters: Omit<SearchQuery, 'query'> = {}): SearchQuery {
@@ -72,10 +72,14 @@ export function CommandPalette({ close, newTarget }: { close: () => void; newTar
   const state = store.getState()
   const actions = [
     { label: '新建文档', alias: 'new create', enabled: !!newTarget, run: () => { if (newTarget) state.setModal({ type: 'create', target: newTarget }) } },
+    { label: '打开今日笔记', alias: 'daily note today journal', key: '⌘⇧D', enabled: ready, run: () => { void state.openDailyNote() } },
     { label: '挂载目录', alias: 'mount folder', enabled: true, run: () => state.setModal({ type: 'mount' }) },
     { label: '打包导出工作区 / 目录…', alias: 'bundle package zip export', enabled: ready, run: () => state.setModal({ type: 'bundle-export' }) },
     { label: '导入 Folio 分享包…', alias: 'bundle package zip import', enabled: ready, run: () => state.setModal({ type: 'bundle-import' }) },
     { label: '保存文档', alias: 'save', key: '⌘S', enabled: !!tab?.dirty && !activeDoc?.readOnly, run: () => { if (tab) void state.save(tab.id) } },
+    ...shareActions(tab, state).map(action => ({
+      ...action, run: () => { void action.run().catch(error => state.notify(errorMessage(error))) },
+    })),
     { label: '导出 HTML', alias: 'export html', enabled: !!activeDoc, run: () => {
       if (tab && activeDoc) void downloadHtml(activeDoc.name ?? 'Folio', tab.text, activeDoc.kind, path => state.readImage(tab.id, path), activeDoc.ext)
         .catch(error => state.notify(errorMessage(error)))
@@ -85,6 +89,7 @@ export function CommandPalette({ close, newTarget }: { close: () => void; newTar
     { label: '切换文件侧栏', alias: 'toggle sidebar', key: '⌘B', enabled: true, run: () => state.togglePanel('sidebar') },
     { label: '切换检查器', alias: 'toggle inspector', key: '⌘\\', enabled: true, run: () => state.togglePanel('inspector') },
     { label: '打开图片库', alias: 'assets images gallery', enabled: true, run: () => state.setRail('assets') },
+    { label: '打开待办面板', alias: 'tasks todo checklist', enabled: true, run: () => state.setRail('tasks') },
     { label: '清理未引用图片', alias: 'cleanup unused images assets', enabled: true, run: () => { void state.cleanupAssets('trash_unreferenced').catch(error => state.notify(errorMessage(error))) } },
     { label: '打开回收站', alias: 'trash', enabled: true, run: () => state.setRail('trash') },
     ...([['native', '现代原生'], ['paper', '暖白纸张'], ['pro', '专业效率'], ['graphite', '石墨深色']] as const).map(([theme, name]) => ({ label: `切换主题：${name}`, alias: `theme ${theme}`, enabled: true, run: () => state.setPrefs({ theme }) })),

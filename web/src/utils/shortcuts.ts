@@ -30,9 +30,10 @@ export function installShortcuts(store: WorkbenchStore, target: Window = window)
     }
     if (!(event.metaKey || event.ctrlKey) || event.altKey) return
     if (event.shiftKey) {
-      if (key === 'f' && !state.modal && !document.querySelector('[aria-modal="true"]')) {
+      if ((key === 'f' || key === 'd') && !state.modal && !document.querySelector('[aria-modal="true"]')) {
         event.preventDefault()
-        state.toggleZenMode()
+        if (key === 'f') state.toggleZenMode()
+        else if (!event.repeat) void state.openDailyNote()
       }
       return
     }

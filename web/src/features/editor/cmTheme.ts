@@ -12,6 +12,7 @@ function makeTheme(dark: boolean) {
     '&.cm-focused': { outline: 'none' },
     '.cm-scroller': { fontFamily: 'var(--font-code)', lineHeight: '1.7', overflow: 'auto' },
     '.cm-content': { padding: '16px 12px 60px', caretColor: 'var(--accent)' },
+    '.cm-placeholder': { color: 'var(--secondary)' },
     '.cm-cursor': { borderLeftColor: 'var(--accent)' },
     '.cm-gutters, .cm-panels, .cm-tooltip': { backgroundColor: 'var(--panel)', borderColor: 'var(--border)', color: 'var(--secondary)' },
     '.cm-activeLineGutter': { backgroundColor: 'var(--selected)' },

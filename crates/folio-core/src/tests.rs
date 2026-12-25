@@ -74,6 +74,81 @@ fn portable_and_legacy_initialization() {
 }
 
 #[test]
+fn welcome_notes_showcase_markdown_and_link_both_ways() {
+    let t = TempDir::new().unwrap();
+    let s = open(&t);
+    let notes = t.path().join("notes");
+    let welcome = fs::read_to_string(notes.join("欢迎使用 Folio.md")).unwrap();
+    let guide = fs::read_to_string(notes.join("纸间指南 · 排版与快捷方式.md")).unwrap();
+    assert_eq!(fs::read_dir(&notes).unwrap().count(), 2);
+    assert!(welcome.starts_with("# 欢迎使用 Folio\n"));
+    assert!(welcome.contains("## 3 分钟上手清单"));
+    assert_eq!(
+        welcome
+            .lines()
+            .filter(|line| line.starts_with("- [ ] "))
+            .count(),
+        4
+    );
+    for sample in [
+        "> [!TIP]",
+        "| 快捷键 | 操作 |",
+        "```mermaid",
+        "$a^2 + b^2 = c^2$",
+    ] {
+        assert!(welcome.contains(sample), "missing {sample}");
+    }
+    assert_eq!(
+        metadata::parse(&welcome).tags,
+        ["欢迎".into(), "指南".into()].into()
+    );
+    assert!(
+        guide.contains("\n## ")
+            && guide.contains("\n### 快捷键速览")
+            && guide.contains("\n```text\n")
+    );
+    let welcome_id = "default:欢迎使用 Folio.md";
+    let guide_id = "default:纸间指南 · 排版与快捷方式.md";
+    for (target, source) in [(welcome_id, guide_id), (guide_id, welcome_id)] {
+        let result = run(&s, json!({"Backlinks":{"docId":target}}));
+        let backlinks = result["backlinks"].as_array().unwrap();
+        assert_eq!(backlinks.len(), 1);
+        assert_eq!(backlinks[0]["docId"], source);
+    }
+    assert_eq!(run(&s, json!({"Bootstrap":{}}))["defaultDocId"], welcome_id);
+    drop(s);
+
+    fs::remove_file(notes.join("欢迎使用 Folio.md")).unwrap();
+    fs::remove_file(notes.join("纸间指南 · 排版与快捷方式.md")).unwrap();
+    let _reopened = open(&t);
+    assert!(fs::read_dir(notes).unwrap().next().is_none());
+}
+
+#[test]
+fn welcome_notes_skip_nonempty_and_legacy_workspaces() {
+    let t = TempDir::new().unwrap();
+    let notes = t.path().join("notes");
+    fs::create_dir(&notes).unwrap();
+    let existing = notes.join("欢迎使用 Folio.md");
+    fs::write(&existing, "用户已有笔记").unwrap();
+    let _workspace = open(&t);
+    assert_eq!(fs::read_to_string(existing).unwrap(), "用户已有笔记");
+    assert_eq!(fs::read_dir(notes).unwrap().count(), 1);
+
+    for (legacy_path, content) in [("data/settings.json", "{}"), ("kiwear.txt", "old")] {
+        let legacy = TempDir::new().unwrap();
+        fs::create_dir(legacy.path().join("data")).unwrap();
+        fs::write(legacy.path().join(legacy_path), content).unwrap();
+        let s = open(&legacy);
+        assert_eq!(
+            run(&s, json!({"Bootstrap":{}}))["workspace"]["separateNotes"],
+            false
+        );
+        assert!(!legacy.path().join("notes").exists());
+    }
+}
+
+#[test]
 fn schema_two_roundtrip_and_existing_history() {
     let t = TempDir::new().unwrap();
     let ext = TempDir::new().unwrap();
@@ -440,6 +515,118 @@ fn metadata_filters_links_and_incremental_search() {
     assert_eq!(many["totalMatches"], 10);
     assert_eq!(many["truncated"], true);
     assert_eq!(many["results"][0]["matches"].as_array().unwrap().len(), 8);
+}
+
+#[test]
+fn task_metadata_tracks_source_lines_and_ignores_non_body_tasks() {
+    let source = [
+        "---",
+        "example: |",
+        "  - [ ] YAML example",
+        "---",
+        "- [ ] before headings",
+        "## Sprint ###",
+        "  * [X]  finished  ",
+        "   > > 12) [x] quoted",
+        "1. [ ] ordered",
+        "+ [ ] filled",
+        "- [ ]no delimiter",
+        "- [y] invalid flag",
+        "````md",
+        "# Not a section",
+        "```",
+        "- [ ] fake backticks",
+        "````",
+        "~~~",
+        "- [ ] fake tildes",
+        "~~~",
+        "> ```",
+        "> - [ ] fake quote",
+        "> ```",
+        "> - [ ] after quoted fence",
+        "- ```md",
+        "  - [ ] fake list example",
+        "  ```",
+        "- [x] after list fence",
+        "~~~",
+        "- [ ] fake unterminated fence",
+    ]
+    .join("\r\n");
+    let items = metadata::parse(&source).tasks;
+    let actual: Vec<_> = items
+        .iter()
+        .map(|task| {
+            (
+                task.line_number,
+                task.checked,
+                task.text.as_str(),
+                task.section_title.as_ref(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        actual,
+        [
+            (5, false, "before headings", ""),
+            (7, true, "finished", "Sprint"),
+            (8, true, "quoted", "Sprint"),
+            (9, false, "ordered", "Sprint"),
+            (10, false, "filled", "Sprint"),
+            (24, false, "after quoted fence", "Sprint"),
+            (28, true, "after list fence", "Sprint"),
+        ]
+    );
+    let placeholder = metadata::parse(&source.replace("+ [ ] filled", "+ [ ] "));
+    assert_eq!(
+        placeholder.tasks,
+        items
+            .iter()
+            .filter(|item| item.line_number != 10)
+            .cloned()
+            .collect::<Vec<_>>()
+    );
+    let array = metadata::parse("\u{feff}---\n- [ ] YAML array\n---\n- [ ] visible");
+    assert_eq!(array.tasks.len(), 1);
+    assert_eq!(array.tasks[0].line_number, 4);
+    let quoted = metadata::parse("> ```\n> - [ ] quoted code\n- [ ] unquoted task");
+    assert_eq!(quoted.tasks[0].text, "unquoted task");
+    let long = metadata::parse(&format!("# {}\n- [ ] task", "节".repeat(300)));
+    assert_eq!(long.tasks[0].section_title.chars().count(), 256);
+}
+
+#[test]
+fn task_query_truncates_after_sorting_and_counts_all_matches() {
+    let t = TempDir::new().unwrap();
+    let s = open(&t);
+    let doc = create(
+        &s,
+        "Z-bulk",
+        &format!(
+            "#bulk\n{}{}",
+            "- [x] done\n".repeat(5),
+            "- [ ] open\n".repeat(500)
+        ),
+    );
+    create(&s, "A-first", "#bulk\n- [ ] first\n");
+    let result = run(&s, json!({"Tasks":{"tag":"bulk"}}));
+    assert_eq!(result["total"], 506);
+    assert_eq!(result["openCount"], 501);
+    assert_eq!(result["doneCount"], 5);
+    assert_eq!(result["truncated"], true);
+    let items = result["items"].as_array().unwrap();
+    assert_eq!(items.len(), 500);
+    assert_eq!(items[0]["docId"], "default:A-first.md");
+    assert_eq!(items[1]["docId"], doc["docId"]);
+    assert_eq!(items[1]["lineNumber"], 7);
+    assert_eq!(items[499]["lineNumber"], 505);
+    assert!(items.iter().all(|item| item["checked"] == false));
+
+    let done = run(&s, json!({"Tasks":{"tag":"bulk","status":"done"}}));
+    assert_eq!(done["total"], 5);
+    assert_eq!(done["openCount"], 501);
+    assert_eq!(done["doneCount"], 5);
+    assert_eq!(done["truncated"], false);
+    assert_eq!(done["items"].as_array().unwrap().len(), 5);
 }
 
 #[test]
@@ -1698,4 +1885,99 @@ fn incomplete_scan_skips_automatic_recycling() {
     assert_eq!(result["recycledAssets"], 0);
     assert!(result["recycleWarning"].is_string());
     assert!(s.asset(&id, false).is_ok());
+}
+
+#[test]
+fn task_containers_exclude_code_and_placeholders() {
+    let source = concat!(
+        "    - [ ] example\n\t- [ ] tab\n\n",
+        "- 父项\n    - [ ] 子任务\n",
+        "- > ~~~\n  > - [ ] fake\n  > ~~~\n",
+        "> - > 1. ```md\n>   >    - [ ] nested fake\n>   >    ```\n",
+        "- [ ] \n+ [x]\t \n- [X] real\n",
+        "正文\n\n    - [ ] after blank\n",
+    );
+    let items = metadata::parse(source).tasks;
+    assert_eq!(
+        items
+            .iter()
+            .map(|t| (t.line_number, t.text.as_str(), t.checked))
+            .collect::<Vec<_>>(),
+        [(5, "子任务", false), (14, "real", true)]
+    );
+}
+
+#[test]
+fn dense_tasks_are_bounded_and_document_reads_stay_small() {
+    let source = format!("# {}\n{}", "节".repeat(256), "- [ ] dense\n".repeat(3000));
+    for kind in ["structured-txt", "code"] {
+        assert!(metadata::for_index(&source, kind).tasks.is_empty());
+    }
+    let tasks = metadata::parse(&source).tasks;
+    assert_eq!(tasks.len(), 2000);
+    assert_eq!(tasks[1999].line_number, 2001);
+    assert!(
+        tasks
+            .iter()
+            .all(|task| Arc::ptr_eq(&task.section_title, &tasks[0].section_title))
+    );
+    let t = TempDir::new().unwrap();
+    let s = open(&t);
+    let doc = create(&s, "dense", &source);
+    create(&s, "dense.txt", &source);
+    let result = run(&s, json!({"Tasks":{"query":"dense"}}));
+    assert_eq!(result["total"], 2000);
+    assert_eq!(result["openCount"], 2000);
+    assert_eq!(result["items"].as_array().unwrap().len(), 500);
+    assert_eq!(result["items"][499]["sectionTitle"], "节".repeat(256));
+    let read = run(&s, json!({"Read":{"docId":doc["docId"]}}));
+    assert_eq!(read["metadata"]["tasks"], json!([]));
+    assert_eq!(read["doc"]["text"], source);
+}
+
+#[test]
+fn commonmark_block_boundaries_keep_code_out_of_tasks() {
+    for source in [
+        "***\n    - [ ] fake",
+        "* * *\n    - [ ] fake",
+        "Title\n===\n    - [ ] fake",
+        "Title\n- \t\n\t- [ ] fake",
+        "> ~~~\n> ~~~\u{00a0}\n> ![](private.png)\n> - [ ] fake\n> ~~~",
+        "```\n\u{00a0}```\n- [ ] fake\n```",
+    ] {
+        assert!(metadata::parse(source).tasks.is_empty(), "{source:?}");
+    }
+    let source = "\u{00a0}~~~\n- [ ] visible\n~~~\n- [ ] hidden\n   ~~~~ \t\n- [x] done";
+    let tasks = metadata::parse(source).tasks;
+    assert_eq!(
+        tasks
+            .iter()
+            .map(|task| task.line_number)
+            .collect::<Vec<_>>(),
+        [2, 6]
+    );
+}
+
+#[test]
+fn commonmark_block_boundaries_preserve_paragraph_continuations() {
+    for prefix in [
+        "===",
+        "Title\n= =",
+        "Title\n    ===",
+        "**",
+        "**_",
+        "***\u{00a0}",
+    ] {
+        let mut blocks = metadata::MarkdownBlocks::default();
+        for line in prefix.lines() {
+            blocks.line(line);
+        }
+        assert!(
+            matches!(
+                blocks.line("    continuation"),
+                metadata::MarkdownLine::Text
+            ),
+            "{prefix:?}"
+        );
+    }
 }

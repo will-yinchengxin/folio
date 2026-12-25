@@ -6,6 +6,39 @@ import { createDraftStore } from '../store/drafts'
 import { createWorkbenchStore, WorkbenchContext } from '../store/workbenchStore'
 import { alpha, beta, docResponse, fakeBackend } from './fixtures'
 
+it('toggles auto-save from the status bar, persists it and syncs with preferences', async () => {
+  const backend = fakeBackend()
+  const store = createWorkbenchStore(backend.client)
+  render(<WorkbenchContext.Provider value={store}><App /></WorkbenchContext.Provider>)
+  await act(() => store.getState().bootstrap())
+  const status = within(screen.getByRole('contentinfo', { name: '工作台状态' }))
+  const toggle = status.getByRole('button', { name: '自动保存：关', pressed: false })
+  expect(toggle).toHaveAttribute('data-tooltip', '手动 ⌘S 保存（本地草稿会自动保留），点击开启自动保存')
+
+  fireEvent.click(toggle)
+  expect(status.getByRole('button', { name: '自动保存：开', pressed: true })).toBe(toggle)
+  expect(toggle).toHaveAttribute('data-tooltip', '停止编辑 2 秒后自动保存，点击关闭')
+  expect(JSON.parse(localStorage.getItem('folio:ui-prefs')!).autoSave).toBe(true)
+  const fresh = createWorkbenchStore(backend.client)
+  expect(fresh.getState().uiPrefs.autoSave).toBe(true)
+  fresh.dispose()
+
+  fireEvent.click(screen.getByRole('button', { name: '偏好设置' }))
+  const checkbox = screen.getByRole('checkbox', { name: /自动保存/ })
+  expect(checkbox).toBeChecked()
+  fireEvent.click(checkbox)
+  expect(toggle).toHaveTextContent('自动保存：关')
+  expect(toggle).toHaveAttribute('aria-pressed', 'false')
+  expect(JSON.parse(localStorage.getItem('folio:ui-prefs')!).autoSave).toBe(false)
+  fireEvent.click(screen.getByRole('button', { name: '完成' }))
+
+  fireEvent.click(toggle)
+  fireEvent.click(toggle)
+  expect(toggle).toHaveAttribute('aria-pressed', 'false')
+  expect(JSON.parse(localStorage.getItem('folio:ui-prefs')!).autoSave).toBe(false)
+  store.dispose()
+})
+
 it('persists font and displays, opens, and explicitly discards local drafts', async () => {
   const backend = fakeBackend()
   const drafts = createDraftStore()

@@ -1,6 +1,7 @@
 import DOMPurify from 'dompurify'
 import type { Root } from 'hast'
-import type { Root as MarkdownTree } from 'mdast'
+import type { Root as MarkdownTree, Nodes } from 'mdast'
+import type { TaskItem } from '../../types/api'
 import { JSON_SCHEMA, load } from 'js-yaml'
 import remarkRehype from 'remark-rehype'
 import rehypeKatex from 'rehype-katex'
@@ -99,13 +100,43 @@ export const isEmbeddedImage = (url: string) => /^data:image\/(png|jpeg|gif|webp
 export const isCentralizedAsset = (url: string) => /^folio-asset:\/\/[0-9a-f]{16}\.(?:png|jpe?g|gif|webp)$/i.test(url)
 const ALLOWED_URI = /^(?:(?:(?:f|ht)tps?|mailto|tel|callto|sms|cid|xmpp|folio-asset):|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i
 
-export function toggleTask(text: string, line: number) {
-  const lines = text.split(/(\r\n?|\n)/)
-  const index = (line - 1) * 2
-  if (!lines[index]) return text
-  lines[index] = lines[index].replace(/^((?:\s*>)*\s*(?:[-*+]|\d+[.)])\s+\[)([ xX])\]/,
-    (_, prefix, flag) => prefix + (flag === ' ' ? 'x' : ' ') + ']')
-  return lines.join('')
+// Validate against the same GFM list items as the reader. Parse only through
+// the target line and splice one character so CRLF and surrounding text survive.
+export function toggleTask(text: string, line: number, expected?: TaskItem) {
+  if (!Number.isSafeInteger(line) || line < 1) return text
+  let start = 0
+  let current = 1
+  for (const eol of text.matchAll(/\r\n?|\n/g)) {
+    if (current === line) break
+    start = eol.index + eol[0].length
+    current++
+  }
+  if (current !== line) return text
+  const raw = /^[^\r\n]*/.exec(text.slice(start))![0]
+  const marker = /^(.*?\[)([ xX])\][ \t]+(\S.*)$/.exec(raw)
+  if (!marker || (expected && (marker[3].trim() !== expected.text || (marker[2] !== ' ') !== expected.checked))) return text
+  const checked = marker[2] !== ' '
+  const flag = start + marker[1].length
+  const tree = markdownParser.parse(text.slice(0, start + raw.length))
+  let section = ''
+  function matches(node: Nodes): boolean {
+    const pos = node.position?.start
+    if (expected && node.type === 'heading' && pos?.offset !== undefined) {
+      // Match heading_title on the physical line, including any quote/list prefix.
+      const source = text.slice(pos.offset - pos.column + 1, node.position?.end.offset).trimStart()
+      if (/^#{1,6}\s/.test(source)) {
+        const title = source.replace(/^[# \t=-]+|[# \t=-]+$/g, '')
+        section = Array.from(title.slice(0, 512)).slice(0, 256).join('')
+      }
+    }
+    if (node.type === 'listItem' && pos?.line === line && pos.offset !== undefined &&
+      node.checked === checked && /^(?:[-*+]|\d+[.)])[ \t]+\[$/.test(text.slice(pos.offset, flag))) {
+      return !expected || section === expected.sectionTitle
+    }
+    return 'children' in node && node.children.some(matches)
+  }
+  if (!matches(tree)) return text
+  return text.slice(0, flag) + (checked ? ' ' : 'x') + text.slice(flag + 1)
 }
 
 function wikiLinks(fragment: DocumentFragment) {

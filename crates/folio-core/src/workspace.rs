@@ -13,6 +13,78 @@ use std::{
 };
 
 pub const LEGACY: &str = "default:kiwear.txt";
+
+const WELCOME_NOTES: [(&str, &str); 2] = [
+    (
+        "欢迎使用 Folio.md",
+        r#"# 欢迎使用 Folio
+
+从一条想法开始，把本地笔记慢慢连成自己的知识库。
+
+#欢迎 #指南
+
+## 3 分钟上手清单
+
+- [ ] 在阅读态勾选这一项，试试直接更新任务。
+- [ ] 按 `⌘3` 打开分栏，同时查看编辑器和预览。
+- [ ] 在编辑器新起一行输入 `/`，选一个标题或表格，再试着直接粘贴一张截图。
+- [ ] 按 `⌘\` 打开右侧检查器，看看「大纲」和「反向链接」。
+
+> [!TIP]
+> Folio 会自动保留本地草稿。按 `⌘S` 写入原文件，也可以在底栏开启自动保存。
+
+| 快捷键 | 操作 |
+| --- | --- |
+| `⌘1` | 阅读 |
+| `⌘3` | 分栏 |
+| `⌘S` | 保存 |
+
+## 试试图表与公式
+
+```mermaid
+flowchart LR
+  A[想法] --> B[记录] --> C[沉淀]
+```
+
+用行内公式记录一个关系，例如 $a^2 + b^2 = c^2$。
+
+打开 [[纸间指南 · 排版与快捷方式]]，继续探索排版和笔记关联。
+"#,
+    ),
+    (
+        "纸间指南 · 排版与快捷方式.md",
+        r#"# 纸间指南 · 排版与快捷方式
+
+## 排版
+
+### 用标题组织长文
+
+用 `##` 划分章节，用 `###` 添加小节。按 `⌘\` 打开检查器，再从大纲跳转到任意小节。
+
+### 用代码块保留原样
+
+```text
+想法：记下新发现
+下一步：把它关联到已有笔记
+```
+
+## 常用操作
+
+- 在新行输入 `/`，插入任务列表、表格或 Mermaid 流程图。
+- 输入 `[[` 并选择一篇笔记，建立双链。在检查器的「反向链接」中可查看哪些笔记引用了当前文档。
+- 将截图复制到剪贴板，再粘贴到编辑器中。
+
+### 快捷键速览
+
+- `⌘1` 阅读，`⌘2` 编辑，`⌘3` 分栏。
+- `⌘S` 保存，`⌘K` 搜索文档或命令。
+- `⌘\` 切换检查器，`⌘/` 打开快捷键速查。
+
+返回 [[欢迎使用 Folio]]，继续完成上手清单。
+"#,
+    ),
+];
+
 type Fields = Map<String, Value>;
 pub type Changes = BTreeMap<String, Option<String>>;
 
@@ -236,12 +308,9 @@ impl WorkspaceConfig {
             state.workspace_id = format!("{:016x}{:016x}", random(), random());
         }
         if first && state.separate_notes && fs::read_dir(&paths.notes)?.next().is_none() {
-            fileio::atomic(
-                &paths.notes.join("欢迎使用 Folio.md"),
-                "# 欢迎使用 Folio\n\n在这里写下第一篇笔记。用 #标签 和 [[笔记名称]] 组织内容。\n"
-                    .as_bytes(),
-                Publish::Create,
-            )?;
+            for (name, content) in WELCOME_NOTES {
+                fileio::atomic(&paths.notes.join(name), content.as_bytes(), Publish::Create)?;
+            }
         }
         if first || needs_id {
             state.persist(paths)?;

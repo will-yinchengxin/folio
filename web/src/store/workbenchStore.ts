@@ -2,13 +2,14 @@ import { createContext, useContext } from 'react'
 import { useStore } from 'zustand'
 import { createStore } from 'zustand/vanilla'
 import { parseOutline } from '../features/outline/outlineParser'
+import { toggleTask } from '../features/reader/markdownPipeline'
 import { extractAssetIds, formatBytes } from '../features/editor/imageUpload'
 import { ApiError } from '../api/client'
 import type { ApiClient } from '../api/client'
 import type { Connection } from '../api/events'
 import type {
   AssetItem, AssetSummary, Capabilities, DocType, DocumentDto, DocumentResult, Fields, FolderLocation, IndexedRoot, PrefsPatch,
-  PostRoutes, RootNode, SearchQuery, SearchResult, Tag, TrashItem, TrashRestore, WorkspaceEvent,
+  IndexedTask, PostRoutes, RootNode, SearchQuery, SearchResult, Tag, TaskQuery, TaskResult, TrashItem, TrashRestore, WorkspaceEvent,
 } from '../types/api'
 import type {
   ContentTarget, Cursor, InlineEdit, ModalState, Preferences, RailView, Tab, TreeTarget, ViewMode,
@@ -17,6 +18,7 @@ import { createDraftStore, sameDraft } from './drafts'
 import type { Draft, DraftResult, DraftStore } from './drafts'
 import { loadUiPreferences, saveUiPreferences, type UiPreferences } from './uiPreferences'
 import { installAutoSave } from './autoSave'
+import { dailyNote } from '../utils/dailyNote'
 
 const defaults: Preferences = {
   theme: 'native', fontSize: 'md', contentWidth: 'comfortable',
@@ -90,6 +92,10 @@ export interface Workbench {
   docTypes: DocType[]
   capabilities: Capabilities
   tags: Tag[]
+  taskFilters: TaskQuery
+  tasks: TaskResult | null
+  tasksLoading: boolean
+  tasksError: string | null
   trash: TrashItem[]
   trashCount: number
   assets: AssetItem[]
@@ -126,6 +132,9 @@ export interface Workbench {
   toggleZenMode(): void
   bootstrap(): Promise<void>
   openDoc(id: string, line?: number): Promise<void>
+  openDailyNote(): Promise<void>
+  setTaskFilters(patch: TaskQuery): void
+  toggleTaskItem(item: IndexedTask): Promise<void>
   retryDoc(id: string): Promise<void>
   closeTab(id: string): void
   requestCloseTab(id: string): void
@@ -211,6 +220,9 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
       if (!stale(epoch)) get().notify(errorMessage(error))
     }
     let refreshTimer: ReturnType<typeof setTimeout> | undefined
+    let tasksRequest: AbortController | undefined
+    let dailyRequest: Promise<void> | undefined
+    const taskWrites = new Set<string>()
     let workspaceRevision = 0
     let sequence = 0
     const acknowledged = new Set<string>()
@@ -407,7 +419,10 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
         updateTab(id, fromDocument(result, tab))
         checkDraft(id, true)
       } catch (error) {
-        if (!stale(epoch) && requests.get(id) === request && find(id)) updateTab(id, { error: errorMessage(error) })
+        if (!stale(epoch) && requests.get(id) === request && find(id)) {
+          updateTab(id, { error: errorMessage(error) })
+          if (error instanceof ApiError && error.status === 404) return 'missing'
+        }
       } finally {
         if (!stale(epoch) && requests.get(id) === request) {
           requests.delete(id)
@@ -416,6 +431,18 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
           if (event) void get().onEvent(event)
         }
       }
+    }
+    async function openDocument(id: string, line?: number) {
+      if (!get().ready) return
+      flushDrafts()
+      if (!find(id)) set(state => ({ tabs: [...state.tabs, loadingTab(id)] }))
+      visit(id)
+      if (!get().zenMode && get().compactPanel === 'sidebar') get().closeCompactPanel()
+      if (line) get().jumpTo(id, line)
+      navigationPrefs()
+      if (!find(id)?.document) return load(id)
+      checkDraft(id, true)
+      void get().refreshBacklinks(id)
     }
     function visit(id: string) {
       const { history, historyIndex, recent, modeById } = get()
@@ -571,11 +598,30 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
         if (revision !== workspaceRevision) return
         syncRoots(result.roots, result.tree)
         set({ tags: tags.tags, trash: trash.items, trashCount: trash.items.length })
+        void refreshTasks()
         const active = get().activeDocId
         if (active && find(active)?.document) await get().refreshBacklinks(active)
         if (revision === workspaceRevision && get().rail === 'assets') await get().refreshAssets()
       } catch (error) {
         if (revision === workspaceRevision && get().connection === 'online') get().notify(errorMessage(error))
+      }
+    }
+
+    async function refreshTasks() {
+      if (disposed || !get().ready || get().rail !== 'tasks') return
+      tasksRequest?.abort()
+      const request = new AbortController()
+      tasksRequest = request
+      const { taskFilters, roots } = get()
+      if (taskFilters.rootId && !roots.some(root => root.id === taskFilters.rootId)) {
+        set({ taskFilters: { ...taskFilters, rootId: undefined }, tasks: null })
+      }
+      set({ tasksLoading: true, tasksError: null })
+      try {
+        const tasks = await api.post('tasks', get().taskFilters, request.signal)
+        if (!request.signal.aborted) set({ tasks, tasksLoading: false })
+      } catch (error) {
+        if (!request.signal.aborted) set({ tasksError: errorMessage(error), tasksLoading: false })
       }
     }
 
@@ -628,6 +674,7 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
         if (disposed) return
         disposed = true
         disconnect()
+        tasksRequest?.abort()
         clearTimeout(refreshTimer)
         clearTimeout(prefsTimer)
         workspaceRevision++
@@ -678,11 +725,15 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
       },
       bootstrapEpoch, ready: false, startupError: null, tauri, roots: [], tree: [], docTypes: [],
       capabilities: { nativePicker: false, revealInFinder: false },
+      taskFilters: { status: 'open' }, tasks: null, tasksLoading: false, tasksError: null,
       tags: [], trash: [], trashCount: 0, assets: [], assetSummary: emptyAssetSummary, assetsLoading: false, stars: [], recent: [], tabs: [],
       activeDocId: null, history: [], historyIndex: -1, rail: 'files', view: 'read', modeById: {},
       prefs: defaults, uiPrefs: loadUiPreferences(), modal: null, toast: null, connection: 'offline', changingTree: false, jump: null, treeFocus: null, compactPanel: null, zenMode: false,
       async bootstrap() {
         const epoch = ++bootstrapEpoch
+        tasksRequest?.abort()
+        dailyRequest = undefined
+        taskWrites.clear()
         set({ bootstrapEpoch, ready: false, startupError: null })
         workspaceRevision++
         clearTimeout(refreshTimer)
@@ -697,7 +748,8 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
         queuedSaves.clear()
         set({ changingTree: false,
           tabs: [], activeDocId: null, modal: null, toast: null, jump: null, treeFocus: null,
-          modeById: {}, view: 'read', assets: [], assetsLoading: false, trash: [] })
+          modeById: {}, view: 'read', assets: [], assetsLoading: false, trash: [],
+          taskFilters: { status: 'open' }, tasks: null, tasksLoading: false, tasksError: null })
         try {
           const { workspaceId, workspace, tree, docTypes, tags, trashCount, assetSummary, defaultDocId, capabilities } = await api.post('bootstrap', {})
           if (stale(epoch)) return
@@ -720,26 +772,81 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
             prefs: preferenceValues(p), stars: workspace.starredDocs, recent: workspace.recentDocs,
             tabs, cursorByDocId: {}, draftConflicts: [], activeDocId: active, history: active ? [active] : [], historyIndex: active ? 0 : -1,
           })
+          if (get().rail === 'tasks') void refreshTasks()
           if (active) await load(active)
         } catch (error) {
           if (!stale(epoch)) set({ startupError: errorMessage(error) })
         }
       },
-      async openDoc(id, line) {
+      async openDoc(id, line) { await openDocument(id, line) },
+      async openDailyNote() {
         if (!get().ready) return
-        flushDrafts()
-        if (!find(id)) set(state => ({ tabs: [...state.tabs, loadingTab(id)] }))
-        visit(id)
-        if (!get().zenMode && get().compactPanel === 'sidebar') get().closeCompactPanel()
-        if (line) get().jumpTo(id, line)
-        navigationPrefs()
-        if (!find(id)?.document) await load(id)
-        else {
-          checkDraft(id, true)
-          void get().refreshBacklinks(id)
+        if (dailyRequest) return dailyRequest
+        const root = get().roots.find(root => root.id === 'default' && root.builtin && root.exists && !root.readOnly)
+          ?? get().roots.find(root => root.exists && !root.readOnly)
+        if (!root) return get().notify('当前没有可写目录，无法创建今日笔记')
+        const epoch = bootstrapEpoch
+        const rootId = root.id
+        const { folderPath, name, relPath, content } = dailyNote()
+        const id = `${rootId}:${relPath}`
+        async function open() {
+          if (stale(epoch)) return
+          const result = await openDocument(id)
+          if (!stale(epoch) && get().activeDocId === id && get().view === 'read' && find(id)?.document) get().setView('edit')
+          return result
         }
+        function checkDailyDraft() {
+          const tab = find(id)
+          if (tab?.dirty || tab?.orphaned || tab?.inline || tab?.saving || tab?.externalChanged ||
+            get().draftConflicts.includes(id) || drafts.get(draftKey(id))) {
+            throw new Error('今日笔记有未保存草稿或草稿冲突，已停止创建')
+          }
+        }
+        async function openOrCreate() {
+          const retry = treeDocIds(get().tree).has(id)
+          if (retry && (await open() !== 'missing' || stale(epoch))) return
+          await changeTree(async epoch => {
+            if (retry) {
+              const { roots, tree } = await api.post('tree', {})
+              if (stale(epoch)) return
+              syncRoots(roots, tree)
+              writable(rootId)
+            }
+            const folder = get().tree.find(node => node.id === rootId)?.children
+              .some(node => node.type === 'folder' && node.relPath === folderPath)
+            if (!folder) {
+              checkDailyDraft()
+              try {
+                const { tree } = await api.post('doc/folder', { rootId, name: folderPath })
+                if (stale(epoch)) return
+                set({ tree })
+              } catch (error) {
+                if (!(error instanceof ApiError && error.isConflict)) throw error
+              }
+            }
+            if (stale(epoch)) return
+            checkDailyDraft()
+            try {
+              const { tree } = await api.post('doc/create', { rootId, folderPath, name, content })
+              if (stale(epoch)) return
+              set({ tree })
+            } catch (error) {
+              if (!(error instanceof ApiError && error.isConflict)) throw error
+              if (!retry && !stale(epoch)) {
+                const { roots, tree } = await api.post('tree', {})
+                if (stale(epoch)) return
+                syncRoots(roots, tree)
+              }
+            }
+            await open()
+          })
+        }
+        dailyRequest = openOrCreate().catch(reportError(epoch)).finally(() => {
+          if (!stale(epoch)) dailyRequest = undefined
+        })
+        return dailyRequest
       },
-      retryDoc: load,
+      async retryDoc(id) { await load(id) },
       closeTab(id) {
         const tab = find(id)
         if (!tab) return
@@ -974,6 +1081,70 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
         set({ rail })
         if (rail === 'trash') void get().refreshTrash().catch(reportError(bootstrapEpoch))
         if (rail === 'assets') void get().refreshAssets().catch(reportError(bootstrapEpoch))
+        if (rail === 'tasks') void refreshTasks()
+      },
+      setTaskFilters(patch) {
+        set(state => ({ taskFilters: { ...state.taskFilters, ...patch }, tasks: null }))
+        void refreshTasks()
+      },
+      async toggleTaskItem(item) {
+        if (!get().ready) return
+        const readOnly = '只读目录中的待办无法直接修改'
+        if (item.readOnly) return get().notify(readOnly)
+        const id = item.docId
+        const epoch = bootstrapEpoch
+        const protectedTab = (tab?: Tab) => tab?.dirty || tab?.externalChanged || tab?.saving || tab?.inline ||
+          tab?.orphaned || get().draftConflicts.includes(id)
+        const focusTask = async (draft = get().draftConflicts.includes(id)) => {
+          await get().openDoc(id, item.lineNumber)
+          if (!stale(epoch)) get().notify(draft ? '该文档有未保存草稿或草稿冲突，已定位到对应待办行' :
+            '该文档有未保存变更，已定位到对应待办行')
+        }
+        const start = find(id)
+        if (protectedTab(start)) return focusTask()
+        if (taskWrites.has(id)) return get().notify('正在更新本篇待办，请稍候')
+        taskWrites.add(id)
+        try {
+          const disk = start ? null : await api.read(id)
+          if (stale(epoch)) return
+          const tab = find(id)
+          if (protectedTab(tab)) return await focusTask()
+          if (disk) {
+            drafts.matchLegacy(draftKey(id), disk.doc.version)
+            const { conflict, draft } = drafts.recovery(draftKey(id), disk.doc.text)
+            if (draft || conflict) return await focusTask(true)
+          }
+          if (get().changingTree) return get().notify('请等待当前文件操作完成')
+          const source = tab?.document ?? disk
+          if (!source) return get().notify('文档正在加载，请稍后重试')
+          if (source.doc.readOnly) {
+            get().notify(readOnly)
+          } else {
+            const text = tab?.document ? tab.text : source.doc.text
+            const next = toggleTask(text, item.lineNumber, item)
+            const { draft, conflict } = drafts.recovery(draftKey(id), source.doc.text)
+            if (draft || conflict || protectedTab(find(id))) return await focusTask(true)
+            if (source.doc.docId !== id || source.doc.kind !== 'markdown' || next === text) {
+              get().notify('待办所在行已变化，请确认刷新后的列表')
+            } else if (tab?.document) {
+              get().edit(id, next)
+              await get().save(id)
+            } else {
+              const { doc } = await api.post('doc/save', { docId: id, text: next, version: source.doc.version })
+              if (!stale(epoch) && find(id)) {
+                void get().onEvent({ type: 'doc_changed', docId: id, rootId: doc.rootId, version: doc.version, mtimeMs: doc.mtimeMs })
+              }
+            }
+          }
+        } catch (error) {
+          if (!stale(epoch)) get().notify(error instanceof ApiError && error.isConflict
+            ? '磁盘版本已变更，请确认刷新后的待办列表' : errorMessage(error))
+        } finally {
+          if (!stale(epoch)) {
+            taskWrites.delete(id)
+            void refreshTasks()
+          }
+        }
       },
       focusFolder(treeFocus) { get().setRail('files'); set({ treeFocus: { ...treeFocus } }) },
       closeCompactPanel: () => set({ compactPanel: null }),
