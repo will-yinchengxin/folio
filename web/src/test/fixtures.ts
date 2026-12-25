@@ -1,5 +1,6 @@
 import { vi } from 'vitest'
 import { createClient } from '../api/client'
+import { browserRuntime } from '../api/runtime'
 import type { Bootstrap, DocumentResult, Fields, FileNode, PostRoutes, RootNode, TrashItem } from '../types/api'
 
 export const alpha = 'default:folder/Alpha.md'
@@ -78,7 +79,7 @@ export function fakeBackend(preferences?: Fields) {
       default: throw new Error(`Fixture has no handler for ${route}`)
     }
   })
-  const client = createClient({ baseUrl: '', mode: 'browser', token: 'test' }, fetcher)
+  const client = createClient(browserRuntime('', 'test'), fetcher)
   function on<K extends keyof PostRoutes>(route: K, handler: (body: PostRoutes[K][0]) => PostRoutes[K][1] | Promise<PostRoutes[K][1]>) {
     handlers.set(route, body => handler(body as PostRoutes[K][0]))
   }

@@ -23,7 +23,7 @@ static TAG: LazyLock<Regex> = LazyLock::new(|| {
 });
 static LINK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[\[([^\[\]\n]+)\]\]").unwrap());
 static URL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(?:https?://|www\.)\S+").unwrap());
-fn inline(line: &str) -> String {
+pub(crate) fn inline(line: &str) -> String {
     let mut rest = line;
     let mut out = String::new();
     while let Some(i) = rest.find('`') {
@@ -33,7 +33,8 @@ fn inline(line: &str) -> String {
         let delimiter = &rest[..n];
         rest = &rest[n..];
         if let Some((_, after)) = rest.split_once(delimiter) {
-            out.push(' ');
+            // Keep byte offsets stable for link rewriting in imported documents.
+            out.extend(std::iter::repeat_n(' ', n + rest.len() - after.len()));
             rest = after;
         } else {
             out.push_str(delimiter)
@@ -43,28 +44,78 @@ fn inline(line: &str) -> String {
     out
 }
 
-pub fn parse(text: &str) -> Metadata {
-    let mut result = Metadata {
-        frontmatter: json!({}),
-        tags: BTreeSet::new(),
-        links: vec![],
-    };
-    let mut skip = 0;
-    if let Some(rest) = text.strip_prefix("---\n") {
+fn frontmatter(text: &str) -> (Value, usize) {
+    if let Some(rest) = text
+        .strip_prefix("---\n")
+        .or_else(|| text.strip_prefix("---\r\n"))
+    {
         let mut end = 0;
         for line in rest.split_inclusive('\n') {
             if matches!(line.trim_end(), "---" | "...") {
                 if let Ok(v) = serde_yaml_ng::from_str::<Value>(&rest[..end])
                     && v.is_object()
                 {
-                    result.frontmatter = v;
-                    skip = 4 + end + line.len();
+                    return (v, text.len() - rest.len() + end + line.len());
                 }
                 break;
             }
             end += line.len();
         }
     }
+    (json!({}), 0)
+}
+
+fn fenced(line: &str, fence: &mut Option<(char, usize)>) -> bool {
+    let l = line.trim_start();
+    if let Some((c, n)) = *fence {
+        if l.chars().take_while(|&x| x == c).count() >= n
+            && l.trim_start_matches(c).trim().is_empty()
+        {
+            *fence = None;
+        }
+        return true;
+    }
+    if let Some(c @ ('`' | '~')) = l.chars().next() {
+        let n = l.chars().take_while(|&x| x == c).count();
+        if n >= 3 {
+            *fence = Some((c, n));
+            return true;
+        }
+    }
+    false
+}
+
+// Keep original byte ranges for rewriting even with UTF-8, a BOM or CRLF.
+pub(crate) fn visible_body(text: &str) -> std::borrow::Cow<'_, str> {
+    let body = text.trim_start_matches('\u{feff}');
+    if body.len() == text.len() && !body.starts_with("---") && !body.contains(['`', '~']) {
+        return text.into();
+    }
+    let mut visible = String::with_capacity(text.len());
+    visible.extend(std::iter::repeat_n(' ', text.len() - body.len()));
+    let mut fence = None;
+    let (_, skip) = frontmatter(body);
+    let mut offset = 0;
+    for line in body.split_inclusive('\n') {
+        let content = line.trim_end_matches(['\n', '\r']);
+        if offset < skip || fenced(content, &mut fence) {
+            visible.extend(std::iter::repeat_n(' ', content.len()));
+        } else {
+            visible.push_str(&inline(content));
+        }
+        visible.push_str(&line[content.len()..]);
+        offset += line.len();
+    }
+    visible.into()
+}
+
+pub fn parse(text: &str) -> Metadata {
+    let (frontmatter, skip) = frontmatter(text);
+    let mut result = Metadata {
+        frontmatter,
+        tags: BTreeSet::new(),
+        links: vec![],
+    };
     let mut tags = vec![];
     match &result.frontmatter["tags"] {
         Value::String(s) => tags.extend(s.split([',', ' ', '，'])),
@@ -80,18 +131,7 @@ pub fn parse(text: &str) -> Metadata {
     let mut fence: Option<(char, usize)> = None;
     let offset = text[..skip].lines().count();
     for (i, line) in text[skip..].lines().enumerate() {
-        let l = line.trim_start();
-        if let Some((c, n)) = fence {
-            if l.chars().take_while(|&x| x == c).count() >= n
-                && l.trim_start_matches(c).trim().is_empty()
-            {
-                fence = None
-            }
-            continue;
-        }
-        if l.starts_with("```") || l.starts_with("~~~") {
-            let c = l.chars().next().unwrap();
-            fence = Some((c, l.chars().take_while(|&x| x == c).count()));
+        if fenced(line, &mut fence) {
             continue;
         }
         let visible = inline(line);

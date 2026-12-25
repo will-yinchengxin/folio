@@ -1,0 +1,45 @@
+.dialog-backdrop:has(> .dialog > .bundle-body) { padding-block-start: min(7vh, 72px); }
+.dialog:has(> .bundle-body) {
+  display: flex; flex-direction: column;
+  max-block-size: calc(100dvh - min(7vh, 72px) - 20px);
+}
+.dialog.dialog-wide:has(> .bundle-body) { width: min(100%, 720px); }
+.bundle-body { color: var(--ink); overflow-wrap: anywhere; min-block-size: 0; overflow: auto; }
+.bundle-body ~ .dialog-actions, .dialog:has(> .bundle-body) > .dialog-heading { flex-shrink: 0; }
+.bundle-body :is(h3, h4) { margin: 0; font-size: 13px; font-weight: 650; }
+.bundle-body summary { cursor: pointer; width: fit-content; }
+.bundle-body details[open] summary { margin-bottom: 8px; }
+.bundle-body code { font-family: var(--font-code); font-size: .94em; }
+.bundle-card, .bundle-dropzone {
+  display: grid; gap: 8px; padding: 10px 12px;
+  background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius-dialog);
+}
+.bundle-fieldset { min-inline-size: 0; margin: 0; }
+.bundle-fieldset:not(.bundle-card) { padding: 0; border: 0; }
+.bundle-fieldset legend { font-weight: 650; padding: 0; }
+.bundle-card legend { padding-inline: 4px; max-width: 100%; }
+.bundle-inline { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 9px; }
+.bundle-meta { font-size: 12px; color: var(--secondary); }
+.bundle-kind { color: var(--ink); border-radius: var(--radius-control); padding: 1px 5px; background: var(--selected); }
+.bundle-roots {
+  max-block-size: 240px; overflow: auto;
+  border: 1px solid var(--border); border-radius: var(--radius-control);
+}
+.bundle-body .bundle-root { align-items: start; padding: 8px; }
+.bundle-root + .bundle-root { border-block-start: 1px solid var(--border); }
+.bundle-root small { display: block; margin-top: 2px; }
+.bundle-path-input { display: flex; flex-wrap: wrap; gap: 6px; align-items: end; }
+.bundle-path-input label { flex: 1 1 190px; }
+.bundle-path-input input { width: 100%; }
+.bundle-policies .bundle-inline { margin-top: 6px; gap: 5px 14px; }
+.bundle-body .bundle-policies input[type="radio"] { min-height: 0; margin: 0; padding: 0; accent-color: var(--accent); }
+.bundle-destination { display: grid; gap: 4px; border-inline-start: 2px solid var(--border-strong); padding-inline-start: 9px; }
+.bundle-body .bundle-warning {
+  padding: 7px 9px; border-radius: var(--radius-control);
+  background: var(--warning-bg); color: var(--warning);
+}
+.bundle-list { margin: 0; padding-inline-start: 22px; list-style: disc; }
+.bundle-body ul.bundle-warning { padding-inline-start: 26px; }
+.bundle-confirm { display: grid; gap: 6px; }
+.bundle-dropzone { border-style: dashed; justify-items: center; padding-block: 20px; }
+.bundle-dropzone[data-dragging] { border-color: var(--accent); background: var(--selected); }

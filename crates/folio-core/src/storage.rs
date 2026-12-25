@@ -259,19 +259,20 @@ pub fn relocate(
     })
 }
 
-fn mime(name: &str, bytes: &[u8]) -> Result<&'static str> {
+pub(crate) fn image_extension(name: &str) -> Option<&'static str> {
     match registry::extension(name).as_str() {
-        ".png" if bytes.starts_with(b"\x89PNG\r\n\x1a\n") => Ok("image/png"),
-        ".jpeg" | ".jpg" if bytes.starts_with(b"\xff\xd8\xff") => Ok("image/jpeg"),
-        ".gif" if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") => Ok("image/gif"),
-        ".webp" if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") => {
-            Ok("image/webp")
-        }
-        _ => Err(Error::invalid("图片格式无效")),
+        ".png" => Some("png"),
+        ".jpeg" | ".jpg" => Some("jpg"),
+        ".gif" => Some("gif"),
+        ".webp" => Some("webp"),
+        _ => None,
     }
 }
+pub(crate) fn mime(name: &str, bytes: &[u8]) -> Result<&'static str> {
+    crate::assets::sniff_mime_and_ext(name, bytes).map(|(mime, _)| mime)
+}
 pub fn supports_images(id: &str) -> bool {
-    registry::lookup(id).is_some_and(|t| matches!(t.kind, "markdown" | "structured-txt"))
+    registry::lookup(id).is_some_and(registry::DocType::supports_images)
 }
 pub fn image_doc_dir(cfg: &WorkspaceConfig, id: &str, write: bool) -> Result<PathBuf> {
     let (_, path) = locate(cfg, id, write)?;

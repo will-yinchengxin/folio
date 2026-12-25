@@ -1,4 +1,4 @@
-import type { ApiProblem, DocumentResult, Health, Json, PostRoutes } from '../types/api'
+import type { ApiProblem, BundleExportItem, BundleUploadResult, DocumentResult, Health, Json, PostRoutes } from '../types/api'
 import type { Runtime } from './runtime'
 
 export class ApiError extends Error {
@@ -17,14 +17,26 @@ export class ApiError extends Error {
   }
 }
 
+function downloadFileName(disposition: string | null, fallback: string) {
+  if (!disposition) return fallback
+  const encoded = /(?:^|;)\s*filename\*=UTF-8''([^;]+)/i.exec(disposition)?.[1]
+  if (encoded) {
+    try { return decodeURIComponent(encoded.trim()) }
+    catch { /* Use the plain filename when the encoded value is malformed. */ }
+  }
+  return /(?:^|;)\s*filename="([^"]+)"/i.exec(disposition)?.[1] ?? fallback
+}
+
 export function createClient(runtime: Runtime, request: typeof fetch = globalThis.fetch.bind(globalThis)) {
   const endpoint = (route: string) => `${runtime.baseUrl}/api/v1/${route}`
+  const tokenHeader = { 'X-Workspace-Token': runtime.token }
+  const jsonHeaders = { ...tokenHeader, 'Content-Type': 'application/json' }
   function queryUrl(route: 'events' | 'assets/raw', query: Record<string, string> = {}) {
     const params = Object.entries({ ...query, token: runtime.token })
       .map(([key, value]) => key + '=' + encodeURIComponent(value)).join('&')
     return `${endpoint(route)}?${params}`
   }
-  async function send(url: string, init: RequestInit, binary = false) {
+  async function sendRequest(url: string, init: RequestInit) {
     let response: Response
     try {
       response = await request(url, init)
@@ -32,10 +44,8 @@ export function createClient(runtime: Runtime, request: typeof fetch = globalThi
       if (init.signal?.aborted) throw error
       throw new ApiError(0, '无法连接 Folio 服务', 'NETWORK_ERROR')
     }
-    if (response.ok && binary) return response.blob()
-    const data: unknown = await response.json().catch(() => undefined)
     if (!response.ok) {
-      const problem = data as Partial<ApiProblem> | undefined
+      const problem = await response.json().catch(() => undefined) as Partial<ApiProblem> | undefined
       throw new ApiError(
         response.status,
         typeof problem?.error === 'string' ? problem.error : `请求失败（HTTP ${response.status}）`,
@@ -43,6 +53,11 @@ export function createClient(runtime: Runtime, request: typeof fetch = globalThi
         problem?.details ?? {},
       )
     }
+    return response
+  }
+  async function sendJson(url: string, init: RequestInit) {
+    const response = await sendRequest(url, init)
+    const data: unknown = await response.json().catch(() => undefined)
     if (!data || typeof data !== 'object' || Array.isArray(data)) {
       throw new ApiError(response.status, '服务返回了无效的 JSON', 'INVALID_RESPONSE')
     }
@@ -57,15 +72,27 @@ export function createClient(runtime: Runtime, request: typeof fetch = globalThi
       signal?.throwIfAborted()
       return result as PostRoutes[K][1]
     }
-    return await send(endpoint(route), {
+    return await sendJson(endpoint(route), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Workspace-Token': runtime.token },
+      headers: jsonHeaders,
       body: JSON.stringify(body),
       signal,
     }) as PostRoutes[K][1]
   }
   return {
     post,
+    pickSaveBundleFile: runtime.pickSaveBundleFile,
+    pickOpenBundleFile: runtime.pickOpenBundleFile,
+    async downloadBundle(payload: { items: BundleExportItem[]; includeAttachments?: boolean; fileName?: string }): Promise<{ blob: Blob; fileName: string }> {
+      const response = await sendRequest(endpoint('bundle/export-download'), {
+        method: 'POST', headers: jsonHeaders, body: JSON.stringify(payload),
+      })
+      const fileName = downloadFileName(response.headers.get('Content-Disposition'), payload.fileName ?? 'folio-export.folio.zip')
+      return { blob: await response.blob(), fileName }
+    },
+    uploadBundle: (file: File) => sendJson(endpoint('bundle/upload'), {
+      method: 'POST', headers: { ...tokenHeader, 'X-File-Name': encodeURIComponent(file.name) }, body: file,
+    }) as Promise<BundleUploadResult>,
     updateRoot: (body: PostRoutes['roots/update'][0]) => post('roots/update', body),
     uploadAsset: (docId: string, filename: string, contentBase64: string, originalSize?: number) =>
       post('assets/upload', originalSize !== undefined ? { docId, filename, contentBase64, originalSize } : { docId, filename, contentBase64 }),
@@ -73,12 +100,12 @@ export function createClient(runtime: Runtime, request: typeof fetch = globalThi
     read: (docId: string, signal?: AbortSignal) => post('doc/read', { docId }, signal) as Promise<DocumentResult>,
     readImage: (docId: string, imagePath: string, signal?: AbortSignal) =>
       post('doc/read', { docId, imagePath }, signal) as Promise<{ image: string }>,
-    health: (signal?: AbortSignal) => send(endpoint('health'), { signal }) as Promise<Health>,
+    health: (signal?: AbortSignal) => sendJson(endpoint('health'), { signal }) as Promise<Health>,
     assetUrl: (docId: string, path: string) => queryUrl('assets/raw', { docId, path }),
     assetRawUrl: (assetId: string, trashed = false) =>
       queryUrl('assets/raw', trashed ? { assetId, trashed: 'true' } : { assetId }),
-    rawAsset: (docId: string, path: string, signal?: AbortSignal) =>
-      send(queryUrl('assets/raw', { docId, path }), { signal }, true) as Promise<Blob>,
+    rawAsset: async (docId: string, path: string, signal?: AbortSignal) =>
+      (await sendRequest(queryUrl('assets/raw', { docId, path }), { signal })).blob(),
     eventsUrl: () => queryUrl('events'),
   }
 }

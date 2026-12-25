@@ -47,7 +47,7 @@ async function submit(label: string, name?: string) {
 it('keeps folder actions alive through pointerdown and creates at the clicked path', async () => {
   const { backend, root } = await start()
   expect(menu('archive').getAllByRole('button').map(b => b.textContent)).toEqual([
-    '新建文档', '新建文件夹', '重命名', '移动到…', '在 Finder 中显示', '删除文件夹',
+    '新建文档', '新建文件夹', '重命名', '移动到…', '打包导出…', '在 Finder 中显示', '删除文件夹',
   ])
   fireEvent.pointerDown(document.body)
   expect(document.querySelector('.tree-menu')).toBeNull()
@@ -133,7 +133,7 @@ it('toggles protection on every open tab without dropping drafts or Finder acces
   act(() => store.getState().edit(alpha, '草稿'))
   choose('Notes', '切换为只读')
   await waitFor(() => expect(store.getState().tabs.map(t => t.document?.doc.readOnly)).toEqual([true, true]))
-  expect(menu('folder').getAllByRole('button')).toHaveLength(1)
+  expect(menu('folder').getAllByRole('button').map(button => button.textContent)).toEqual(['打包导出…', '在 Finder 中显示'])
   choose('folder', '在 Finder 中显示')
   expect(backend.requests('system/reveal')).toEqual([{ rootId: 'default', folderPath: 'folder' }])
   expect(drafts.get(alpha)?.text).toBe('草稿')

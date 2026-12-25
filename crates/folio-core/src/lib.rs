@@ -1,4 +1,5 @@
 pub mod assets;
+pub mod bundle;
 pub mod error;
 pub mod fileio;
 pub mod history;
@@ -12,6 +13,7 @@ pub mod trash;
 pub mod watcher;
 pub mod workspace;
 
+pub use bundle::*;
 pub use error::{FolioError, Result};
 pub use service::{Command, FolioService};
 pub use watcher::WorkspaceEvent;

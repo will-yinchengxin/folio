@@ -95,6 +95,16 @@ pub struct Migration {
     old_dirs: Vec<PathBuf>,
 }
 impl Migration {
+    pub(crate) fn verify_backup(&self, raw: &[u8]) -> Result<()> {
+        let snapshot = self
+            .created
+            .last()
+            .ok_or_else(|| Error::io("缺少历史快照"))?;
+        if fileio::read(snapshot, MAX_BYTES)? != raw {
+            return Err(Error::io("历史快照校验失败"));
+        }
+        Ok(())
+    }
     pub fn commit(mut self) {
         self.created.clear();
         self.moved.clear();

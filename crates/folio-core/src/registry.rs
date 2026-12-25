@@ -12,6 +12,15 @@ pub struct DocType {
     pub supports_reorder: bool,
     pub default_template: &'static str,
 }
+impl DocType {
+    pub(crate) fn is_markdown(&self) -> bool {
+        self.kind == "markdown"
+    }
+    pub(crate) fn supports_images(&self) -> bool {
+        self.is_markdown() || self.kind == "structured-txt"
+    }
+}
+
 const fn format(
     kind: &'static str,
     label: &'static str,

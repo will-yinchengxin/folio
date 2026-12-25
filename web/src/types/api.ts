@@ -227,9 +227,131 @@ export type WorkspaceEvent =
   | { type: 'doc_changed'; rootId: string; docId: string; version: string; mtimeMs: number }
   | { type: 'doc_deleted'; rootId: string; docId: string }
 
+export type BundleKind = 'root' | 'folder' | 'file'
+export type BundleFileKind = 'document' | 'relative_asset' | 'attachment'
+export type ConflictPolicy = 'skip' | 'overwrite' | 'rename'
+export type BundleTargetMode = 'original' | 'existingRoot' | 'customPath'
+
+export interface BundleExportItem { rootId: string; relPath?: string; kind: BundleKind }
+export type BundleSource = { kind: 'path'; path: string } | { kind: 'staged'; stagedId: string }
+export interface BundleEntryTargetRequest {
+  entryId: string
+  mode: BundleTargetMode
+  existingRootId?: string
+  subPath?: string
+  customPath?: string
+  rootName?: string
+  mountAsRoot?: boolean
+}
+
+export interface BundleExportResult {
+  outputPath: string
+  entryCount: number
+  docCount: number
+  fileCount: number
+  assetCount: number
+  totalBytes: number
+  archiveBytes: number
+  warnings: string[]
+}
+export interface BundleUploadResult { stagedId: string; fileName: string; sizeBytes: number }
+export interface BundleStats { docCount: number; fileCount: number; totalBytes: number }
+export interface BundleRoot {
+  originalId: string
+  name: string
+  builtin: boolean
+  readOnly: boolean
+  portablePath: string | null
+  originalPath: string | null
+}
+export interface BundleFile { relPath: string; archivePath: string; size: number; kind: BundleFileKind }
+export interface BundleEntry {
+  entryId: string
+  kind: BundleKind
+  archivePrefix: string
+  root: BundleRoot
+  relPath: string
+  files: BundleFile[]
+  stats: BundleStats
+}
+export interface BundleAsset {
+  assetId: string
+  archivePath: string
+  sha256: string
+  mime: string
+  originalName: string
+  width: number | null
+  height: number | null
+  size: number
+}
+export interface BundleManifestSummary extends BundleStats {
+  schemaVersion: number
+  format: string
+  createdAt: string
+  appVersion: string
+  includeAttachments: boolean
+  entries: BundleEntry[]
+  assets: BundleAsset[]
+  entryCount: number
+  assetCount: number
+}
+export interface BundleImportItemPlan extends BundleStats {
+  entryId: string
+  kind: BundleKind
+  sourceName: string
+  sourceRootName: string
+  sourceBuiltin: boolean
+  sourcePortablePath: string | null
+  sourceOriginalPath: string | null
+  sourceRelPath: string
+  mode: BundleTargetMode
+  resolvedTargetDir: string
+  resolvedMountDir: string
+  resolvedRootName: string
+  alreadyMountedRootId: string | null
+  willMountNewRoot: boolean
+  targetExists: boolean
+  needsCreateDir: boolean
+  homeMapped: boolean
+  conflictCount: number
+  conflictSamples: string[]
+  error: string | null
+}
+export interface BundleImportPlan {
+  planDigest: string
+  homeDir: string
+  conflictPolicy: ConflictPolicy
+  missingDirectories: string[]
+  hasConflicts: boolean
+  canImport: boolean
+  items: BundleImportItemPlan[]
+}
+export interface BundlePlanRequest {
+  source: BundleSource
+  conflictPolicy: ConflictPolicy
+  targets: BundleEntryTargetRequest[]
+}
+export interface BundleImportResult {
+  backupDir?: string | null
+  importedFiles: number
+  skippedFiles: number
+  overwrittenFiles: number
+  renamedFiles: number
+  importedAssets: number
+  reusedAssets: number
+  createdDirs: string[]
+  mountedRoots: { id: string; name: string; path: string; newlyMounted: boolean }[]
+  firstImportedDocId: string | null
+  warnings: string[]
+}
+
 export interface PostRoutes {
   bootstrap: [Empty, Bootstrap]
   tree: [Empty, TreeResult]
+  'bundle/export': [{ items: BundleExportItem[]; outputPath: string; includeAttachments?: boolean }, BundleExportResult]
+  'bundle/inspect': [{ source: BundleSource }, { manifest: BundleManifestSummary; defaultPlan: BundleImportPlan }]
+  'bundle/plan': [BundlePlanRequest, BundleImportPlan]
+  'bundle/import': [BundlePlanRequest & { createMissingDirs: boolean; planDigest: string }, BundleImportResult]
   'roots/add': [{ path: string; name?: string | null; readOnly?: boolean }, TreeResult & { root: Root }]
   'roots/update': [{ rootId: string; name?: string; readOnly?: boolean }, TreeResult & { root: Root }]
   'roots/remove': [{ rootId: string }, TreeResult]

@@ -3,6 +3,7 @@ import { EditorState } from '@codemirror/state'
 import { markdown } from '@codemirror/lang-markdown'
 import { describe, expect, it, vi } from 'vitest'
 import { createClient } from '../api/client'
+import { browserRuntime } from '../api/runtime'
 import { extractAssetIds, imageFiles, uploadImage } from '../features/editor/imageUpload'
 import { wikilinkCompletion } from '../features/editor/wikilinkCompletion'
 import { parseOutline } from '../features/outline/outlineParser'
@@ -13,7 +14,7 @@ import { renderDocument } from '../utils/document'
 import { alpha, rootNode } from './fixtures'
 
 function read(text: string) {
-  const client = createClient({ mode: 'browser', baseUrl: 'http://localhost:18761', token: 'a b&' })
+  const client = createClient(browserRuntime('http://localhost:18761', 'a b&'))
   const result = renderDocument(text, 'markdown', { interactive: true, assetUrl: path => client.assetUrl(alpha, path) })
   const root = document.createElement('article')
   root.innerHTML = result.html
@@ -52,7 +53,7 @@ describe('rich document pipeline', () => {
     ])
   })
   it('renders centralized and relative images in structured TXT documents', () => {
-    const client = createClient({ mode: 'browser', baseUrl: 'http://localhost:18761', token: 'tok' })
+    const client = createClient(browserRuntime('http://localhost:18761', 'tok'))
     const txt = renderDocument('# 关键记录\n![关键截图](folio-asset://0123456789abcdef.webp)\n附图: ![报错](folio-asset://fedcba9876543210.png)', 'structured-txt', {
       interactive: true,
       assetUrl: path => client.assetUrl(alpha, path),

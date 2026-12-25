@@ -1,7 +1,7 @@
 use crate::{
     FolioError as Error, Result,
     fileio::{self, MAX_BYTES, Publish},
-    registry, security,
+    security,
     storage::IMAGE_LIMIT,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -91,13 +91,13 @@ pub fn extract_asset_ids(text: &str) -> BTreeSet<String> {
 }
 
 pub fn sniff_mime_and_ext(name: &str, bytes: &[u8]) -> Result<(&'static str, &'static str)> {
-    match registry::extension(name).as_str() {
-        ".png" if bytes.starts_with(b"\x89PNG\r\n\x1a\n") => Ok(("image/png", "png")),
-        ".jpeg" | ".jpg" if bytes.starts_with(b"\xff\xd8\xff") => Ok(("image/jpeg", "jpg")),
-        ".gif" if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") => {
+    match crate::storage::image_extension(name) {
+        Some("png") if bytes.starts_with(b"\x89PNG\r\n\x1a\n") => Ok(("image/png", "png")),
+        Some("jpg") if bytes.starts_with(b"\xff\xd8\xff") => Ok(("image/jpeg", "jpg")),
+        Some("gif") if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") => {
             Ok(("image/gif", "gif"))
         }
-        ".webp" if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") => {
+        Some("webp") if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") => {
             Ok(("image/webp", "webp"))
         }
         _ => Err(Error::invalid("图片格式无效")),
@@ -250,7 +250,7 @@ impl AssetStore {
     fn sync(&self) -> Result<MappedRwLockWriteGuard<'_, AssetIndex>> {
         let mut guard = self.index.write();
         *guard = None;
-        *guard = Some(self.load_synced()?);
+        *guard = Some(self.load_synced(None)?);
         Ok(RwLockWriteGuard::map(guard, |cache| {
             cache.as_mut().unwrap()
         }))
@@ -289,7 +289,7 @@ impl AssetStore {
         security::resolve(&self.base, &format!("{ASSET_TRASH_DIR}/{id}"), false)
     }
 
-    fn load_synced(&self) -> Result<AssetIndex> {
+    fn load_synced(&self, importing: Option<&BTreeSet<&str>>) -> Result<AssetIndex> {
         let index_path = self.index_path()?;
         let mut index = if index_path.try_exists()? {
             fileio::read(&index_path, MAX_BYTES)
@@ -396,6 +396,9 @@ impl AssetStore {
                     },
                 );
                 dirty = true;
+            } else if importing.is_some_and(|ids| ids.contains(id.as_str())) {
+                // Do not import a second copy over a corrupt, unindexed image.
+                return Err(Error::conflict("图片库中同名图片的内容不匹配"));
             }
         }
 
@@ -435,10 +438,13 @@ impl AssetStore {
                     },
                 );
                 dirty = true;
+            } else if importing.is_some_and(|ids| ids.contains(id.as_str())) {
+                // Do not import a second copy over a corrupt, unindexed image.
+                return Err(Error::conflict("图片库中同名图片的内容不匹配"));
             }
         }
 
-        if dirty && (assets_dir.try_exists()? || !index.items.is_empty()) {
+        if importing.is_none() && dirty && (assets_dir.try_exists()? || !index.items.is_empty()) {
             self.persist(&index)?;
         }
         Ok(index)
@@ -460,17 +466,113 @@ impl AssetStore {
         if raw.len() > IMAGE_LIMIT {
             return Err(Error::invalid("图片超过 10 MiB"));
         }
-        let (mime, ext) = sniff_mime_and_ext(filename, &raw)?;
+        let (_, ext) = sniff_mime_and_ext(filename, &raw)?;
         let sha256 = fileio::digest(&raw);
         let id = format!("{}.{ext}", &sha256[..16]);
 
         let mut index = self.sync()?;
-        if let Some(existing) = index.items.get(&id).cloned() {
+        let (deduplicated, restored) =
+            self.store_bytes(&mut index, filename, original_size, &raw, &id, sha256)?;
+        if !deduplicated || restored {
+            self.persist(&index)?;
+        }
+        let record = &index.items[&id];
+        Ok(json!({
+            "assetId": record.id,
+            "relPath": record.rel_path,
+            "markdownPath": format!("{ASSET_URI_PREFIX}{}", record.id),
+            "mime": record.mime,
+            "size": record.size,
+            "originalSize": record.original_size,
+            "width": record.width,
+            "height": record.height,
+            "deduplicated": deduplicated,
+            "restored": restored,
+        }))
+    }
+
+    pub(crate) fn bundle_asset(&self, id: &str) -> Result<(AssetRecord, Vec<u8>)> {
+        let (_, bytes) = self.read(id, false)?;
+        let record = self
+            .index
+            .read()
+            .as_ref()
+            .and_then(|index| index.items.get(id))
+            .cloned()
+            .ok_or_else(|| Error::missing("图片不存在"))?;
+        Ok((record, bytes))
+    }
+
+    pub(crate) fn invalidate(&self) {
+        *self.index.write() = None;
+    }
+
+    // Compute the complete new index without publishing any changes. The caller stages
+    // bytes as they arrive, including the removal of a restored trash entry.
+    pub(crate) fn prepare_assets<'a>(
+        &self,
+        ids: &BTreeSet<&str>,
+        assets: impl Iterator<Item = Result<(&'a str, &'a str, Vec<u8>)>>,
+        mut stage: impl FnMut(PathBuf, Option<&[u8]>) -> Result<()>,
+    ) -> Result<(usize, usize)> {
+        let mut index = self.load_synced(Some(ids))?;
+        let (mut added, mut reused) = (0, 0);
+        let bucket = Local::now().format("%Y-%m").to_string();
+        for asset in assets {
+            let (id, name, raw) = asset?;
+            let sha = fileio::digest(&raw);
+            if !is_valid_asset_id(id) || raw.len() > IMAGE_LIMIT || !sha.starts_with(&id[..16]) {
+                return Err(Error::invalid("图片 ID 与哈希不匹配"));
+            }
+            if let Some(record) = index.items.get_mut(id) {
+                if record.sha256 != sha || self.read_record(id, record, true)?.1 != raw {
+                    return Err(Error::conflict("图片库中同名图片的内容不匹配"));
+                }
+                reused += 1;
+                if record.trashed_at_ms.is_none() {
+                    continue;
+                }
+                stage(self.trash_file_path(id)?, None)?;
+                record.trashed_at_ms = None;
+                record.rel_path = format!("{bucket}/{id}");
+            } else {
+                let record = Self::new_record(id, name, None, &raw, sha, format!("{bucket}/{id}"))?;
+                index.items.insert(id.into(), record);
+                added += 1;
+            }
+            let path = self.active_file_path(&format!("{bucket}/{id}"))?;
+            if path.try_exists()? {
+                return Err(Error::conflict("图片库中同名图片的内容不匹配"));
+            }
+            stage(path, Some(&raw))?;
+        }
+        let bytes = serde_json::to_vec_pretty(&index)?;
+        if bytes.len() > MAX_BYTES {
+            return Err(Error::invalid("图片索引过大"));
+        }
+        let path = self.index_path()?;
+        if !path.try_exists()? || fileio::read(&path, MAX_BYTES)? != bytes {
+            stage(path, Some(&bytes))?;
+        }
+        Ok((added, reused))
+    }
+
+    // Returns (deduplicated, restored). Caller publishes the updated index.
+    fn store_bytes(
+        &self,
+        index: &mut AssetIndex,
+        filename: &str,
+        original_size: Option<u64>,
+        raw: &[u8],
+        id: &str,
+        sha256: String,
+    ) -> Result<(bool, bool)> {
+        if let Some(existing) = index.items.get(id).cloned() {
             if existing.sha256 != sha256 {
                 return Err(Error::conflict("图片哈希冲突"));
             }
             let restored = if existing.trashed_at_ms.is_some() {
-                let trash_path = self.trash_file_path(&id)?;
+                let trash_path = self.trash_file_path(id)?;
                 let bucket = existing
                     .rel_path
                     .split_once('/')
@@ -480,41 +582,41 @@ impl AssetStore {
                     .unwrap_or_else(|| Local::now().format("%Y-%m").to_string());
                 let rel_path = format!("{bucket}/{id}");
                 let dir = security::ensure_dir(&self.base, &format!("{ASSETS_DIR}/{bucket}"))?;
-                fileio::rename_new(&trash_path, &dir.join(&id))?;
-                if let Some(rec) = index.items.get_mut(&id) {
+                fileio::rename_new(&trash_path, &dir.join(id))?;
+                if let Some(rec) = index.items.get_mut(id) {
                     rec.rel_path = rel_path;
                     rec.trashed_at_ms = None;
                 }
-                self.persist(&index)?;
                 true
             } else {
                 false
             };
-            let current = &index.items[&id];
-            return Ok(json!({
-                "assetId": current.id,
-                "relPath": current.rel_path,
-                "markdownPath": format!("{ASSET_URI_PREFIX}{}", current.id),
-                "mime": current.mime,
-                "size": current.size,
-                "originalSize": current.original_size,
-                "width": current.width,
-                "height": current.height,
-                "deduplicated": true,
-                "restored": restored,
-            }));
+            return Ok((true, restored));
         }
 
         let bucket = Local::now().format("%Y-%m").to_string();
         let dir = security::ensure_dir(&self.base, &format!("{ASSETS_DIR}/{bucket}"))?;
         let rel_path = format!("{bucket}/{id}");
-        fileio::atomic(&dir.join(&id), &raw, Publish::Create)?;
+        let record = Self::new_record(id, filename, original_size, raw, sha256, rel_path)?;
+        fileio::atomic(&dir.join(id), raw, Publish::Create)?;
+        index.items.insert(id.into(), record);
+        Ok((false, false))
+    }
 
+    fn new_record(
+        id: &str,
+        filename: &str,
+        original_size: Option<u64>,
+        raw: &[u8],
+        sha256: String,
+        rel_path: String,
+    ) -> Result<AssetRecord> {
+        let (mime, _) = sniff_mime_and_ext(id, raw)?;
         let size = raw.len() as u64;
         let orig = original_size.unwrap_or(size).max(size);
-        let dims = image_dimensions(mime, &raw);
-        let record = AssetRecord {
-            id: id.clone(),
+        let dims = image_dimensions(mime, raw);
+        Ok(AssetRecord {
+            id: id.into(),
             sha256,
             rel_path: rel_path.clone(),
             original_name: sanitize_original_name(filename),
@@ -525,22 +627,7 @@ impl AssetStore {
             height: dims.map(|d| d.1),
             created_at_ms: Local::now().timestamp_millis().max(0) as u64,
             trashed_at_ms: None,
-        };
-        index.items.insert(id.clone(), record.clone());
-        self.persist(&index)?;
-
-        Ok(json!({
-            "assetId": record.id,
-            "relPath": record.rel_path,
-            "markdownPath": format!("{ASSET_URI_PREFIX}{}", record.id),
-            "mime": record.mime,
-            "size": record.size,
-            "originalSize": record.original_size,
-            "width": record.width,
-            "height": record.height,
-            "deduplicated": false,
-            "restored": false,
-        }))
+        })
     }
 
     pub fn read(&self, id: &str, allow_trashed: bool) -> Result<(&'static str, Vec<u8>)> {
@@ -555,7 +642,7 @@ impl AssetStore {
         // A writer or another cold reader may have populated it while we waited.
         let mut cache = self.index.write();
         if !cache.as_ref().is_some_and(|idx| idx.items.contains_key(id)) {
-            *cache = Some(self.load_synced()?);
+            *cache = Some(self.load_synced(None)?);
         }
         let rec = cache
             .as_ref()

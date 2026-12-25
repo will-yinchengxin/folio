@@ -8,7 +8,7 @@ import { isMarkdownName, templateContent, templates, type TemplateId } from '../
 import { Dialog } from './Dialog'
 import { folderOptions } from './FileTree'
 
-type ConfirmModal = Exclude<ModalState, { type: 'mount' | 'prefs' | 'palette' | 'disk-version' | 'history' | 'shortcuts' }>
+type ConfirmModal = Exclude<ModalState, { type: 'mount' | 'prefs' | 'palette' | 'disk-version' | 'history' | 'shortcuts' | 'bundle-export' | 'bundle-import' }>
 const titles: Record<ConfirmModal['type'], string> = {
   'save-as': '另存为', create: '新建文档', 'create-folder': '新建文件夹', rename: '重命名', move: '移动到',
   delete: '移入回收站', unmount: '移除挂载', restore: '选择恢复位置',

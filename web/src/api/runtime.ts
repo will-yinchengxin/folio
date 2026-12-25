@@ -3,6 +3,8 @@ import type { PostRoutes } from '../types/api'
 interface RuntimeConnection {
   baseUrl: string
   token: string
+  pickSaveBundleFile(defaultName?: string): Promise<string | null>
+  pickOpenBundleFile(): Promise<string | null>
 }
 
 type RevealTarget = PostRoutes['system/reveal'][0]
@@ -17,8 +19,17 @@ export type Runtime = RuntimeConnection & (
     }
 )
 
-type Invoke = <T>(command: string, args?: RevealTarget) => Promise<T>
+type InvokeArgs = RevealTarget | { defaultName?: string }
+type Invoke = <T>(command: string, args?: InvokeArgs) => Promise<T>
 interface ServerInfo { port: number; token: string }
+
+export function browserRuntime(baseUrl: string, token: string): Runtime {
+  return {
+    mode: 'browser', baseUrl, token,
+    async pickSaveBundleFile() { return null },
+    async pickOpenBundleFile() { return null },
+  }
+}
 
 export async function resolveRuntime(
   host = globalThis as typeof globalThis & {
@@ -28,7 +39,7 @@ export async function resolveRuntime(
 ): Promise<Runtime> {
   const bridge = host.__TAURI__?.core ?? host.__TAURI_INTERNALS__
   if (bridge) {
-    const invoke = async <T>(command: string, ...args: [] | [RevealTarget]): Promise<T> => {
+    const invoke = async <T>(command: string, ...args: [] | [InvokeArgs]): Promise<T> => {
       try {
         return await bridge.invoke<T>(command, ...args)
       } catch (error) {
@@ -41,6 +52,8 @@ export async function resolveRuntime(
     }
     return {
       mode: 'tauri', baseUrl: `http://127.0.0.1:${port}`, token,
+      pickSaveBundleFile: defaultName => invoke('pick_save_bundle_file', { defaultName }),
+      pickOpenBundleFile: () => invoke('pick_open_bundle_file'),
       native: {
         async pickFolder() { return { path: await invoke<string | null>('pick_folder') } },
         async revealInFinder({ docId, rootId, folderPath }) {
@@ -57,5 +70,5 @@ export async function resolveRuntime(
     host.history.replaceState(host.history.state, '', host.location.pathname + host.location.hash)
   }
   if (!token || token === '__TOKEN__') throw new Error('请使用启动时提供的一次性链接。链接已使用时，请重启 Folio 服务获取新链接。')
-  return { mode: 'browser', baseUrl: '', token }
+  return browserRuntime('', token)
 }

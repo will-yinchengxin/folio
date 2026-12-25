@@ -29,6 +29,7 @@ export function CommandPalette({ close, newTarget }: { close: () => void; newTar
   const tags = useWorkbench(state => state.tags)
   const types = useWorkbench(state => state.docTypes)
   const search = useWorkbench(state => state.search)
+  const ready = useWorkbench(state => state.ready)
   const zenMode = useWorkbench(state => state.zenMode)
   const tab = useWorkbench(state => state.tabs.find(item => item.id === state.activeDocId))
   const [input, setInput] = useState('')
@@ -72,6 +73,8 @@ export function CommandPalette({ close, newTarget }: { close: () => void; newTar
   const actions = [
     { label: '新建文档', alias: 'new create', enabled: !!newTarget, run: () => { if (newTarget) state.setModal({ type: 'create', target: newTarget }) } },
     { label: '挂载目录', alias: 'mount folder', enabled: true, run: () => state.setModal({ type: 'mount' }) },
+    { label: '打包导出工作区 / 目录…', alias: 'bundle package zip export', enabled: ready, run: () => state.setModal({ type: 'bundle-export' }) },
+    { label: '导入 Folio 分享包…', alias: 'bundle package zip import', enabled: ready, run: () => state.setModal({ type: 'bundle-import' }) },
     { label: '保存文档', alias: 'save', key: '⌘S', enabled: !!tab?.dirty && !activeDoc?.readOnly, run: () => { if (tab) void state.save(tab.id) } },
     { label: '导出 HTML', alias: 'export html', enabled: !!activeDoc, run: () => {
       if (tab && activeDoc) void downloadHtml(activeDoc.name ?? 'Folio', tab.text, activeDoc.kind, path => state.readImage(tab.id, path), activeDoc.ext)

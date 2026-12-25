@@ -4,7 +4,7 @@ import { TabPopup, type TabPopupAnchor } from './TabPopup'
 import { filterTree, matchesName, visibleRows, type Node, type TreeRow } from './fileTreeModel'
 import type { CSSProperties, DragEvent as ReactDragEvent, MouseEvent as ReactMouseEvent, KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { errorMessage, parentPath, useWorkbench, useWorkbenchStore } from '../store/workbenchStore'
-import type { FileNode, FolderLocation, RootNode } from '../types/api'
+import type { BundleExportItem, FileNode, FolderLocation, RootNode } from '../types/api'
 import type { ModalState, TreeTarget } from '../types/ui'
 
 type TreeFilter = 'all' | 'stars' | 'recent'
@@ -40,7 +40,12 @@ export function folderOptions(tree: RootNode[], rootId: string, exclude = '') {
   return result
 }
 
-interface Menu extends TabPopupAnchor { target: TreeTarget; writable: boolean }
+function bundleSelection(node: Node): BundleExportItem {
+  return node.type === 'root' ? { kind: 'root', rootId: node.rootId } :
+    { kind: node.type, rootId: node.rootId, relPath: node.relPath }
+}
+
+interface Menu extends TabPopupAnchor { target: TreeTarget; selection: BundleExportItem; writable: boolean }
 export function FileTree() {
   const tree = useWorkbench(state => state.tree)
   const active = useWorkbench(state => state.activeDocId)
@@ -125,7 +130,7 @@ export function FileTree() {
       else if (row.parent >= 0) focus(row.parent)
     } else if (key === 'Enter') activate(row)
     else if (key === 'ContextMenu' || (shiftKey && key === 'F10')) {
-      setMenu({ target, trigger: event.currentTarget, writable: row.writable })
+      setMenu({ target, selection: bundleSelection(row.node), trigger: event.currentTarget, writable: row.writable })
     } else if (key === 'F2' || key === 'Delete' || (key === 'Backspace' && (ctrlKey || metaKey))) {
       if (row.writable && !target.root) actions.setModal({ type: key === 'F2' ? 'rename' : 'delete', target })
     } else return
@@ -140,7 +145,7 @@ export function FileTree() {
     event.preventDefault()
     event.stopPropagation()
     const trigger = context ? event.currentTarget.querySelector<HTMLElement>('.tree-main')! : event.currentTarget
-    setMenu({ target: targetFor(row.node), writable: row.writable, trigger,
+    setMenu({ target: targetFor(row.node), selection: bundleSelection(row.node), writable: row.writable, trigger,
       point: context ? { x: event.clientX, y: event.clientY } : undefined })
   }
   function canDrop(target: TreeTarget) {
@@ -255,13 +260,17 @@ export function FileTree() {
             .catch(error => actions.notify(errorMessage(error)))
         }}>{menuRoot.readOnly ? '切换为可写' : '切换为只读'}</button>}
       </>}
+      {menuRoot.exists && <button type="button" onClick={() => {
+        closeMenu()
+        actions.setModal({ type: 'bundle-export', selection: menu.selection })
+      }}>打包导出…</button>}
       {revealInFinder && menuRoot?.exists && <button type="button" onClick={() => {
         void actions.reveal(menu.target).catch(error => actions.notify(errorMessage(error))); closeMenu()
       }}>在 Finder 中显示</button>}
       {writable && !menu.target.root && <button type="button" className="danger-text" onClick={() => modal('delete', menu.target)}>
         {menu.target.docId ? '移入回收站' : '删除文件夹'}</button>}
       {menu.target.root && !menuRoot?.builtin && <button type="button" onClick={() => modal('unmount', menu.target)}>移除挂载</button>}
-      {!writable && !menu.target.docId && !menu.target.root && !(revealInFinder && menuRoot.exists) && <span className="menu-empty">{menuRoot.exists ? '只读挂载' : '目录离线'}</span>}
+      {!menuRoot.exists && !menu.target.docId && !menu.target.root && <span className="menu-empty">目录离线</span>}
     </TabPopup>}
   </>
 }

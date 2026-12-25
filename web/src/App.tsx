@@ -6,6 +6,8 @@ import { CommandPalette } from './components/CommandPalette'
 import { ConfirmDialogs, Toast } from './components/ConfirmDialogs'
 import { PreferencesDialog } from './components/PreferencesDialog'
 import { ShortcutsModal } from './components/ShortcutsModal'
+import { ExportBundleModal } from './features/bundle/ExportBundleModal'
+import { ImportBundleModal } from './features/bundle/ImportBundleModal'
 import { ConflictModal } from './features/diff/ConflictModal'
 import { HistoryModal } from './features/diff/HistoryModal'
 import { InspectorPanel } from './components/InspectorPanel'
@@ -138,12 +140,15 @@ export function App() {
     <SignatureWatermark />
     {modal?.type === 'palette' && <CommandPalette close={close} newTarget={newTarget} />}
     {modal?.type === 'mount' && <MountDialog close={close} />}
+    {modal?.type === 'bundle-export' && <ExportBundleModal selection={modal.selection} close={close} />}
+    {modal?.type === 'bundle-import' && <ImportBundleModal close={close} />}
     {modal?.type === 'disk-version' && <ConflictModal key={modal.docId} docId={modal.docId} close={close} />}
     {modal?.type === 'history' && <HistoryModal key={modal.docId} docId={modal.docId} close={close} />}
     {modal?.type === 'prefs' && <PreferencesDialog close={close} />}
     {modal?.type === 'shortcuts' && <ShortcutsModal close={close} />}
     {modal && modal.type !== 'palette' && modal.type !== 'mount' && modal.type !== 'prefs' && modal.type !== 'disk-version' &&
-      modal.type !== 'history' && modal.type !== 'shortcuts' && <ConfirmDialogs key={modal.type} modal={modal} close={close} />}
+      modal.type !== 'history' && modal.type !== 'shortcuts' && modal.type !== 'bundle-export' && modal.type !== 'bundle-import' &&
+      <ConfirmDialogs key={modal.type} modal={modal} close={close} />}
     <Toast />
   </div>
 }

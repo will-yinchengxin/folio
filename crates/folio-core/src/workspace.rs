@@ -334,7 +334,16 @@ impl WorkspaceConfig {
         name: Option<String>,
         read_only: bool,
     ) -> Result<Root> {
-        let path = security::mount(path)?;
+        self.add_planned(base, security::mount(path)?, name, read_only)
+    }
+    // Bundle preflight validates mount policy before creating a missing directory.
+    pub(crate) fn add_planned(
+        &mut self,
+        base: &Path,
+        path: PathBuf,
+        name: Option<String>,
+        read_only: bool,
+    ) -> Result<Root> {
         let id = format!(
             "root_{}",
             &fileio::digest(path.as_os_str().as_encoded_bytes())[..8]

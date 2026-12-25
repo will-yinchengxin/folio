@@ -148,6 +148,57 @@ async fn pick_folder(window: WebviewWindow) -> Result<Option<String>, String> {
 }
 
 #[tauri::command]
+async fn pick_save_bundle_file(
+    window: tauri::Window,
+    default_name: Option<String>,
+) -> Result<Option<String>, String> {
+    let name = default_name
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| "folio-export.folio.zip".into());
+    bundle_dialog(window, Some(name)).await
+}
+
+#[tauri::command]
+async fn pick_open_bundle_file(window: tauri::Window) -> Result<Option<String>, String> {
+    bundle_dialog(window, None).await
+}
+
+async fn bundle_dialog(
+    window: tauri::Window,
+    save_as: Option<String>,
+) -> Result<Option<String>, String> {
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let parent = window.clone();
+    window
+        .run_on_main_thread(move || {
+            let dialog = parent
+                .dialog()
+                .file()
+                .set_parent(&parent)
+                .add_filter("Folio 分享包", &["zip"]);
+            let done = move |file| {
+                let _ = send.send(file);
+            };
+            match save_as {
+                Some(name) => dialog.set_file_name(name).save_file(done),
+                None => dialog.pick_file(done),
+            }
+        })
+        .map_err(|e| format!("无法打开文件选择器：{e}"))?;
+    receive
+        .await
+        .map_err(|_| "无法打开文件选择器".to_string())?
+        .map(|file| {
+            file.into_path()
+                .map_err(|e| e.to_string())?
+                .into_os_string()
+                .into_string()
+                .map_err(|_| "文件路径无法以 UTF-8 表示".to_string())
+        })
+        .transpose()
+}
+
+#[tauri::command]
 async fn reveal_in_finder(
     server: State<'_, DesktopServer>,
     doc_id: Option<String>,
@@ -217,6 +268,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_server_info,
             pick_folder,
+            pick_save_bundle_file,
+            pick_open_bundle_file,
             reveal_in_finder
         ])
         .setup(|app| {

@@ -1,9 +1,9 @@
 import { describe, expect, it, vi } from 'vitest'
 import { ApiError, createClient } from '../api/client'
 import { parseWorkspaceEvent, subscribeWorkspace } from '../api/events'
-import { resolveRuntime } from '../api/runtime'
+import { browserRuntime, resolveRuntime } from '../api/runtime'
 
-const runtime = { mode: 'browser', baseUrl: '', token: 'secret & + 汉字' } as const
+const runtime = browserRuntime('', 'secret & + 汉字')
 
 describe('Rust transport', () => {
   it('sends JSON POST with the token only in its auth header', async () => {
@@ -76,6 +76,7 @@ describe('Rust transport', () => {
     const host = Object.create(globalThis, { __TAURI_INTERNALS__: { value: { invoke } } })
     await expect(resolveRuntime(host)).resolves.toEqual({
       mode: 'tauri', baseUrl: 'http://127.0.0.1:19000', token: 'desktop',
+      pickSaveBundleFile: expect.any(Function), pickOpenBundleFile: expect.any(Function),
       native: { pickFolder: expect.any(Function), revealInFinder: expect.any(Function) },
     })
     expect(invoke).toHaveBeenCalledWith('get_server_info')
@@ -115,6 +116,41 @@ describe('Rust transport', () => {
     const headers = { 'Content-Type': 'application/json', 'X-Workspace-Token': runtime.token }
     expect(fetcher).toHaveBeenNthCalledWith(1, '/api/v1/dialog/pick-folder', expect.objectContaining({ method: 'POST', headers, body: '{}' }))
     expect(fetcher).toHaveBeenNthCalledWith(2, '/api/v1/system/reveal', expect.objectContaining({ method: 'POST', headers, body: JSON.stringify(target) }))
+  })
+
+  it('opens native bundle dialogs through IPC and returns null on browsers', async () => {
+    const invoke = vi.fn()
+      .mockResolvedValueOnce({ port: 19000, token: 'desktop' })
+      .mockResolvedValueOnce('/tmp/笔记.folio.zip')
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce('/tmp/分享.folio.zip')
+    const host = Object.create(globalThis, { __TAURI_INTERNALS__: { value: { invoke } } })
+    const desktop = await resolveRuntime(host)
+    await expect(desktop.pickSaveBundleFile('笔记.folio.zip')).resolves.toBe('/tmp/笔记.folio.zip')
+    await expect(desktop.pickSaveBundleFile()).resolves.toBeNull()
+    await expect(desktop.pickOpenBundleFile()).resolves.toBe('/tmp/分享.folio.zip')
+    expect(invoke.mock.calls.slice(1)).toEqual([
+      ['pick_save_bundle_file', { defaultName: '笔记.folio.zip' }],
+      ['pick_save_bundle_file', { defaultName: undefined }],
+      ['pick_open_bundle_file'],
+    ])
+    await expect(runtime.pickSaveBundleFile()).resolves.toBeNull()
+    await expect(runtime.pickOpenBundleFile()).resolves.toBeNull()
+  })
+
+  it('falls back to the plain bundle filename and preserves binary endpoint errors', async () => {
+    const fetcher = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response('zip', {
+        headers: { 'Content-Type': 'application/zip', 'Content-Disposition': 'attachment; filename="plain.folio.zip"; filename*=UTF-8\'\'%ZZ' },
+      }))
+      .mockResolvedValueOnce(Response.json({ error: '分享包超过 512 MiB', code: 'VALIDATION_ERROR' }, { status: 413 }))
+    const api = createClient(runtime, fetcher)
+    const payload = { items: [{ rootId: 'default', kind: 'root' as const }], includeAttachments: false }
+    await expect(api.downloadBundle(payload)).resolves.toMatchObject({ fileName: 'plain.folio.zip', blob: { size: 3, type: 'application/zip' } })
+    expect(fetcher).toHaveBeenNthCalledWith(1, '/api/v1/bundle/export-download', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Workspace-Token': runtime.token }, body: JSON.stringify(payload),
+    })
+    await expect(api.uploadBundle(new File(['zip'], '笔记.folio.zip'))).rejects.toMatchObject({ status: 413, message: '分享包超过 512 MiB' })
   })
 
   it('receives named SSE events and backs off after a failure', () => {

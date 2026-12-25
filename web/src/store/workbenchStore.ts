@@ -164,6 +164,7 @@ export interface Workbench {
   discardDraft(draft: Draft): Promise<void>
   toggleStar(id: string): void
   search(query: SearchQuery, signal?: AbortSignal): Promise<SearchResult>
+  refreshWorkspace(): Promise<void>
   refreshTrash(): Promise<void>
   refreshAssets(): Promise<void>
   trashAssets(ids: string[], force?: boolean): Promise<void>
@@ -200,6 +201,8 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
       return {
         ...api,
         async post(route, body, signal) { requireReady(); return api.post(route, body, signal) },
+        async downloadBundle(payload) { requireReady(); return api.downloadBundle(payload) },
+        async uploadBundle(file) { requireReady(); return api.uploadBundle(file) },
         async uploadAsset(...args) { requireReady(); return api.uploadAsset(...args) },
         async updateRoot(body) { requireReady(); return api.updateRoot(body) },
       }
@@ -559,7 +562,7 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
       refreshTimer = setTimeout(() => { void refreshWorkspace() }, 110)
     }
     async function refreshWorkspace() {
-      if (get().changingTree) return
+      if (disposed || !get().ready || get().changingTree) return
       const revision = ++workspaceRevision
       try {
         const [result, tags, trash] = await Promise.all([
@@ -612,6 +615,7 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
     }
 
     return {
+      refreshWorkspace,
       api: workspaceApi(bootstrapEpoch), visibleLine: 1, cursorByDocId: {}, draftWarning: null, draftConflicts: [], draftRevision: 0,
       retryDrafts() { if (get().ready) flushDrafts() },
       keepDraft(id) {

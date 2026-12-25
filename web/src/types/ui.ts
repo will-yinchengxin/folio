@@ -1,5 +1,5 @@
 import type { Draft } from '../store/drafts'
-import type { AssetItem, DocumentResult, Fields, FolderLocation, TrashItem } from './api'
+import type { AssetItem, BundleExportItem, DocumentResult, Fields, FolderLocation, TrashItem } from './api'
 
 export type RailView = 'files' | 'tags' | 'assets' | 'trash'
 export type InspectorTab = 'outline' | 'backlinks' | 'info'
@@ -49,6 +49,8 @@ export interface Preferences {
 }
 export type ModalState =
   | { type: 'mount' }
+  | { type: 'bundle-export'; selection?: BundleExportItem }
+  | { type: 'bundle-import' }
   | { type: 'prefs' }
   | { type: 'palette' }
   | { type: 'shortcuts' }

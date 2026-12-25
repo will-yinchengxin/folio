@@ -578,3 +578,170 @@ async fn sse_external_write_and_delete() {
     );
     s.stop().await;
 }
+
+#[tokio::test]
+async fn bundle_browser_roundtrip_and_authentication() {
+    let src = Server::new().await;
+    let dst = Server::new().await;
+    for route in [
+        "export",
+        "export-download",
+        "upload",
+        "inspect",
+        "plan",
+        "import",
+    ] {
+        checked(
+            src.client
+                .post(src.url(&format!("bundle/{route}")))
+                .send()
+                .await
+                .unwrap(),
+            401,
+        )
+        .await;
+    }
+    src.post(
+        "doc/create",
+        json!({"rootId":"default","name":"分享.md","content":"Hello [[分享]]"}),
+    )
+    .await;
+    let items = json!([{"rootId":"default","kind":"file","relPath":"分享.md"}]);
+    let temp = TempDir::new().unwrap();
+    let local = temp.path().join("local.folio.zip");
+    let export = src
+        .post("bundle/export", json!({"items":items,"outputPath":local}))
+        .await;
+    assert_eq!(export["archiveBytes"], local.metadata().unwrap().len());
+    let from_path = src
+        .post(
+            "bundle/inspect",
+            json!({"source":{"kind":"path","path":local}}),
+        )
+        .await;
+    assert_eq!(from_path["defaultPlan"]["hasConflicts"], true);
+    let mut overwrite = json!({
+        "source":{"kind":"path","path":local},
+        "conflictPolicy":"overwrite",
+        "targets":[{"entryId":"entry-0","mode":"original"}]
+    });
+    let preview = src.post("bundle/plan", overwrite.clone()).await;
+    assert_eq!(preview["canImport"], true);
+    let target = src.dir.path().join("notes/分享.md");
+    fs::write(&target, "Other [[分享]]").unwrap();
+    overwrite["planDigest"] = preview["planDigest"].clone();
+    overwrite["createMissingDirs"] = json!(true);
+    let stale = src.send("bundle/import", overwrite, 409).await;
+    assert_eq!(stale["error"], "导入计划已变化，请重新检查并确认");
+    assert_eq!(fs::read_to_string(&target).unwrap(), "Other [[分享]]");
+    fs::write(target, "Hello [[分享]]").unwrap();
+    fs::remove_file(local).unwrap();
+
+    let download = src
+        .request("bundle/export-download")
+        .json(&json!({"items":items,"fileName":"资料.folio.zip"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(download.status(), 200);
+    assert_eq!(download.headers()["content-type"], "application/zip");
+    let header = download.headers()["content-disposition"].to_str().unwrap();
+    assert!(header.contains("attachment; filename=\"folio-export.folio.zip\""));
+    assert!(header.contains("filename*=UTF-8''%E8%B5%84%E6%96%99"));
+    let raw = download.bytes().await.unwrap();
+    assert!(raw.starts_with(b"PK"));
+    let upload = checked(
+        dst.request("bundle/upload")
+            .header("X-File-Name", "../demo.folio.zip")
+            .body(raw.clone())
+            .send()
+            .await
+            .unwrap(),
+        200,
+    )
+    .await;
+    assert_eq!(upload["fileName"], "demo.folio.zip");
+    assert_eq!(upload["sizeBytes"], raw.len());
+    let source = json!({"kind":"staged","stagedId":upload["stagedId"]});
+    let stage_path = |id: &str| {
+        std::env::temp_dir()
+            .join("folio-bundle-staging")
+            .join(format!("{id}.folio.zip"))
+    };
+    let make_stale = |path: &std::path::Path| {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(7201))
+            .unwrap()
+    };
+    for at_startup in [false, true] {
+        let old = checked(
+            dst.request("bundle/upload")
+                .body(raw.clone())
+                .send()
+                .await
+                .unwrap(),
+            200,
+        )
+        .await;
+        let expired = stage_path(old["stagedId"].as_str().unwrap());
+        make_stale(&expired);
+        if at_startup {
+            Server::new().await.stop().await;
+        } else {
+            let fresh = checked(
+                dst.request("bundle/upload")
+                    .body(raw.clone())
+                    .send()
+                    .await
+                    .unwrap(),
+                200,
+            )
+            .await;
+            fs::remove_file(stage_path(fresh["stagedId"].as_str().unwrap())).unwrap();
+        }
+        assert!(!expired.exists());
+        assert!(stage_path(upload["stagedId"].as_str().unwrap()).exists());
+    }
+    for id in ["../evil", "/tmp/foo", "a\\b", "a%2fb", ""] {
+        dst.send(
+            "bundle/inspect",
+            json!({"source":{"kind":"staged","stagedId":id}}),
+            400,
+        )
+        .await;
+    }
+    let inspect = dst.post("bundle/inspect", json!({"source":source})).await;
+    assert_eq!(inspect["manifest"]["format"], "folio-bundle");
+    assert_eq!(inspect["manifest"]["schemaVersion"], 1);
+    assert_eq!(inspect["defaultPlan"]["canImport"], true);
+    let mut request = json!({"source":source,"conflictPolicy":"skip","targets":[{"entryId":"entry-0","mode":"existingRoot","existingRootId":"default","subPath":"导入"}]});
+    let plan = dst.post("bundle/plan", request.clone()).await;
+    assert_eq!(plan["items"][0]["needsCreateDir"], true);
+    assert_eq!(plan["missingDirectories"].as_array().unwrap().len(), 1);
+    assert_eq!(plan["planDigest"].as_str().unwrap().len(), 64);
+    request["createMissingDirs"] = json!(false);
+    dst.send("bundle/import", request.clone(), 400).await;
+    request["planDigest"] = json!("stale");
+    let stale = dst.send("bundle/import", request.clone(), 409).await;
+    assert_eq!(stale["error"], "导入计划已变化，请重新检查并确认");
+    request["planDigest"] = plan["planDigest"].clone();
+    let failure = dst.send("bundle/import", request.clone(), 400).await;
+    assert!(failure["error"].as_str().unwrap().contains("导入"));
+    assert!(!dst.dir.path().join("notes/导入").exists());
+    request["createMissingDirs"] = json!(true);
+    let done = dst.post("bundle/import", request).await;
+    assert_eq!(done["firstImportedDocId"], "default:导入/分享.md");
+    assert_eq!(done["importedFiles"], 1);
+    assert_eq!(
+        dst.post("doc/read", json!({"docId":done["firstImportedDocId"]}))
+            .await["doc"]["text"],
+        "Hello [[分享]]"
+    );
+    dst.send("bundle/inspect", json!({"source":source}), 404)
+        .await;
+    src.stop().await;
+    dst.stop().await;
+}

@@ -1,4 +1,4 @@
-import { FilePlus2, FolderPlus, PanelLeftClose, Search } from 'lucide-react'
+import { FilePlus2, FolderPlus, PackageMinus, PackagePlus, PanelLeftClose, Search } from 'lucide-react'
 import { useWorkbench } from '../store/workbenchStore'
 import type { TreeTarget } from '../types/ui'
 import { AssetsPanel } from './AssetsPanel'
@@ -17,6 +17,7 @@ export function Sidebar({ newTarget, compact }: { newTarget: TreeTarget | null; 
   const closed = useWorkbench(state => state.prefs.sidebarClosed)
   const setPrefs = useWorkbench(state => state.setPrefs)
   const setModal = useWorkbench(state => state.setModal)
+  const ready = useWorkbench(state => state.ready)
   if (closed && (!compact || compactPanel !== 'sidebar')) return null
   return <aside className="sidebar panel" hidden={compact && compactPanel !== 'sidebar'} inert={zenMode} aria-hidden={zenMode || undefined} aria-label={titles[rail]}>
     <div className="panel-heading">
@@ -26,6 +27,10 @@ export function Sidebar({ newTarget, compact }: { newTarget: TreeTarget | null; 
           <button className="icon-button" type="button" title="新建文档" aria-label="新建文档" disabled={!newTarget}
             onClick={() => { if (newTarget) setModal({ type: 'create', target: newTarget }) }}><FilePlus2 /></button>
           <button className="icon-button" type="button" title="挂载目录" aria-label="挂载目录" onClick={() => setModal({ type: 'mount' })}><FolderPlus /></button>
+          <button className="icon-button" type="button" title="打包导出" aria-label="打包导出" disabled={!ready}
+            onClick={() => setModal({ type: 'bundle-export' })}><PackageMinus /></button>
+          <button className="icon-button" type="button" title="导入分享包" aria-label="导入分享包" disabled={!ready}
+            onClick={() => setModal({ type: 'bundle-import' })}><PackagePlus /></button>
         </>}
         <button className="icon-button" type="button" data-drawer-close title="隐藏侧栏 · ⌘B" aria-label="隐藏侧栏" onClick={() => togglePanel('sidebar')}><PanelLeftClose /></button>
       </div>

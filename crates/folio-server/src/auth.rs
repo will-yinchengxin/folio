@@ -93,7 +93,7 @@ pub async fn guard(State(s): State<AppState>, req: Request, next: Next) -> ApiRe
         );
         h.insert(
             ACCESS_CONTROL_ALLOW_HEADERS,
-            HeaderValue::from_static("Content-Type, X-Workspace-Token"),
+            HeaderValue::from_static("Content-Type, X-Workspace-Token, X-File-Name"),
         );
     }
     Ok(response)

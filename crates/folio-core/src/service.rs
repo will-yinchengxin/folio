@@ -1,6 +1,9 @@
 use crate::{
     FolioError as Error, Result, WorkspaceConfig, WorkspaceEvent, WorkspacePaths,
     assets::{self, AssetReferences, AssetStore},
+    bundle::{
+        self, Bundle, BundleEntryTargetRequest, BundleExportRequest, BundleSource, ConflictPolicy,
+    },
     fileio,
     history::{self, SnapshotStore},
     indexer::{Search, WorkspaceIndex, collect_strict_asset_references},
@@ -18,6 +21,22 @@ use tokio::sync::broadcast;
 #[derive(Deserialize, Debug)]
 #[serde(rename_all_fields = "camelCase", deny_unknown_fields)]
 pub enum Command {
+    BundleExport(BundleExportRequest),
+    BundleInspect {
+        source: BundleSource,
+    },
+    BundlePlan {
+        source: BundleSource,
+        conflict_policy: ConflictPolicy,
+        targets: Vec<BundleEntryTargetRequest>,
+    },
+    BundleImport {
+        plan_digest: String,
+        source: BundleSource,
+        conflict_policy: ConflictPolicy,
+        create_missing_dirs: bool,
+        targets: Vec<BundleEntryTargetRequest>,
+    },
     Bootstrap {},
     Tree {},
     AddRoot {
@@ -246,6 +265,7 @@ impl FolioService {
         storage::image(&state.cfg, id, path)
     }
     pub fn asset(&self, asset_id: &str, trashed: bool) -> Result<(&'static str, Vec<u8>)> {
+        let _state = self.shared.state.read();
         self.assets.read(asset_id, trashed)
     }
     pub fn reveal_path(
@@ -281,6 +301,34 @@ impl FolioService {
         let cfg = &s.cfg;
         let idx = &s.index;
         match cmd {
+            BundleExport(request) => Ok(json!(bundle::export(
+                cfg,
+                &self.paths,
+                &self.assets,
+                &bundle::home()?,
+                request
+            )?)),
+            BundleInspect { source } => {
+                let home = bundle::home()?;
+                let bundle = Bundle::open(source, &home)?;
+                let plan = bundle
+                    .plan(cfg, &self.paths, &home, ConflictPolicy::Skip, &[])?
+                    .plan;
+                Ok(json!({"manifest":bundle.manifest.summary(),"defaultPlan":plan}))
+            }
+            BundlePlan {
+                source,
+                conflict_policy,
+                targets,
+            } => {
+                let home = bundle::home()?;
+                let bundle = Bundle::open(source, &home)?;
+                Ok(json!(
+                    bundle
+                        .plan(cfg, &self.paths, &home, conflict_policy, &targets)?
+                        .plan
+                ))
+            }
             Bootstrap {} => {
                 let (roots, tree) = idx.tree(&cfg.roots);
                 let mut workspace = json!(cfg);
@@ -395,6 +443,44 @@ impl FolioService {
         let mut state = self.shared.state.write();
         let s = &mut *state;
         match cmd {
+            BundleImport {
+                plan_digest,
+                source,
+                conflict_policy,
+                targets,
+                create_missing_dirs,
+            } => {
+                let home = bundle::home()?;
+                let bundle = Bundle::open(source, &home)?;
+                if targets.len() != bundle.manifest.entries.len() {
+                    return Err(Error::invalid("导入目标必须显式覆盖全部项目"));
+                }
+                let preflight =
+                    bundle.plan(&s.cfg, &self.paths, &home, conflict_policy, &targets)?;
+                if preflight.plan.plan_digest != plan_digest {
+                    return Err(Error::conflict("导入计划已变化，请重新检查并确认"));
+                }
+                let outcome = bundle.import(
+                    s.cfg.clone(),
+                    &self.paths,
+                    &self.assets,
+                    &self.history,
+                    preflight,
+                    create_missing_dirs,
+                );
+                if let Ok((cfg, _)) = &outcome {
+                    s.cfg = cfg.clone();
+                }
+                self.assets.invalidate();
+                for root in &s.cfg.roots {
+                    for event in s.index.refresh(root, "") {
+                        let _ = self.shared.events.send(event);
+                    }
+                }
+                self.monitor.sync();
+                let _ = self.shared.events.send(WorkspaceEvent::tree(None));
+                Ok(json!(outcome?.1))
+            }
             AddRoot {
                 path,
                 name,

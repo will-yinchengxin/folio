@@ -1,21 +1,34 @@
 use crate::{ApiError, ApiResult, AppState, auth};
 use axum::{
     Json, Router,
+    body::Body,
     extract::{DefaultBodyLimit, OriginalUri, State, rejection::JsonRejection},
     http::{
-        Method, Uri,
-        header::{CACHE_CONTROL, CONTENT_TYPE},
+        HeaderMap, Method, Uri,
+        header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE},
     },
     middleware,
     response::{Html, IntoResponse, Response, Sse, sse::Event},
     routing::{get, post},
 };
-use folio_core::{Command, FolioError as Error, Result, WorkspaceEvent, fileio, security};
+use folio_core::{
+    BundleExportItem, BundleExportRequest, BundleSource, Command, FolioError as Error, Result,
+    WorkspaceEvent, fileio, security,
+};
+use http_body_util::BodyExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{convert::Infallible, env, time::Duration};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub(super) fn router(s: AppState) -> Router {
+    if let Err(e) = staging_dir().and_then(|dir| clean_staging(&dir)) {
+        eprintln!("暂存包清理失败：{e}");
+    }
     const MIB: usize = 1024 * 1024;
     // Six bytes per escaped control character, plus room for the JSON envelope.
     let document = post(command).layer(DefaultBodyLimit::max(97 * MIB));
@@ -32,6 +45,11 @@ pub(super) fn router(s: AppState) -> Router {
         .route("/api/v1/doc/create", document.clone())
         .route("/api/v1/doc/diff", document)
         .route("/api/v1/assets/upload", upload)
+        .route("/api/v1/bundle/export-download", post(download_bundle))
+        .route(
+            "/api/v1/bundle/upload",
+            post(upload_bundle).layer(DefaultBodyLimit::max(UPLOAD_LIMIT)),
+        )
         .route(
             "/api/v1/{*action}",
             post(command).layer(DefaultBodyLimit::max(2 * MIB)),
@@ -109,6 +127,10 @@ async fn command(
         return Err(Error::too_large("文档正文超过 16 MiB").into());
     }
     let variant = match action {
+        "bundle/export" => "BundleExport",
+        "bundle/inspect" => "BundleInspect",
+        "bundle/plan" => "BundlePlan",
+        "bundle/import" => "BundleImport",
         "bootstrap" => "Bootstrap",
         "tree" => "Tree",
         "roots/add" => "AddRoot",
@@ -186,11 +208,21 @@ async fn command(
         }
         _ => return Err(Error::missing("接口不存在").into()),
     };
-    let cmd: Command = serde_json::from_value(Value::Object(
+    let mut cmd: Command = serde_json::from_value(Value::Object(
         [(variant.to_owned(), body)].into_iter().collect(),
     ))
     .map_err(Error::from)?;
-    let mut result = blocking(move || s.service.execute(cmd)).await?;
+    let mut result = blocking(move || {
+        let cleanup = resolve_staged(&mut cmd)?;
+        let result = s.service.execute(cmd)?;
+        if let Some(path) = cleanup
+            && let Err(e) = fs::remove_file(path)
+        {
+            eprintln!("清理已导入的暂存包失败：{e}");
+        }
+        Ok(result)
+    })
+    .await?;
     if variant == "Bootstrap" {
         result["capabilities"] =
             json!({"nativePicker":native(),"revealInFinder":cfg!(target_os="macos")&&native()})
@@ -328,5 +360,254 @@ async fn static_file(State(s): State<AppState>, method: Method, uri: Uri) -> Api
     match result {
         Err(e) if index && e.0.status() == 404 => Ok(hint()),
         other => other,
+    }
+}
+
+const UPLOAD_LIMIT: usize = 512 * 1024 * 1024;
+const STAGING_TTL: Duration = Duration::from_secs(2 * 60 * 60);
+const DEFAULT_NAME: &str = "folio-export.folio.zip";
+
+fn staging_dir() -> Result<PathBuf> {
+    let dir = env::temp_dir().canonicalize()?.join("folio-bundle-staging");
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    if let Err(e) = builder.create(&dir)
+        && e.kind() != std::io::ErrorKind::AlreadyExists
+    {
+        return Err(e.into());
+    }
+    if !security::online(&dir) {
+        return Err(Error::forbidden("暂存目录不安全"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if dir.metadata()?.mode() & 0o077 != 0 {
+            return Err(Error::forbidden("暂存目录权限不安全"));
+        }
+    }
+    Ok(dir)
+}
+
+fn valid_id(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn expired(path: &Path) -> Result<bool> {
+    Ok(path
+        .symlink_metadata()?
+        .modified()?
+        .elapsed()
+        .unwrap_or_default()
+        > STAGING_TTL)
+}
+
+fn clean_staging(dir: &Path) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_file()
+            && entry
+                .file_name()
+                .to_str()
+                .and_then(|n| n.strip_suffix(".folio.zip"))
+                .is_some_and(valid_id)
+            && expired(&entry.path()).unwrap_or(false)
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+    Ok(())
+}
+
+fn resolve_staged(cmd: &mut Command) -> Result<Option<PathBuf>> {
+    let importing = matches!(cmd, Command::BundleImport { .. });
+    let source = match cmd {
+        Command::BundleInspect { source }
+        | Command::BundlePlan { source, .. }
+        | Command::BundleImport { source, .. } => source,
+        _ => return Ok(None),
+    };
+    let BundleSource::Staged { staged_id } = source else {
+        return Ok(None);
+    };
+    if !valid_id(staged_id) {
+        return Err(Error::invalid("无效的 stagedId"));
+    }
+    let path = staging_dir()?.join(format!("{staged_id}.folio.zip"));
+    if path.is_symlink() {
+        return Err(Error::invalid("暂存路径无效"));
+    }
+    if expired(&path)? {
+        let _ = fs::remove_file(&path);
+        return Err(Error::missing("暂存包已过期或无效"));
+    }
+    *source = BundleSource::Path {
+        path: path.to_string_lossy().into_owned(),
+    };
+    Ok(importing.then_some(path))
+}
+
+fn bundle_name(name: Option<&str>) -> String {
+    let name = name
+        .and_then(|n| n.rsplit(['/', '\\']).next())
+        .unwrap_or_default();
+    let mut safe: String = name
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '"' | ':' | ';'))
+        .take(120)
+        .collect();
+    if safe.trim().is_empty() || safe.starts_with('.') {
+        return DEFAULT_NAME.into();
+    }
+    if !safe.to_ascii_lowercase().ends_with(".zip") {
+        safe.push_str(".folio.zip");
+    }
+    safe
+}
+
+async fn upload_bundle(headers: HeaderMap, mut body: Body) -> ApiResult<Json<Value>> {
+    if headers
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
+        .is_some_and(|n| n > UPLOAD_LIMIT as u64)
+    {
+        return Err(Error::too_large("分享包超过 512 MiB").into());
+    }
+    let file_name = bundle_name(
+        headers
+            .get("x-file-name")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|n| percent_encoding::percent_decode_str(n).decode_utf8().ok())
+            .as_deref(),
+    );
+    let id = crate::secret();
+    let (tmp, dir) = blocking(|| {
+        let dir = staging_dir()?;
+        clean_staging(&dir)?;
+        Ok((tempfile::NamedTempFile::new_in(&dir)?, dir))
+    })
+    .await?;
+    let (file, temp_path) = tmp.into_parts();
+    let mut file = tokio::fs::File::from_std(file);
+    let mut size = 0;
+    while let Some(frame) = body.frame().await {
+        let Ok(data) = frame.map_err(|_| Error::invalid("上传中断"))?.into_data() else {
+            continue;
+        };
+        size += data.len();
+        if size > UPLOAD_LIMIT {
+            return Err(Error::too_large("分享包超过 512 MiB").into());
+        }
+        file.write_all(&data).await.map_err(Error::from)?;
+    }
+    if size == 0 {
+        return Err(Error::invalid("上传文件为空").into());
+    }
+    file.flush().await.map_err(Error::from)?;
+    drop(file);
+    temp_path
+        .persist_noclobber(dir.join(format!("{id}.folio.zip")))
+        .map_err(|e| Error::from(e.error))?;
+    Ok(Json(
+        json!({"stagedId":id,"fileName":file_name,"sizeBytes":size}),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Download {
+    items: Vec<BundleExportItem>,
+    include_attachments: Option<bool>,
+    file_name: Option<String>,
+}
+
+async fn download_bundle(
+    State(s): State<AppState>,
+    payload: std::result::Result<Json<Download>, JsonRejection>,
+) -> ApiResult<Response> {
+    let Json(request) = payload.map_err(|_| Error::invalid("需要合法的导出请求"))?;
+    let name = bundle_name(request.file_name.as_deref());
+    let ascii = if name.is_ascii() { &name } else { DEFAULT_NAME };
+    let encoded = percent_encoding::utf8_percent_encode(&name, percent_encoding::NON_ALPHANUMERIC);
+    let disposition = format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{encoded}");
+    let (dir, file, size) = blocking(move || {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(DEFAULT_NAME);
+        s.service
+            .execute(Command::BundleExport(BundleExportRequest {
+                items: request.items,
+                include_attachments: request.include_attachments,
+                output_path: path.to_string_lossy().into_owned(),
+            }))?;
+        let file = fs::File::open(path)?;
+        let size = file.metadata()?.len();
+        Ok((dir, file, size))
+    })
+    .await?;
+    let stream = async_stream::stream! {
+        // Keep the directory alive until EOF or cancellation.
+        let _dir=dir;
+        let mut file=tokio::fs::File::from_std(file);
+        let mut buf=vec![0;64*1024];
+        loop{
+            match file.read(&mut buf).await{
+                Ok(0)=>break,
+                Ok(n)=>yield Ok(buf[..n].to_vec()),
+                Err(e)=>{yield Err(e);break}
+            }
+        }
+    };
+    Ok((
+        [
+            (CONTENT_TYPE, "application/zip".to_owned()),
+            (CONTENT_DISPOSITION, disposition),
+            (CONTENT_LENGTH, size.to_string()),
+        ],
+        Body::from_stream(stream),
+    )
+        .into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expired_access_removes_the_staged_file() {
+        let staged_id = crate::secret();
+        let path = staging_dir()
+            .unwrap()
+            .join(format!("{staged_id}.folio.zip"));
+        fs::File::create_new(&path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - STAGING_TTL - Duration::from_secs(1))
+            .unwrap();
+        let mut cmd = Command::BundleInspect {
+            source: BundleSource::Staged { staged_id },
+        };
+        assert_eq!(resolve_staged(&mut cmd).unwrap_err().status(), 404);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn staging_cleanup_only_expires_bundle_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let stale = dir.path().join(format!("{}.folio.zip", crate::secret()));
+        let fresh = dir.path().join(format!("{}.folio.zip", crate::secret()));
+        let unrelated = dir.path().join("other.folio.zip");
+        for path in [&stale, &unrelated] {
+            fs::File::create(path)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - STAGING_TTL - Duration::from_secs(1))
+                .unwrap();
+        }
+        fs::write(&fresh, b"fresh").unwrap();
+        clean_staging(dir.path()).unwrap();
+        assert!(!stale.exists());
+        assert!(fresh.exists() && unrelated.exists());
     }
 }
