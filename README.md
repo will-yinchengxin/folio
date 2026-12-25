@@ -42,4 +42,4 @@ Folio 是本地文档工作台。把笔记目录挂载进来，就能搜索正�
 
 `crates/folio-core` 管理文件、挂载、索引、快照和监听。`crates/folio-server` 使用 Axum 提供回环 HTTP API 与 SSE，在浏览器模式下也提供构建后的前端。`web` 是 TypeScript、React、Zustand、Vite 和 CodeMirror 前端。`src-tauri` 使用 Tauri v2 嵌入前端，在随机回环端口启动同一 Rust 服务，并提供原生目录选择与 Finder 定位。
 
-开发、测试与提交说明见[贡献指南](CONTRIBUTING.md)。项目采用 [MIT 许可证](LICENSE)。
+开发、测试与提交说明见[贡献指南](CONTRIBUTING.md)。项目采用 [MIT + NO CLAUDE 许可证（MITNC-1.0）](LICENSE)。

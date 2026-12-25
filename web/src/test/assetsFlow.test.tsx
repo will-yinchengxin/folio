@@ -131,7 +131,7 @@ describe('centralized assets library and inline image attachment', () => {
     await act(() => store.getState().bootstrap())
 
     // 1. Paste a screenshot directly in Reading View InlineEditor for a .txt doc
-    fireEvent.click(within(screen.getByRole('group', { name: '重点记录 的操作' })).getByTitle('追加内容'))
+    fireEvent.click(within(screen.getByRole('group', { name: '重点记录 的操作' })).getByRole('button', { name: '追加内容' }))
     const appendBox = screen.getByRole('textbox', { name: '追加内容' })
     const shot = new File(['abc'], '报错截图.png', { type: 'image/png' })
     fireEvent.paste(appendBox, {

@@ -136,11 +136,11 @@ const Tools = memo(function Tools({ target, actions, locked }: { target: Target;
   const { entry, label } = target
   return <div className="reader-tools toolbar" role="group" aria-label={label + ' 的操作'}>
     {!locked && <>
-      <button className="icon-button" title={entry ? '编辑该行' : '编辑本段'} onClick={() => actions.open(target)}><Pencil /></button>
-      {!entry && <button className="icon-button" title="追加内容" onClick={() => actions.open(target, true)}><Plus /></button>}
+      <button className="icon-button" aria-label={entry ? '编辑该行' : '编辑本段'} data-tooltip={entry ? '编辑该行' : '编辑本段'} onClick={() => actions.open(target)}><Pencil /></button>
+      {!entry && <button className="icon-button" aria-label="追加内容" data-tooltip="追加内容" onClick={() => actions.open(target, true)}><Plus /></button>}
     </>}
-    <button className="icon-button" title={entry ? '复制值' : '复制本段'} onClick={() => actions.copy(target)}><Copy /></button>
-    {!locked && <button className="icon-button danger-text" title={entry ? '删除该行' : '删除本段'} onClick={() => actions.remove(target)}><Trash2 /></button>}
+    <button className="icon-button" aria-label={entry ? '复制值' : '复制本段'} data-tooltip={entry ? '复制值' : '复制本段'} onClick={() => actions.copy(target)}><Copy /></button>
+    {!locked && <button className="icon-button danger-text" aria-label={entry ? '删除该行' : '删除本段'} data-tooltip={entry ? '删除该行' : '删除本段'} onClick={() => actions.remove(target)}><Trash2 /></button>}
   </div>
 })
 
@@ -267,7 +267,7 @@ function InlineEditor({ docId, kind, edit, locked, change, save }: {
             if (files.length) void attachImages(files)
           }} />
         <button type="button" className="text-button inline-image-btn" disabled={uploading}
-          title="插入图片（支持直接 ⌘V 粘贴截图）" aria-label="插入图片"
+          data-tooltip="插入图片（支持粘贴截图）" data-tooltip-shortcut="⌘V" aria-label="插入图片"
           onClick={() => fileRef.current?.click()}><ImagePlus />{uploading ? '上传中…' : '贴图'}</button>
       </>}
       <button className="text-button" onClick={() => change()}>取消 <kbd>Esc</kbd></button>

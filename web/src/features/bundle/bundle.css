@@ -7,7 +7,8 @@
 .bundle-body { color: var(--ink); overflow-wrap: anywhere; min-block-size: 0; overflow: auto; }
 .bundle-body ~ .dialog-actions, .dialog:has(> .bundle-body) > .dialog-heading { flex-shrink: 0; }
 .bundle-body :is(h3, h4) { margin: 0; font-size: 13px; font-weight: 650; }
-.bundle-body summary { cursor: pointer; width: fit-content; }
+.bundle-body summary { cursor: pointer; width: fit-content; padding: 3px 7px; border-radius: var(--radius-control); }
+.bundle-body summary:hover { background: var(--button-tint-hover); }
 .bundle-body details[open] summary { margin-bottom: 8px; }
 .bundle-body code { font-family: var(--font-code); font-size: .94em; }
 .bundle-card, .bundle-dropzone {

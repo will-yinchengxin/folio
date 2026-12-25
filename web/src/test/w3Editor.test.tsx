@@ -146,7 +146,7 @@ it.each([false, true])('discards a canceled inline upload even if a new section 
   const gate = deferredUpload()
   backend.on('assets/upload', () => gate.promise)
   const editSection = (name: string) =>
-    fireEvent.click(within(screen.getByRole('group', { name: name + ' 的操作' })).getByTitle('编辑本段'))
+    fireEvent.click(within(screen.getByRole('group', { name: name + ' 的操作' })).getByRole('button', { name: '编辑本段' }))
   editSection('First')
   fireEvent.paste(screen.getByLabelText('段落原文'), { clipboardData: image() })
   await waitFor(() => expect(backend.requests('assets/upload')).toHaveLength(1))

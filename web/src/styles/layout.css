@@ -9,7 +9,7 @@ body {
 button, input, textarea, select { font: inherit; color: inherit; }
 button { cursor: pointer; }
 button:disabled { cursor: default; opacity: .43; }
-button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, [role="separator"]:focus-visible {
+button:focus-visible, summary:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, [role="separator"]:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
 }
@@ -43,7 +43,7 @@ ul { margin: 0; padding: 0; list-style: none; }
 }
 .traffic-light-inset { flex: 0 0 76px; }
 :root[data-tauri="true"] .tab-bar [data-tauri-drag-region] { -webkit-app-region: drag; }
-:root[data-tauri="true"] .tab-bar :is(.document-tab, button) { -webkit-app-region: no-drag; }
+:root[data-tauri="true"] .tab-bar :is(.document-tab, button, summary) { -webkit-app-region: no-drag; }
 .window-overlay {
   grid-area: overlay;
   background: var(--rail);
@@ -160,5 +160,8 @@ ul { margin: 0; padding: 0; list-style: none; }
     animation: none !important;
     transition: none !important;
     scroll-behavior: auto !important;
+  }
+  :is(.icon-button, .rail-button, .button, .text-button, .segmented button, .sidebar-search, .empty-action) {
+    transform: none !important;
   }
 }

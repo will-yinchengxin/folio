@@ -27,8 +27,8 @@ async function start(text: string, txt = false, readOnly = false) {
   return { store, backend, tab, drafts, saved }
 }
 const click = (name: string) => fireEvent.click(screen.getByRole('button', { name }))
-const tool = (where: string, title: string) =>
-  fireEvent.click(within(screen.getByRole('group', { name: where + ' 的操作' })).getByTitle(title))
+const tool = (where: string, name: string) =>
+  fireEvent.click(within(screen.getByRole('group', { name: where + ' 的操作' })).getByRole('button', { name }))
 function fill(name: string, value: string) {
   const input = screen.getByRole('textbox', { name })
   fireEvent.change(input, { target: { value } })
@@ -131,9 +131,9 @@ it('requires explicit deletion of the last TXT line and saves the empty file onc
 
 it.each([true, false])('keeps copy but rejects all writes on read-only documents (TXT %s)', async txt => {
   const { backend, store } = await start('# 一\n备注\n# 二', txt, true)
-  expect(screen.getAllByTitle('复制本段')).toHaveLength(2)
-  expect(screen.queryByTitle('编辑本段')).toBeNull()
-  expect(screen.queryByTitle('编辑该行')).toBeNull()
+  expect(screen.getAllByRole('button', { name: '复制本段' })).toHaveLength(2)
+  expect(screen.queryByRole('button', { name: '编辑本段' })).toBeNull()
+  expect(screen.queryByRole('button', { name: '编辑该行' })).toBeNull()
   expect(screen.queryByRole('button', { name: /新建章节|新建文本段|上移 |下移 / })).toBeNull()
   expect(document.querySelector('.drag-handle')).toBeNull()
   await act(() => store.getState().commitText(alpha, '# 一\n备注\n# 二', '覆写', '成功'))
@@ -154,7 +154,7 @@ it.each(['inline', 'outline'])('keeps the %s draft and offers Diff on 409 withou
   await waitFor(() => expect(tab()).toMatchObject({ externalChanged: true, dirty: true, text, baseVersion: 'v1' }))
   expect(drafts.get(alpha)?.text).toBe(text)
   expect(screen.getByRole('button', { name: '对比差异' })).toBeVisible()
-  expect(screen.queryByTitle('删除本段')).toBeNull()
+  expect(screen.queryByRole('button', { name: '删除本段' })).toBeNull()
   expect(document.querySelector('.drag-handle')).toBeNull()
   expect(backend.requests('doc/save')).toHaveLength(1)
   expect(tab().document?.docPrefs.originalOrder).toBeUndefined()

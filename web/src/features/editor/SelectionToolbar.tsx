@@ -54,7 +54,7 @@ export function SelectionToolbar({ view }: { view: EditorView }) {
     aria-label="选区格式工具栏" data-below={point.below} style={{ left: point.x, top: point.y }}
     onBlur={() => recalculate.current()}>
     {inlineFormats.map(format => <button type="button" className="icon-button" key={format.label}
-      aria-label={'选区' + format.label} title={format.label} onMouseDown={event => event.preventDefault()}
+      aria-label={'选区' + format.label} data-tooltip={format.label} data-tooltip-pos="top" onMouseDown={event => event.preventDefault()}
       onClick={() => applyFormat(view, format)}><format.icon /></button>)}
   </div>, document.body)
 }

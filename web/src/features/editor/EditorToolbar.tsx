@@ -18,7 +18,7 @@ export function EditorToolbar({ view, mode, onMode, kind, onPickImages, wrap, on
 }) {
   const fileInput = useRef<HTMLInputElement>(null)
   return <div className="editor-bar toolbar" role="toolbar" aria-label="格式工具栏">
-    {kind === 'markdown' && markdownFormats.map(format => <button type="button" key={format.label} title={format.label}
+    {kind === 'markdown' && markdownFormats.map(format => <button type="button" key={format.label} data-tooltip={format.label === '任务' ? '任务列表' : format.label}
       className="icon-button" aria-label={format.label} onMouseDown={e => e.preventDefault()}
       onClick={() => applyFormat(view, format)}><format.icon /></button>)}
     {supportsImages(kind) && <>
@@ -30,15 +30,15 @@ export function EditorToolbar({ view, mode, onMode, kind, onPickImages, wrap, on
           if (files.length) onPickImages(files)
           view.focus()
         }} />
-      <button type="button" className="icon-button" title="插入图片（支持粘贴或拖入截图）" aria-label="插入图片"
+      <button type="button" className="icon-button" data-tooltip="插入图片（支持粘贴或拖入截图）" aria-label="插入图片"
         onMouseDown={e => e.preventDefault()} onClick={() => fileInput.current?.click()}><ImagePlus /></button>
     </>}
     {kind === 'markdown' && <div className="editor-mode segmented" aria-label="编辑器模式">
       <button type="button" aria-pressed={mode === 'writing'} onClick={() => onMode('writing')}>沉浸写作</button>
       <button type="button" aria-pressed={mode === 'source'} onClick={() => onMode('source')}>源码</button>
     </div>}
-    <button type="button" className="icon-button" title="查找替换" aria-label="查找替换" onClick={() => openSearchPanel(view)}><Search /></button>
-    <button type="button" className="icon-button" title="自动换行" aria-label="自动换行" aria-pressed={wrap} onClick={onWrap}><WrapText /></button>
-    <button type="button" className="icon-button" title="复制全文" aria-label="复制全文" onClick={onCopy}><Copy /></button>
+    <button type="button" className="icon-button" data-tooltip="查找替换" data-tooltip-shortcut="⌘F" aria-label="查找替换" onClick={() => openSearchPanel(view)}><Search /></button>
+    <button type="button" className="icon-button" data-tooltip="自动换行" aria-label="自动换行" aria-pressed={wrap} onClick={onWrap}><WrapText /></button>
+    <button type="button" className="icon-button" data-tooltip="复制全文" aria-label="复制全文" onClick={onCopy}><Copy /></button>
   </div>
 }

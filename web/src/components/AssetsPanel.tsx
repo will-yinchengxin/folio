@@ -124,7 +124,7 @@ export function AssetsPanel() {
           const thumbUrl = assetRawUrl(item.id, trashed)
           const dims = item.width && item.height ? `${item.width}×${item.height}` : ''
           return <li key={item.id} className="asset-card">
-            <button type="button" className="asset-thumb" aria-label={`预览 ${item.originalName}`} onClick={event => { event.currentTarget.focus(); setPreview(item) }}>
+            <button type="button" className="asset-thumb" data-tooltip="预览图片" aria-label={`预览 ${item.originalName}`} onClick={event => { event.currentTarget.focus(); setPreview(item) }}>
               <img src={thumbUrl} alt={item.originalName} loading="lazy" />
             </button>
             <div className="asset-meta">
@@ -151,17 +151,17 @@ export function AssetsPanel() {
               )}
               <div className="asset-actions">
                 {!trashed ? <>
-                  <button type="button" className="icon-button" title="复制 Markdown 引用" aria-label={`复制引用 ${item.originalName}`}
+                  <button type="button" className="icon-button" data-tooltip="复制 Markdown 引用" aria-label={`复制引用 ${item.originalName}`}
                     onClick={() => copyMarkdown(item)}><Copy /></button>
                   <button type="button" className="icon-button danger-text" disabled={busyId === item.id}
-                    title="移入图片回收站" aria-label={`移入回收站 ${item.originalName}`}
+                    data-tooltip="移入图片回收站" aria-label={`移入回收站 ${item.originalName}`}
                     onClick={() => void moveToTrash(item)}><Trash2 /></button>
                 </> : <>
                   <button type="button" className="icon-button" disabled={busyId === item.id}
-                    title="恢复图片" aria-label={`恢复 ${item.originalName}`}
+                    data-tooltip="恢复图片" aria-label={`恢复 ${item.originalName}`}
                     onClick={() => void restore(item)}><RotateCcw /></button>
                   <button type="button" className="icon-button danger-text" disabled={busyId === item.id}
-                    title="彻底删除" aria-label={`彻底删除 ${item.originalName}`}
+                    data-tooltip="彻底删除" aria-label={`彻底删除 ${item.originalName}`}
                     onClick={() => setModal({ type: 'asset-delete', item })}><Trash2 /></button>
                 </>}
               </div>

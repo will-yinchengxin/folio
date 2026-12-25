@@ -12,6 +12,16 @@
   --border-subtle: #E4E6EA;
   --bg-selected: #E7EBEF;
   --bg-hover: #ECEEF1;
+  --accent-hover: #486389;
+  --button-tint-hover: #E8EEF0;
+  --button-tint-active: #DEE7EC;
+  --button-rim: rgba(82, 110, 155, .18);
+  --button-shadow: inset 0 1px rgba(255, 255, 255, .25), 0 1px 2px rgba(46, 51, 44, .12);
+  --button-shadow-hover: inset 0 1px rgba(255, 255, 255, .29), 0 2px 5px rgba(46, 51, 44, .16);
+  --tooltip-bg: #353831;
+  --tooltip-ink: #FAF8F1;
+  --tooltip-rim: rgba(255, 248, 232, .17);
+  --tooltip-key: rgba(255, 248, 232, .12);
 }
 :root[data-theme="paper"] {
   color-scheme: light;
@@ -27,6 +37,10 @@
   --border-subtle: #E3E0D7;
   --bg-selected: #E5E2D9;
   --bg-hover: #E8E5DC;
+  --accent-hover: #586D52;
+  --button-tint-hover: #E9E9DF;
+  --button-tint-active: #DDE5D8;
+  --button-rim: rgba(101, 120, 94, .23);
 }
 :root[data-theme="pro"] {
   color-scheme: light;
@@ -42,6 +56,10 @@
   --border-subtle: #E6E6EB;
   --bg-selected: #EAE8F2;
   --bg-hover: #ECECF0;
+  --accent-hover: #665B8E;
+  --button-tint-hover: #EBE9F0;
+  --button-tint-active: #E5E1EF;
+  --button-rim: rgba(113, 103, 153, .20);
 }
 :root[data-theme="graphite"] {
   color-scheme: dark;
@@ -57,13 +75,23 @@
   --border-subtle: #303238;
   --bg-selected: #2E323A;
   --bg-hover: #2B2E34;
+  --accent-hover: #A0BCE1;
+  --button-tint-hover: #30343B;
+  --button-tint-active: #353C48;
+  --button-rim: rgba(168, 187, 215, .24);
+  --button-shadow: inset 0 1px rgba(231, 237, 247, .09), 0 1px 2px rgba(0, 0, 0, .24);
+  --button-shadow-hover: inset 0 1px rgba(231, 237, 247, .13), 0 2px 5px rgba(0, 0, 0, .31);
+  --tooltip-bg: #383D46;
+  --tooltip-ink: #F0F2F5;
+  --tooltip-rim: rgba(220, 228, 240, .23);
+  --tooltip-key: rgba(220, 228, 240, .12);
 }
 
 :root {
  --canvas: var(--bg-app); --rail: var(--bg-rail); --panel: var(--bg-sidebar); --surface: var(--bg-app);
  --ink: var(--text-primary); --secondary: var(--text-secondary); --muted: var(--text-muted);
  --border: var(--border-subtle); --border-strong: var(--text-muted); --selected: var(--bg-selected); --hover: var(--bg-hover);
- --accent-hover: var(--accent); --ink-on-button: var(--bg-app); --positive: light-dark(#426751, #A7C8AE);
+ --ink-on-button: var(--bg-app); --positive: light-dark(#426751, #A7C8AE);
  --danger: light-dark(#903E42, #EEA2A5); --shadow: 0 8px 28px rgba(0,0,0,.16); --scrim: rgba(0,0,0,.3);
 }
 @page { margin: 16mm; }

@@ -1,6 +1,14 @@
 name: Tests
 
-'on': [push, pull_request]
+# 普通分支 push 与 pull_request 自动触发已停用，避免 macOS 队列取消提醒。
+'on':
+  # push:
+  #   branches: ['**']
+  # pull_request:
+  #   branches: ['**']
+  push:
+    tags: ['v*']
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -10,6 +18,7 @@ env:
 
 jobs:
   rust:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -59,8 +68,9 @@ jobs:
 
   release:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [rust, web, scripts]
+    needs: [web, scripts]
     runs-on: macos-latest
+    timeout-minutes: 45
     permissions:
       contents: write
     steps:
@@ -76,8 +86,13 @@ jobs:
         run: |
           version=$(node -p 'require("./src-tauri/tauri.conf.json").version')
           test "$GITHUB_REF_NAME" = "v$version"
+          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
           rustup default stable
           npm --prefix web ci
+          npm --prefix web run build
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
           ./scripts/package-macos.sh
           cd target/aarch64-apple-darwin/release/bundle
           codesign --verify --deep --strict macos/Folio.app

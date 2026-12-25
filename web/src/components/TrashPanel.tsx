@@ -35,8 +35,8 @@ export function TrashPanel() {
             <span className="truncate" title={item.name}>{item.name}</span>
             <small className="truncate" title={item.originalRelPath ?? undefined}>{item.originalRelPath ?? new Date(item.deletedAtMs).toLocaleDateString()}</small>
           </div>
-          <button type="button" className="icon-button" disabled={!!restoring} title="恢复" aria-label={`恢复 ${item.name}`} onClick={() => void restoreItem(item)}><RotateCcw /></button>
-          <button type="button" className="icon-button danger-text" title="彻底删除" aria-label={`彻底删除 ${item.name}`} onClick={() => setModal({ type: 'trash-delete', item })}><Trash2 /></button>
+          <button type="button" className="icon-button" disabled={!!restoring} data-tooltip="恢复" aria-label={`恢复 ${item.name}`} onClick={() => void restoreItem(item)}><RotateCcw /></button>
+          <button type="button" className="icon-button danger-text" data-tooltip="彻底删除" aria-label={`彻底删除 ${item.name}`} onClick={() => setModal({ type: 'trash-delete', item })}><Trash2 /></button>
         </li>)}
       </ul>
     </div>

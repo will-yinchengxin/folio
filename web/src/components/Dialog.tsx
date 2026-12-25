@@ -21,7 +21,7 @@ export function Dialog({ title, close, children, palette = false, wide = false, 
       <div className={`dialog ${palette ? 'command-palette' : wide ? 'dialog-wide' : ''}`} role="dialog" aria-modal="true" aria-labelledby={heading} tabIndex={-1} ref={panel}>
         {palette ? <h2 id={heading} className="sr-only">{title}</h2> : <header className="dialog-heading">
           <h2 id={heading}>{title}</h2>
-          <button className="icon-button" type="button" title="关闭" aria-label="关闭" disabled={dismissDisabled} onClick={dismiss}><X /></button>
+          <button className="icon-button" type="button" data-tooltip="关闭" data-tooltip-shortcut="Esc" aria-label="关闭" disabled={dismissDisabled} onClick={dismiss}><X /></button>
         </header>}
         {children}
       </div>

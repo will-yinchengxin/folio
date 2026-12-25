@@ -169,6 +169,6 @@ export function Toast() {
   }, [toast, clear])
   if (!toast) return null
   return <div className="toast popup" role="status">
-    <span>{toast.message}</span><button type="button" className="icon-button" aria-label="关闭通知" onClick={() => clear(toast.id)}><X /></button>
+    <span>{toast.message}</span><button type="button" className="icon-button" aria-label="关闭通知" data-tooltip="关闭通知" onClick={() => clear(toast.id)}><X /></button>
   </div>
 }

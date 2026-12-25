@@ -75,9 +75,9 @@ export function ImageLightbox({ image, images, initialIndex, close, notify, foot
           {current?.meta && <small className="truncate">{current.meta}</small>}
         </div>
         <div className="toolbar">
-          {current?.markdownRef && notify && <button type="button" className="icon-button" title="复制 Markdown 引用"
+          {current?.markdownRef && notify && <button type="button" className="icon-button" data-tooltip="复制 Markdown 引用"
             aria-label="复制图片引用" onClick={() => void copyText(current.markdownRef!, notify)}><Copy /></button>}
-          <button type="button" className="icon-button" title="关闭 · Esc" aria-label="关闭预览" data-initial-focus onClick={close}><X /></button>
+          <button type="button" className="icon-button" data-tooltip="关闭预览" data-tooltip-shortcut="Esc" aria-label="关闭预览" data-initial-focus onClick={close}><X /></button>
         </div>
       </header>
       <div className="lightbox-stage" ref={stage} data-fit={zoom === null}
@@ -88,15 +88,15 @@ export function ImageLightbox({ image, images, initialIndex, close, notify, foot
       </div>
       <div className="lightbox-controls toolbar">
         {count > 1 && <>
-          <button type="button" className="icon-button" title="上一张 · ←" aria-label="上一张" onClick={() => step(-1)}><ChevronLeft /></button>
-          <button type="button" className="icon-button" title="下一张 · →" aria-label="下一张" onClick={() => step(1)}><ChevronRight /></button>
+          <button type="button" className="icon-button" data-tooltip="上一张" data-tooltip-shortcut="←" aria-label="上一张" onClick={() => step(-1)}><ChevronLeft /></button>
+          <button type="button" className="icon-button" data-tooltip="下一张" data-tooltip-shortcut="→" aria-label="下一张" onClick={() => step(1)}><ChevronRight /></button>
         </>}
         <span className="lightbox-count" aria-live="polite">第 {index + 1} / {count} 张</span>
-        <button type="button" className="icon-button" title="缩小 · −" aria-label="缩小" disabled={zoom === .25} onClick={() => scale(.8)}><Minus /></button>
+        <button type="button" className="icon-button" data-tooltip="缩小" data-tooltip-shortcut="−" aria-label="缩小" disabled={zoom === .25} onClick={() => scale(.8)}><Minus /></button>
         <output aria-label="缩放比例">{zoom === null ? '适应窗口' : `${Math.round(zoom * 100)}%`}</output>
-        <button type="button" className="icon-button" title="放大 · +" aria-label="放大" disabled={zoom === 4} onClick={() => scale(1.25)}><Plus /></button>
-        <button type="button" className="text-button" title="适应窗口 · 0" onClick={() => setZoom(null)}>适应</button>
-        <button type="button" className="text-button" title="原始尺寸" onClick={() => setZoom(1)}>100%</button>
+        <button type="button" className="icon-button" data-tooltip="放大" data-tooltip-shortcut="+" aria-label="放大" disabled={zoom === 4} onClick={() => scale(1.25)}><Plus /></button>
+        <button type="button" className="text-button" aria-label="适应" data-tooltip="适应窗口" data-tooltip-shortcut="0" onClick={() => setZoom(null)}>适应</button>
+        <button type="button" className="text-button" aria-label="100%" data-tooltip="原始尺寸" onClick={() => setZoom(1)}>100%</button>
       </div>
       {footer && <footer className="lightbox-footer">{footer}</footer>}
     </div>

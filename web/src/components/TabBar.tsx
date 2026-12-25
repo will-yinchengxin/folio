@@ -60,8 +60,8 @@ export function TabBar() {
   return <div className="tab-bar">
     {tauri && <div className="traffic-light-inset" data-tauri-drag-region aria-hidden="true" />}
     <div className="history-actions toolbar" aria-label="文档历史">
-      <button type="button" className="icon-button" title="后退 · ⌘[" aria-label="后退" disabled={historyIndex < (active ? 1 : 0)} onClick={() => navigate(-1)}><ArrowLeft /></button>
-      <button type="button" className="icon-button" title="前进 · ⌘]" aria-label="前进" disabled={!active || historyIndex >= historyLength - 1} onClick={() => navigate(1)}><ArrowRight /></button>
+      <button type="button" className="icon-button" data-tooltip="后退" data-tooltip-shortcut="⌘[" aria-label="后退" disabled={historyIndex < (active ? 1 : 0)} onClick={() => navigate(-1)}><ArrowLeft /></button>
+      <button type="button" className="icon-button" data-tooltip="前进" data-tooltip-shortcut="⌘]" aria-label="前进" disabled={!active || historyIndex >= historyLength - 1} onClick={() => navigate(1)}><ArrowRight /></button>
     </div>
     <div className="tabs-scroll" data-tauri-drag-region={tauri ? '' : undefined} role="tablist" aria-label="打开的文档">
       {tabs.map((tab, index) => {
@@ -94,32 +94,32 @@ export function TabBar() {
             {tab.pinned ? <Pin aria-label="已固定" /> : <FileText />}<span className="truncate">{name}</span>
           </button>
           <button type="button" className="icon-button tab-menu-trigger" tabIndex={selected ? 0 : -1}
-            title="标签页操作" aria-label={`标签页操作 ${name}`} aria-haspopup="menu" aria-expanded={menu?.id === tab.id}
+            data-tooltip="标签页操作" aria-label={`标签页操作 ${name}`} aria-haspopup="menu" aria-expanded={menu?.id === tab.id}
             onClick={event => setMenu(menu?.id === tab.id ? null : { id: tab.id, trigger: event.currentTarget })}><MoreHorizontal /></button>
           <button type="button" className={`icon-button tab-close ${tab.dirty ? 'dirty' : ''}`}
-            title={tab.dirty ? '关闭标签页，保留草稿' : '关闭标签页'} aria-label={`关闭 ${name}`}
+            data-tooltip={tab.dirty ? '关闭标签页，保留草稿' : '关闭标签页'} data-tooltip-shortcut={selected ? '⌘W' : undefined} aria-label={`关闭 ${name}`}
             onClick={() => closeOne(tab.id)}><X />{tab.dirty && <span className="dirty-dot" />}</button>
         </div>
       })}
     </div>
-    {!!tabs.length && <button type="button" className="icon-button tab-overflow" title="所有已打开标签" aria-label="所有已打开标签"
+    {!!tabs.length && <button type="button" className="icon-button tab-overflow" data-tooltip="所有已打开标签" aria-label="所有已打开标签"
       aria-haspopup="menu" aria-expanded={!!menu && !menu.id}
       onClick={event => setMenu(menu && !menu.id ? null : { trigger: event.currentTarget })}><ChevronDown /></button>}
     <div className="tab-tools toolbar">
       <div className="segmented view-switch" aria-label="文档视图">
         {views.map(({ mode, label, icon: Icon, key }) => <button key={mode} type="button" aria-label={label}
-          title={`${label} · ⌘${key}`} aria-pressed={view === mode} disabled={!active} onClick={() => setView(mode)}><Icon /><span>{label}</span></button>)}
+          data-tooltip={label} data-tooltip-shortcut={`⌘${key}`} aria-pressed={view === mode} disabled={!active} onClick={() => setView(mode)}><Icon /><span>{label}</span></button>)}
       </div>
       <button className="icon-button compact-view" type="button" disabled={!active}
-        aria-label={`切换视图至${nextView.label}`} title={`切换至${nextView.label}`} onClick={() => setView(nextView.mode)}><CurrentView /></button>
-      {tab && doc && <button type="button" className="icon-button star-toggle" aria-label="收藏" title="收藏" aria-pressed={stars.includes(tab.id)} onClick={() => toggleStar(tab.id)}><Star /></button>}
+        aria-label={`切换视图至${nextView.label}`} data-tooltip={`切换至${nextView.label}`} data-tooltip-shortcut={`⌘${nextView.key}`} onClick={() => setView(nextView.mode)}><CurrentView /></button>
+      {tab && doc && <button type="button" className="icon-button star-toggle" aria-label="收藏" data-tooltip={stars.includes(tab.id) ? '取消收藏' : '收藏'} aria-pressed={stars.includes(tab.id)} onClick={() => toggleStar(tab.id)}><Star /></button>}
       {!zenMode && <button type="button" className="icon-button inspector-toggle" data-drawer-trigger="inspector"
-        aria-label="切换检查器" aria-pressed={inspectorOpen} title="切换检查器 · ⌘\"
+        aria-label="切换检查器" aria-pressed={inspectorOpen} data-tooltip="切换检查器" data-tooltip-shortcut="⌘\"
         onClick={() => togglePanel('inspector')}><PanelRight /></button>}
       <button id="folio-zen-toggle" type="button" className="icon-button zen-toggle" aria-pressed={zenMode}
-        aria-label={zenMode ? '退出专注模式' : '切换专注模式'} title={zenMode ? '退出专注模式 · Esc' : '切换专注模式 · ⌘⇧F'}
+        aria-label={zenMode ? '退出专注模式' : '切换专注模式'} data-tooltip={zenMode ? '退出专注模式' : '切换专注模式'} data-tooltip-shortcut={zenMode ? 'Esc' : '⌘⇧F'}
         onClick={toggleZenMode}><Focus />{zenMode && <span>退出专注模式 <kbd>Esc</kbd></span>}</button>
-      {tab && doc && <details className="more-menu"><summary className="icon-button" title="更多" aria-label="更多"><MoreHorizontal /></summary><div className="more-popup">
+      {tab && doc && <details className="more-menu"><summary className="icon-button" data-tooltip="更多操作" aria-label="更多"><MoreHorizontal /></summary><div className="more-popup">
         <button type="button" onClick={() => setModal({ type: 'history', docId: tab.id })}>历史快照</button>
         <button type="button" onClick={() => void downloadHtml(documentName(tab), tab.text, doc.kind, path => readImage(tab.id, path), doc.ext).catch(error => notify(errorMessage(error)))}>导出 HTML</button>
         <button type="button" onClick={printPdf}>打印或保存 PDF</button>

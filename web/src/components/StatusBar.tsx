@@ -26,7 +26,7 @@ export function StatusBar({ tab, stats }: { tab: Tab | undefined; stats: { words
       <span className="document-kind">{types.find(type => type.kind === doc.kind)?.label ?? doc.kind}</span>
     </div>}
     <button type="button" className="icon-button status-button" aria-label="专注模式" aria-pressed={zenMode}
-      title="切换专注模式 · ⌘⇧F" onClick={() => {
+      data-tooltip="切换专注模式" data-tooltip-shortcut="⌘⇧F" onClick={() => {
         toggleZenMode()
         document.getElementById('folio-zen-toggle')?.focus()
       }}><Focus /></button>

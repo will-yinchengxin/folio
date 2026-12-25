@@ -204,7 +204,7 @@ export function FileTree() {
           {isRoot && node.readOnly && <Lock className="tree-detail" aria-label="只读" />}
           {isFile && stars.includes(node.docId) && <Star className="tree-detail tree-star" aria-label="已收藏" />}
         </button>
-        <button type="button" className="icon-button tree-more" aria-label={`${node.name} 的操作`} onClick={event => showMenu(event, row)}><MoreHorizontal /></button>
+        <button type="button" className="icon-button tree-more" data-tooltip="更多操作" aria-label={`${node.name} 的操作`} onClick={event => showMenu(event, row)}><MoreHorizontal /></button>
       </div>
       {!files && root.truncated && rows[index + 1]?.root !== root && <p role="status" className="tree-truncated">
         {root.name} 文件过多，仅显示部分结果。请使用 ⌘K / Ctrl+K 搜索。
@@ -228,7 +228,7 @@ export function FileTree() {
         <input ref={filterInput} aria-label="筛选文件树" placeholder="筛选文件…" value={query}
           onChange={event => { setSearchExpanded({}); setQuery(event.target.value) }} />
         {term && <span className="tree-match-count" role="status">{matchCount} 项</span>}
-        {query && <button type="button" className="icon-button" aria-label="清除文件筛选" onClick={() => {
+        {query && <button type="button" className="icon-button" aria-label="清除文件筛选" data-tooltip="清除筛选" onClick={() => {
           setQuery('')
           filterInput.current?.focus()
         }}><X /></button>}

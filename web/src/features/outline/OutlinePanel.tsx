@@ -141,10 +141,11 @@ export function OutlinePanel({ tab, sections, current }: { tab: Tab; sections: S
             const to = e.key === 'ArrowUp' ? up : down
             if (to !== undefined) void reorder(i, to)
           }}>
-          {movable && <span className="drag-handle" aria-disabled={locked} title="拖动章节或按 ⌥↑ / ⌥↓"
+          {movable && <span className="drag-handle" aria-disabled={locked} data-tooltip="拖动排序" data-tooltip-shortcut="⌥↑ / ⌥↓"
             onPointerDown={e => pointerDown(e, i)} onPointerMove={pointerMove} onPointerUp={pointerUp}
             onPointerCancel={cancel} onLostPointerCapture={cancel}><GripVertical /></span>}
           {!starred && parents.has(i) && <button type="button" className="icon-button outline-toggle"
+            data-tooltip={collapsed.has(s.key) ? '展开大纲' : '折叠大纲'}
             aria-label={(collapsed.has(s.key) ? '展开 ' : '折叠 ') + s.text} aria-expanded={!collapsed.has(s.key)}
             onClick={() => setCollapsed(previous => {
               const next = new Set(previous)
@@ -160,12 +161,13 @@ export function OutlinePanel({ tab, sections, current }: { tab: Tab; sections: S
               if (store.getState().compactPanel === 'inspector') store.getState().togglePanel('inspector')
             }}><span className="truncate">{s.text}</span></button>
           {movable && <span className="outline-step">
-            <button type="button" className="icon-button" aria-label={'上移 ' + s.text} disabled={locked || up === undefined}
+            <button type="button" className="icon-button" data-tooltip="上移" data-tooltip-shortcut="⌥↑" aria-label={'上移 ' + s.text} disabled={locked || up === undefined}
               onClick={() => void reorder(i, up)}><ArrowUp /></button>
-            <button type="button" className="icon-button" aria-label={'下移 ' + s.text} disabled={locked || down === undefined}
+            <button type="button" className="icon-button" data-tooltip="下移" data-tooltip-shortcut="⌥↓" aria-label={'下移 ' + s.text} disabled={locked || down === undefined}
               onClick={() => void reorder(i, down)}><ArrowDown /></button>
           </span>}
-          <button type="button" className="icon-button" aria-label={'收藏章节 ' + s.text} aria-pressed={marked}
+          <button type="button" className="icon-button" data-tooltip={marked ? '取消收藏章节' : '收藏章节'}
+            aria-label={'收藏章节 ' + s.text} aria-pressed={marked}
             disabled={tab.saving || !current || !!tab.pendingOrder} onClick={() => setDocPrefs(tab.id, { stars: marked ? stars.filter(k => k !== s.key) : [...stars, s.key] })}><Star /></button>
         </li>
       })}

@@ -190,6 +190,7 @@ export function cleanHtml(raw: string, markdown: boolean, options: RenderOptions
       image.setAttribute('role', 'button')
       image.setAttribute('aria-label', '预览图片：' + (image.alt || '图片'))
       image.setAttribute('aria-haspopup', 'dialog')
+      image.dataset.tooltip = '预览图片'
     }
   }
   if (options.interactive && markdown) {

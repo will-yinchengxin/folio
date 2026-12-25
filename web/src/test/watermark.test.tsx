@@ -13,8 +13,8 @@ it('renders both decorative signature images in the workbench through zen mode',
 
   expect(signature).toHaveAttribute('aria-hidden', 'true')
   expect(signature.querySelectorAll('img')).toHaveLength(2)
-  const light = signature.querySelector('img.signature-watermark__img.signature-watermark__img--light')
-  const dark = signature.querySelector('img.signature-watermark__img.signature-watermark__img--dark')
+  const light = signature.querySelector('img.signature-watermark__img.signature-watermark-light')
+  const dark = signature.querySelector('img.signature-watermark__img.signature-watermark-dark')
   expect(light).toHaveAttribute('src', '/signature-will-yin.png')
   expect(dark).toHaveAttribute('src', '/signature-will-yin-dark.png')
   for (const image of [light, dark]) {
@@ -36,20 +36,24 @@ it('renders both decorative signature images in the workbench through zen mode',
 it('switches to the dark signature in graphite and in auto with a dark system preference', () => {
   const css = readFileSync('src/styles/components.css', 'utf8')
   expect(css).toMatch(/\.signature-watermark__img\s*\{\s*display:\s*block;/)
-  expect(css).toMatch(/^\.signature-watermark__img--dark\s*\{\s*display:\s*none;/m)
+  expect(css).toMatch(/^\.signature-watermark-dark\s*\{\s*display:\s*none;/m)
   expect(css).toMatch(/:root\[data-theme="graphite"\] \.signature-watermark\s*\{\s*opacity:\s*0\.56;/)
-  expect(css).toMatch(/:root\[data-theme="graphite"\] \.signature-watermark__img--light\s*\{\s*display:\s*none;/)
-  expect(css).toMatch(/:root\[data-theme="graphite"\] \.signature-watermark__img--dark\s*\{\s*display:\s*block;/)
+  expect(css).toMatch(/:root\[data-theme="graphite"\] \.signature-watermark-light\s*\{\s*display:\s*none;/)
+  expect(css).toMatch(/:root\[data-theme="graphite"\] \.signature-watermark-dark\s*\{\s*display:\s*block;/)
 
   const darkMedia = css.match(/@media \(prefers-color-scheme: dark\)\s*\{((?:[^{}]*\{[^{}]*\})*)\s*\}/)?.[1]
   expect(darkMedia).toMatch(/:root\[data-theme="auto"\] \.signature-watermark\s*\{\s*opacity:\s*0\.56;/)
-  expect(darkMedia).toMatch(/:root\[data-theme="auto"\] \.signature-watermark__img--light\s*\{\s*display:\s*none;/)
-  expect(darkMedia).toMatch(/:root\[data-theme="auto"\] \.signature-watermark__img--dark\s*\{\s*display:\s*block;/)
+  expect(darkMedia).toMatch(/:root\[data-theme="auto"\] \.signature-watermark-light\s*\{\s*display:\s*none;/)
+  expect(darkMedia).toMatch(/:root\[data-theme="auto"\] \.signature-watermark-dark\s*\{\s*display:\s*block;/)
 })
 
-it('keeps the decoration non-interactive and excludes it from print', () => {
+it('keeps the decoration non-interactive and prints the light signature in the bottom right', () => {
   const css = readFileSync('src/styles/components.css', 'utf8')
   expect(css).toMatch(/\.signature-watermark\s*\{[^}]*pointer-events:\s*none;[^}]*user-select:\s*none;/s)
   expect(css).toMatch(/\.workbench\[data-zen="true"\] \.signature-watermark\s*\{\s*bottom:\s*16px;/)
-  expect(css).toMatch(/@media print\s*\{\s*\.signature-watermark\s*\{\s*display:\s*none\s*!important;/)
+  const print = css.match(/@media print\s*\{((?:[^{}]*\{[^{}]*\})*)\s*\}/)?.[1]
+  expect(print).toMatch(/\.signature-watermark\s*\{[^}]*display:\s*block\s*!important;[^}]*position:\s*fixed\s*!important;/)
+  expect(print).toMatch(/\.signature-watermark\s*\{[^}]*right:\s*8mm\s*!important;[^}]*bottom:\s*6mm\s*!important;/)
+  expect(print).toMatch(/\.signature-watermark-light\s*\{\s*display:\s*block\s*!important;/)
+  expect(print).toMatch(/\.signature-watermark-dark\s*\{\s*display:\s*none\s*!important;/)
 })

@@ -26,20 +26,22 @@ export function ActivityRail() {
       <div className="rail-brand" title="Folio"><img src="/logo.png" alt="Folio" width="26" height="26" /></div>
       <div className="rail-actions">
         {views.slice(0, 1).map(({ id, label, Icon }) => (
-          <button key={id} type="button" className="rail-button" data-drawer-trigger="sidebar" title={label} aria-label={label} aria-pressed={rail === id && !closed} onClick={() => setRail(id)}><Icon /></button>
+          <button key={id} type="button" className="rail-button" data-drawer-trigger="sidebar" data-tooltip={label} data-tooltip-pos="right" aria-label={label} aria-pressed={rail === id && !closed} onClick={() => setRail(id)}><Icon /></button>
         ))}
-        <button type="button" className="rail-button" title="搜索 · ⌘K" aria-label="搜索" onClick={() => setModal({ type: 'palette' })}><Search /></button>
+        <button type="button" className="rail-button" data-tooltip="搜索" data-tooltip-shortcut="⌘K" data-tooltip-pos="right" aria-label="搜索" onClick={() => setModal({ type: 'palette' })}><Search /></button>
         {views.slice(1).map(({ id, label, Icon }) => (
-          <button key={id} type="button" className="rail-button" data-drawer-trigger="sidebar" title={label} aria-label={label} aria-pressed={rail === id && !closed} onClick={() => setRail(id)}>
+          <button key={id} type="button" className="rail-button" data-drawer-trigger="sidebar"
+            data-tooltip={id === 'assets' ? '图片库' : label} data-tooltip-pos="right"
+            aria-label={label} aria-pressed={rail === id && !closed} onClick={() => setRail(id)}>
             <Icon />{id === 'trash' && trashCount > 0 && <span className="rail-indicator" />}
             {id === 'assets' && assetBadge > 0 && <span className="rail-indicator" />}
           </button>
         ))}
       </div>
       <div className="rail-actions rail-bottom">
-        <button type="button" className="rail-button" title="挂载目录" aria-label="挂载目录" onClick={() => setModal({ type: 'mount' })}><FolderPlus /></button>
+        <button type="button" className="rail-button" data-tooltip="挂载目录" data-tooltip-pos="right" aria-label="挂载目录" onClick={() => setModal({ type: 'mount' })}><FolderPlus /></button>
         <div className="appearance-anchor">
-          <button type="button" className="rail-button" title="外观主题" aria-label="外观主题" aria-expanded={appearance} onClick={() => setAppearance(!appearance)}><SunMoon /></button>
+          <button type="button" className="rail-button" data-tooltip="外观主题" data-tooltip-pos="right" aria-label="外观主题" aria-expanded={appearance} onClick={() => setAppearance(!appearance)}><SunMoon /></button>
           {appearance && <div className="appearance-menu" role="menu" aria-label="外观主题">
             {([
               ['native', '现代原生', '冷静自然', '#F5F6F7', '#FFFFFF', '#526E9B'],
@@ -52,8 +54,8 @@ export function ActivityRail() {
             <button type="button" role="menuitemradio" aria-checked={theme === 'auto'} onClick={() => { setPrefs({ theme: 'auto' }); setAppearance(false) }}>跟随系统</button>
           </div>}
         </div>
-        <button type="button" className="rail-button" title="快捷键速查" aria-label="快捷键速查" onClick={() => setModal({ type: 'shortcuts' })}><Keyboard /></button>
-        <button type="button" className="rail-button" title="偏好设置" aria-label="偏好设置" onClick={() => setModal({ type: 'prefs' })}><Settings2 /></button>
+        <button type="button" className="rail-button" data-tooltip="快捷键速查" data-tooltip-shortcut="⌘/" data-tooltip-pos="right" aria-label="快捷键速查" onClick={() => setModal({ type: 'shortcuts' })}><Keyboard /></button>
+        <button type="button" className="rail-button" data-tooltip="偏好设置" data-tooltip-pos="right" aria-label="偏好设置" onClick={() => setModal({ type: 'prefs' })}><Settings2 /></button>
       </div>
     </nav>
   )

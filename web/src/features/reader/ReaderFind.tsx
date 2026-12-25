@@ -64,8 +64,8 @@ export function ReaderFind({ article, html }: { article: HTMLElement | null; htm
     <input autoFocus ref={input} aria-label="文内查找" value={query} onChange={e => setQuery(e.target.value)}
       onKeyDown={e => { if (e.key === 'Enter') move(e.shiftKey ? -1 : 1) }} />
     <span>{hits.length ? index + 1 : 0} / {hits.length}</span>
-    <button className="icon-button" aria-label="上一处" onClick={() => move(-1)}><ChevronUp /></button>
-    <button className="icon-button" aria-label="下一处" onClick={() => move(1)}><ChevronDown /></button>
-    <button className="icon-button" aria-label="关闭查找" onClick={() => setOpen(false)}><X /></button>
+    <button className="icon-button" aria-label="上一处" data-tooltip="上一处" data-tooltip-shortcut="⇧↵" onClick={() => move(-1)}><ChevronUp /></button>
+    <button className="icon-button" aria-label="下一处" data-tooltip="下一处" data-tooltip-shortcut="↵" onClick={() => move(1)}><ChevronDown /></button>
+    <button className="icon-button" aria-label="关闭查找" data-tooltip="关闭查找" data-tooltip-shortcut="Esc" onClick={() => setOpen(false)}><X /></button>
   </div> : null
 }

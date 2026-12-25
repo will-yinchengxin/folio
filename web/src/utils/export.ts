@@ -1,4 +1,5 @@
 import katexCss from 'katex/dist/katex.min.css?raw'
+import signatureWatermarkDataUrl from '../../public/signature-will-yin.png?inline'
 import { renderMermaidCharts } from '../features/reader/mermaid'
 import type { DocKind } from '../types/api'
 import { escapeHtml, isEmbeddedImage, renderDocument } from './document'
@@ -18,7 +19,14 @@ a{color:#2563EB}pre,code{font-family:"JetBrains Mono","SF Mono",ui-monospace,Men
 pre{white-space:pre-wrap;background:#F8F9FA;border:1px solid #E6E8EC;border-radius:4px;padding:1em}
 blockquote{margin-inline:0;padding-inline:1em;border-left:2px solid #D0D5DD;color:#4B5563}
 table{border-collapse:collapse}td,th{padding:.35em .7em;border:1px solid #E6E8EC}img{max-width:100%}
-@page{margin:16mm}@media print{main{margin:0;width:auto}pre,blockquote,table{break-inside:avoid}}
+.export-watermark{position:fixed;right:20px;bottom:16px;width:96px;height:30px;opacity:.56;pointer-events:none;user-select:none;z-index:10}
+.export-watermark img{display:block;width:100%;height:100%;object-fit:contain}
+@page{margin:16mm}
+@media print{
+  main{margin:0;width:auto}pre,blockquote,table{break-inside:avoid}
+  .export-watermark{position:fixed;right:12mm;bottom:8mm;width:25mm;height:auto;opacity:.52;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+  .export-watermark img{height:auto}
+}
 `
 
 // Preserve the existing CSP. Native MathML supplies glyphs when packaged fonts cannot be loaded.
@@ -51,7 +59,7 @@ function wrapHtml(title: string, html: string) {
 <title>${escapeHtml(title)}</title>
 <style>${exportStyles}${html.includes('class="katex"') ? formulaStyles : ''}</style>
 </head>
-<body><main>${html}</main></body>
+<body><main>${html}</main><div class="export-watermark" aria-hidden="true"><img src="${signatureWatermarkDataUrl}" alt="" /></div></body>
 </html>`
 }
 

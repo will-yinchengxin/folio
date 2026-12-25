@@ -32,7 +32,7 @@ export function InspectorPanel({ compact, tab, headings, stats, current }: {
     <ResizeHandle panel="inspector" width={prefs.inspectorWidth} onCommit={inspectorWidth => setPrefs({ inspectorWidth })} />
     <div className="panel-heading">
       <h2>检查器</h2>
-      <button type="button" className="icon-button" data-drawer-close title="隐藏检查器" aria-label="隐藏检查器" onClick={() => togglePanel('inspector')}><PanelRightClose /></button>
+      <button type="button" className="icon-button" data-drawer-close data-tooltip="隐藏检查器" data-tooltip-shortcut="⌘\" aria-label="隐藏检查器" onClick={() => togglePanel('inspector')}><PanelRightClose /></button>
     </div>
     <div className="inspector-tabs" aria-label="检查器视图">
       {tabs.map(({ id, label, Icon }) => <button key={id} type="button" aria-pressed={selected === id}

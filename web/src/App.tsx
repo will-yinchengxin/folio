@@ -17,6 +17,7 @@ import { StageCanvas } from './components/StageCanvas'
 import { StatusBar } from './components/StatusBar'
 import { SignatureWatermark } from './components/SignatureWatermark'
 import { TabBar } from './components/TabBar'
+import { TooltipLayer } from './components/TooltipLayer'
 import { parentPath, useWorkbench, useWorkbenchStore } from './store/workbenchStore'
 import type { TreeTarget } from './types/ui'
 import { parseOutline } from './features/outline/outlineParser'
@@ -150,5 +151,6 @@ export function App() {
       modal.type !== 'history' && modal.type !== 'shortcuts' && modal.type !== 'bundle-export' && modal.type !== 'bundle-import' &&
       <ConfirmDialogs key={modal.type} modal={modal} close={close} />}
     <Toast />
+    <TooltipLayer />
   </div>
 }

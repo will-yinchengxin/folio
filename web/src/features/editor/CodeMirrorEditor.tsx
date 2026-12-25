@@ -3,6 +3,7 @@ import { basicSetup } from 'codemirror'
 import { EditorView } from '@codemirror/view'
 import { Compartment, EditorState, Transaction } from '@codemirror/state'
 import { LanguageDescription } from '@codemirror/language'
+import { searchPanelOpen } from '@codemirror/search'
 import { languages } from '@codemirror/language-data'
 import { markdown, markdownLanguage } from '@codemirror/lang-markdown'
 import { useWorkbench, useWorkbenchStore } from '../../store/workbenchStore'
@@ -48,6 +49,13 @@ export function CodeMirrorEditor({ doc, value, jump, view, onView }: {
       extensions: [basicSetup, EditorState.allowMultipleSelections.of(true), wrapping.of(EditorView.lineWrapping), imagePlaceholders,
         theme.of(cmTheme(dark)), language.of([]),
         access.of(permissions(readOnly)), EditorView.updateListener.of(update => {
+          if (searchPanelOpen(update.state) && !searchPanelOpen(update.startState)) {
+            const close = update.view.dom.querySelector<HTMLButtonElement>('.cm-search button[name="close"]')
+            if (close) {
+              close.dataset.tooltip = '关闭查找替换'
+              close.dataset.tooltipShortcut = 'Esc'
+            }
+          }
           if (update.docChanged) {
             if (!update.transactions.some(t => t.annotation(Transaction.remote))) {
               edit(docId, update.state.doc.sliceString(0, undefined, eol))

@@ -152,7 +152,7 @@ export function CommandPalette({ close, newTarget }: { close: () => void; newTar
             }
           }
         }} />
-      <button type="button" className="escape-key" onClick={close} aria-label="关闭搜索"><kbd>Esc</kbd></button>
+      <button type="button" className="escape-key" onClick={close} aria-label="关闭搜索" data-tooltip="关闭搜索" data-tooltip-shortcut="Esc"><kbd>Esc</kbd></button>
     </div>
     {!commands && <div className="search-filters" aria-label="搜索筛选">
       <label className={rootFilter ? 'applied' : ''}>目录<select aria-label="搜索目录" value={rootId} onChange={event => setRoot(event.target.value)}>
@@ -188,7 +188,7 @@ export function CommandPalette({ close, newTarget }: { close: () => void; newTar
             </span>
           </div>
           {primary && hit.matches.length > 1 && <button type="button" className="icon-button result-expand"
-            title={label} aria-label={`${label}：${hit.name}`} aria-expanded={expanded.has(hit.docId)}
+            data-tooltip={label} data-tooltip-shortcut={expanded.has(hit.docId) ? '⌥←' : '⌥→'} aria-label={`${label}：${hit.name}`} aria-expanded={expanded.has(hit.docId)}
             onClick={() => toggleMatches(hit.docId, i, !expanded.has(hit.docId))}><ChevronRight /></button>}
         </div>
       })}
