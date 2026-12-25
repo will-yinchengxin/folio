@@ -473,9 +473,8 @@ kbd {
 }
 
 .rail { overflow: visible; }
-.appearance-anchor { position: relative; }
-.appearance-menu, .more-popup { position: absolute; z-index: 20; min-width: 210px; padding: 6px; border: 1px solid var(--border); border-radius: var(--radius-menu); background: var(--surface); box-shadow: var(--shadow); }
-.appearance-menu { left: 42px; bottom: 0; }
+.appearance-menu, .more-popup { padding: 6px; border: 1px solid var(--border); border-radius: var(--radius-menu); background: var(--surface); box-shadow: var(--shadow); }
+.appearance-menu { min-width: 210px; }
 .appearance-menu button, .more-popup button { display: flex; align-items: center; gap: 10px; width: 100%; padding: 7px 8px; border: 0; border-radius: var(--radius-control); background: transparent; text-align: left; }
 .appearance-menu button:hover, .more-popup button:where(:not(:disabled)):hover, .appearance-menu button[aria-checked=true] { background: var(--selected); }
 .appearance-menu strong, .appearance-menu small { display: block; }
@@ -587,10 +586,11 @@ kbd {
 .document-tab:is(:hover, :focus-within, .active) .tab-menu-trigger { opacity: 1; }
 .tab-menu-trigger svg { width: 14px; height: 14px; }
 .tab-label svg[aria-label="已固定"] { color: var(--accent); }
-.tab-popup.more-popup {
-  position: fixed; right: auto; z-index: calc(var(--z-dialog) - 1); width: min(236px, calc(100vw - 12px));
-  min-width: 0; max-height: calc(100dvh - 12px); overflow: auto;
+.tab-popup.appearance-menu, .tab-popup.more-popup {
+  position: fixed; right: auto; bottom: auto; z-index: calc(var(--z-dialog) - 1);
+  max-height: calc(100dvh - 12px); overflow: auto;
 }
+.tab-popup.more-popup { width: min(236px, calc(100vw - 12px)); min-width: 0; }
 .tab-popup [aria-current="true"] { background: var(--selected); }
 .tab-popup svg { flex: none; width: 14px; height: 14px; }
 .tab-popup [role="separator"] { border-block-start: 1px solid var(--border); margin-block: 4px; }

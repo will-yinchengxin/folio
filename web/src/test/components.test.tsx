@@ -204,10 +204,13 @@ describe('Swiss Ink workbench interactions', () => {
 describe('appearance and compact workspace', () => {
   it('switches and persists each appearance through the rail and command palette', async () => {
     const { backend, store } = await start()
+    const trigger = screen.getByRole('button', { name: '外观主题' })
     expect(document.documentElement.dataset.theme).toBe('native')
     for (const [name, theme] of [['暖白纸张', 'paper'], ['专业效率', 'pro'], ['石墨深色', 'graphite'], ['现代原生', 'native'], ['跟随系统', 'auto']] as const) {
-      fireEvent.click(screen.getByRole('button', { name: '外观主题' }))
+      fireEvent.click(trigger)
       fireEvent.click(screen.getByRole('menuitemradio', { name: new RegExp(name) }))
+      expect(screen.queryByRole('menu', { name: '外观主题' })).not.toBeInTheDocument()
+      expect(trigger).toHaveFocus()
       expect(store.getState().prefs.theme).toBe(theme)
       expect(document.documentElement.dataset.theme).toBe(theme === 'auto' ? 'native' : theme)
       await waitFor(() => expect(backend.requests('prefs/update').some((request: any) => request.preferences?.theme === theme)).toBe(true))
@@ -217,6 +220,114 @@ describe('appearance and compact workspace', () => {
     fireEvent.click(screen.getByRole('option', { name: /石墨深色/ }))
     expect(store.getState().prefs.theme).toBe('graphite')
   })
+
+  it('focuses the selected theme and toggles the menu from the trigger and its SVG', async () => {
+    await start(fakeBackend({ theme: 'paper' }))
+    const trigger = screen.getByRole('button', { name: '外观主题' })
+    const icon = trigger.querySelector('svg')!
+    expect(trigger).toHaveAttribute('aria-haspopup', 'menu')
+    expect(trigger).toHaveAttribute('aria-expanded', 'false')
+
+    for (const target of [trigger, icon]) {
+      fireEvent.click(trigger)
+      const menu = screen.getByRole('menu', { name: '外观主题' })
+      expect(trigger).toHaveAttribute('aria-expanded', 'true')
+      expect(within(menu).getAllByRole('menuitemradio')).toHaveLength(5)
+      expect(within(menu).getByRole('menuitemradio', { name: /暖白纸张/, checked: true })).toHaveFocus()
+
+      fireEvent.pointerDown(target)
+      act(() => trigger.focus())
+      expect(menu).toBeInTheDocument()
+      fireEvent.click(target)
+      expect(menu).not.toBeInTheDocument()
+      expect(trigger).toHaveAttribute('aria-expanded', 'false')
+    }
+  })
+
+  it('dismisses the appearance menu on outside pointerdown, focus departure, window blur, and zen mode', async () => {
+    const { store } = await start()
+    const trigger = screen.getByRole('button', { name: '外观主题' })
+    const stopPointerDown = vi.fn()
+    render(<div onPointerDown={event => { event.stopPropagation(); stopPointerDown() }}><button>外部按钮</button></div>)
+    const outside = screen.getByRole('button', { name: '外部按钮' })
+
+    for (const dismiss of [
+      () => fireEvent.pointerDown(document.body),
+      () => fireEvent.pointerDown(outside),
+      () => act(() => outside.focus()),
+      () => fireEvent.blur(window),
+      () => act(() => store.getState().setZenMode(true)),
+    ]) {
+      fireEvent.click(trigger)
+      const menu = screen.getByRole('menu', { name: '外观主题' })
+      dismiss()
+      expect(menu).not.toBeInTheDocument()
+      expect(trigger).toHaveAttribute('aria-expanded', 'false')
+    }
+
+    expect(stopPointerDown).toHaveBeenCalledOnce()
+    act(() => store.getState().setZenMode(false))
+    expect(screen.queryByRole('menu', { name: '外观主题' })).not.toBeInTheDocument()
+    expect(trigger).toHaveAttribute('aria-expanded', 'false')
+  })
+
+  it('navigates the five themes and restores trigger focus on Escape and Tab', async () => {
+    await start(fakeBackend({ theme: 'paper' }))
+    const trigger = screen.getByRole('button', { name: '外观主题' })
+    fireEvent.click(trigger)
+    const menu = screen.getByRole('menu', { name: '外观主题' })
+    const items = within(menu).getAllByRole('menuitemradio')
+    expect(items[1]).toHaveFocus()
+
+    for (const [key, index] of [['ArrowDown', 2], ['ArrowUp', 1], ['End', 4], ['ArrowDown', 0], ['ArrowUp', 4], ['Home', 0]] as const) {
+      fireEvent.keyDown(document.activeElement!, { key })
+      expect(items[index]).toHaveFocus()
+    }
+
+    expect(fireEvent.keyDown(items[0], { key: 'Escape' })).toBe(false)
+    expect(menu).not.toBeInTheDocument()
+    expect(trigger).toHaveFocus()
+    expect(trigger).toHaveAttribute('aria-expanded', 'false')
+
+    fireEvent.click(trigger)
+    const reopened = screen.getByRole('menu', { name: '外观主题' })
+    expect(fireEvent.keyDown(document.activeElement!, { key: 'Tab' })).toBe(false)
+    expect(reopened).not.toBeInTheDocument()
+    expect(trigger).toHaveFocus()
+    expect(trigger).toHaveAttribute('aria-expanded', 'false')
+  })
+
+  it('positions the appearance menu to the right with bottom alignment and clamps it on resize', async () => {
+    await start()
+    const trigger = screen.getByRole('button', { name: '外观主题' })
+    const triggerRect = vi.spyOn(trigger, 'getBoundingClientRect').mockReturnValue(new DOMRect(12, 300, 32, 32))
+    fireEvent.click(trigger)
+    const menu = screen.getByRole('menu', { name: '外观主题' })
+    Object.defineProperties(menu, {
+      offsetWidth: { value: 210 },
+      offsetHeight: { value: 180 },
+    })
+    fireEvent.resize(window)
+    expect(menu).toHaveStyle({ left: '50px', top: '152px' })
+
+    const { innerWidth, innerHeight } = window
+    try {
+      Object.assign(window, { innerWidth: 245, innerHeight: 210 })
+      fireEvent.resize(window)
+      expect(menu).toHaveStyle({ left: '29px', top: '24px' })
+
+      triggerRect.mockReturnValue(new DOMRect(12, 8, 32, 32))
+      fireEvent.resize(window)
+      expect(menu).toHaveStyle({ left: '29px', top: '6px' })
+      Object.assign(window, { innerWidth: 4, innerHeight: 4 })
+      fireEvent.resize(window)
+      expect(menu).toHaveStyle({ left: '6px', top: '6px' })
+    } finally {
+      Object.assign(window, { innerWidth, innerHeight })
+      triggerRect.mockRestore()
+    }
+  })
+
   it('switches writing and source modes without replacing the editor, and keeps the status compact', async () => {
     const { store } = await start()
     expect(store.getState().prefs.outlineOpen).toBe(false)

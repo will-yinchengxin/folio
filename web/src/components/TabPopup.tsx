@@ -5,6 +5,7 @@ export interface TabPopupAnchor {
   trigger: HTMLElement
   point?: { x: number; y: number }
   align?: 'left' | 'right'
+  placement?: 'below' | 'right-end'
 }
 
 export function TabPopup({ anchor, label, close, children, className = 'tab-popup more-popup' }: {
@@ -18,8 +19,10 @@ export function TabPopup({ anchor, label, close, children, className = 'tab-popu
     const element = menu.current!
     const position = () => {
       const rect = anchor.trigger.getBoundingClientRect()
-      const x = anchor.point?.x ?? (anchor.align === 'right' ? rect.right - element.offsetWidth : rect.left)
-      const y = anchor.point?.y ?? rect.bottom + 4
+      const rightEnd = anchor.placement === 'right-end'
+      const belowX = anchor.align === 'right' ? rect.right - element.offsetWidth : rect.left
+      const x = anchor.point?.x ?? (rightEnd ? rect.right + 6 : belowX)
+      const y = anchor.point?.y ?? (rightEnd ? rect.bottom - element.offsetHeight : rect.bottom + 4)
       element.style.left = `${Math.max(6, Math.min(x, window.innerWidth - element.offsetWidth - 6))}px`
       element.style.top = `${Math.max(6, Math.min(y, window.innerHeight - element.offsetHeight - 6))}px`
     }
@@ -28,7 +31,7 @@ export function TabPopup({ anchor, label, close, children, className = 'tab-popu
     }
     const blur = () => dismiss.current()
     position()
-    const initial = element.querySelector<HTMLElement>('[aria-current="true"]') ??
+    const initial = element.querySelector<HTMLElement>('[aria-current="true"], [aria-checked="true"]') ??
       element.querySelector<HTMLButtonElement>('button:not(:disabled)') ?? element
     initial.focus()
     document.addEventListener('pointerdown', outside, true)
