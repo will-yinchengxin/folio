@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    path::Path,
+    path::{Path, PathBuf},
 };
 use walkdir::WalkDir;
 
@@ -54,25 +54,35 @@ impl Entry {
     fn candidate(&self, id: &str) -> Value {
         json!({"docId":id,"name":self.name,"rootName":self.root_name,"relPath":self.rel})
     }
-    fn matches(&self, words: &[&str], snippets: bool) -> (usize, Vec<Value>) {
-        if words.is_empty() {
-            return (1, vec![]);
+    fn rank(&self, query: &str, path_match: bool) -> u8 {
+        let name = self.folded_path.rsplit('/').next().unwrap();
+        if query.is_empty() || name == query || name.strip_suffix(&self.ext) == Some(query) {
+            0
+        } else if name.starts_with(query) {
+            1
+        } else if name.contains(query) {
+            2
+        } else if path_match {
+            3
+        } else {
+            4
         }
+    }
+    fn snippets(&self, words: &[&str]) -> (Vec<Value>, bool) {
         let mut title = "";
-        let mut count = 0;
         let mut matches = vec![];
         for (i, (line, folded)) in self.text.lines().zip(self.folded.lines()).enumerate() {
             if let Some(heading) = metadata::heading_title(line) {
                 title = heading;
             }
             if words.iter().any(|s| folded.contains(s)) {
-                count += 1;
-                if snippets && count <= 8 {
-                    matches.push(json!({"lineNumber":i+1,"line":line.chars().take(1000).collect::<String>(),"sectionTitle":title.chars().take(256).collect::<String>()}));
+                if matches.len() == 8 {
+                    return (matches, true);
                 }
+                matches.push(json!({"lineNumber":i+1,"line":line.chars().take(1000).collect::<String>(),"sectionTitle":title.chars().take(256).collect::<String>()}));
             }
         }
-        (count.max(1), matches)
+        (matches, false)
     }
 }
 
@@ -81,6 +91,7 @@ pub struct WorkspaceIndex {
     docs: BTreeMap<String, Entry>,
     folders: BTreeSet<String>,
     online: BTreeSet<String>,
+    incomplete: HashMap<String, BTreeSet<PathBuf>>,
     tags: BTreeMap<String, BTreeSet<String>>,
     names: HashMap<String, BTreeSet<String>>,
     incoming: HashMap<String, BTreeSet<String>>,
@@ -194,6 +205,7 @@ impl WorkspaceIndex {
     pub fn unmount(&mut self, root: &str) {
         let prefix = format!("{root}:");
         self.online.remove(root);
+        self.incomplete.remove(root);
         self.folders.retain(|id| !id.starts_with(&prefix));
         for id in self
             .docs
@@ -210,9 +222,60 @@ impl WorkspaceIndex {
             entry.root_name.clone_from(&root.name);
         }
     }
+    // Scans decode lazily after the version check. Saves already have normalized text.
+    pub(crate) fn index_document(
+        &mut self,
+        root: &Root,
+        rel: &str,
+        id: String,
+        version: String,
+        load: impl FnOnce() -> (String, u64),
+        events: Option<&mut Vec<WorkspaceEvent>>,
+    ) -> bool {
+        if self.docs.get(&id).is_some_and(|old| old.version == version) {
+            return false;
+        }
+        let added = !self.docs.contains_key(&id);
+        self.drop_doc(&id);
+        let (text, mtime) = load();
+        let kind = registry::lookup(rel).unwrap().kind;
+        let entry = Entry {
+            root: root.id.clone(),
+            root_name: root.name.clone(),
+            rel: rel.into(),
+            name: rel.rsplit('/').next().unwrap().into(),
+            ext: registry::extension(rel),
+            kind,
+            folded_path: rel.to_lowercase(),
+            folded: text.to_lowercase(),
+            metadata: metadata::for_index(&text, kind),
+            text,
+            version: version.clone(),
+        };
+        self.edges(&id, &entry, true);
+        if let Some(events) = events {
+            events.push(WorkspaceEvent::doc(&root.id, &id, Some((version, mtime))));
+        }
+        self.docs.insert(id, entry);
+        added
+    }
     // Walk only the affected subtree. Do not follow symlinks (including
     // the start of a walk), and compare content hashes before emitting.
     pub fn refresh(&mut self, r: &Root, rel: &str) -> Vec<WorkspaceEvent> {
+        let mut events = vec![];
+        self.scan(r, rel, Some(&mut events));
+        events
+    }
+    pub(crate) fn scan(&mut self, r: &Root, rel: &str, events: Option<&mut Vec<WorkspaceEvent>>) {
+        self.scan_after_probe(r, rel, security::online(&r.path), events);
+    }
+    fn scan_after_probe(
+        &mut self,
+        r: &Root,
+        rel: &str,
+        online: bool,
+        mut events: Option<&mut Vec<WorkspaceEvent>>,
+    ) {
         let key = format!("{}:{rel}", r.id);
         let prefix = if rel.is_empty() {
             key.clone()
@@ -238,19 +301,34 @@ impl WorkspaceIndex {
         if self.folders.contains(&key) {
             dirs.insert(key);
         }
-        let mut events = vec![];
-        let online = security::online(&r.path);
         let mut changed = online != self.online.contains(&r.id);
         update_set(&mut self.online, &r.id, online);
-        let start = if rel.is_empty() {
+        const MAX_DEPTH: usize = 128;
+        let depth = Path::new(rel).components().count();
+        let mut failed = BTreeSet::new();
+        let start = if !online {
+            failed.insert(PathBuf::new());
+            None
+        } else if depth > MAX_DEPTH {
+            failed.insert(Path::new(rel).components().take(MAX_DEPTH).collect());
+            None
+        } else if rel.is_empty() {
             Some(r.path.clone())
         } else {
-            security::resolve(&r.path, rel, r.repository).ok()
+            match security::resolve(&r.path, rel, r.repository) {
+                Ok(path) => Some(path),
+                // A forbidden symlink or a case-only rename no longer belongs in the index.
+                Err(e) if e.status() == 400 => None,
+                Err(_) => {
+                    failed.insert(PathBuf::from(rel));
+                    None
+                }
+            }
         };
-        if online && let Some(start) = start {
-            let walk = WalkDir::new(start)
+        if let Some(start) = start {
+            let walk = WalkDir::new(&start)
                 .follow_root_links(false)
-                .max_depth(128)
+                .max_depth(MAX_DEPTH - depth)
                 .into_iter()
                 .filter_entry(|e| {
                     e.path() == r.path
@@ -258,7 +336,34 @@ impl WorkspaceIndex {
                             security::allowed(s, r.repository && e.path().parent() == Some(&r.path))
                         })
                 });
-            for item in walk.flatten() {
+            for item in walk {
+                let item = match item {
+                    Ok(item) => item,
+                    // A missing subtree only confirms deletion while its mount is online.
+                    // Losing the mount after the initial probe must preserve the index.
+                    Err(e)
+                        if e.depth() == 0
+                            && e.io_error()
+                                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+                            && matches!(start.try_exists(), Ok(false)) =>
+                    {
+                        if !security::online(&r.path) {
+                            changed |= self.online.remove(&r.id);
+                            failed.insert(PathBuf::new());
+                        } else if rel.is_empty() {
+                            failed.insert(PathBuf::new());
+                        }
+                        continue;
+                    }
+                    Err(e) => {
+                        let path = e
+                            .path()
+                            .and_then(|p| p.strip_prefix(&r.path).ok())
+                            .unwrap_or(Path::new(rel));
+                        failed.insert(path.to_owned());
+                        continue;
+                    }
+                };
                 let Some(path) = item
                     .path()
                     .strip_prefix(&r.path)
@@ -272,59 +377,72 @@ impl WorkspaceIndex {
                 }
                 let id = format!("{}:{path}", r.id);
                 if item.file_type().is_dir() {
+                    if depth + item.depth() >= MAX_DEPTH {
+                        failed.insert(PathBuf::from(path));
+                    }
                     dirs.remove(&id);
                     changed |= self.folders.insert(id);
                     continue;
                 }
-                let Some(fmt) = registry::lookup(path) else {
-                    continue;
-                };
-                if !item.file_type().is_file() {
+                if !item.file_type().is_file() || registry::lookup(path).is_none() {
                     continue;
                 }
                 docs.remove(&id);
                 let raw = fileio::read(item.path(), fileio::MAX_BYTES);
-                let version = raw.as_ref().map(|b| fileio::digest(b)).unwrap_or_default();
-                let mtime = item
-                    .metadata()
-                    .map(|m| fileio::mtime(&m))
-                    .unwrap_or_default();
-                if self.docs.get(&id).is_some_and(|old| old.version == version) {
-                    continue;
+                if raw.as_ref().is_err_and(|e| e.status() != 400) {
+                    failed.insert(PathBuf::from(path));
+                    if self.docs.contains_key(&id) {
+                        continue;
+                    }
                 }
-                changed |= !self.docs.contains_key(&id);
-                self.drop_doc(&id);
-                let text = raw.and_then(|b| fileio::decode(&b)).unwrap_or_default();
-                let entry = Entry {
-                    root: r.id.clone(),
-                    root_name: r.name.clone(),
-                    rel: path.into(),
-                    name: item.file_name().to_string_lossy().into_owned(),
-                    ext: registry::extension(path),
-                    kind: fmt.kind,
-                    folded_path: path.to_lowercase(),
-                    folded: text.to_lowercase(),
-                    metadata: metadata::for_index(&text, fmt.kind),
-                    text,
-                    version: version.clone(),
-                };
-                self.edges(&id, &entry, true);
-                events.push(WorkspaceEvent::doc(&r.id, &id, Some((version, mtime))));
-                self.docs.insert(id, entry);
+                let version = raw.as_ref().map(|b| fileio::digest(b)).unwrap_or_default();
+                let notify = events.is_some();
+                changed |= self.index_document(
+                    r,
+                    path,
+                    id,
+                    version,
+                    || {
+                        let text = raw.and_then(|b| fileio::decode(&b)).unwrap_or_default();
+                        let mtime = if notify {
+                            item.metadata()
+                                .map(|m| fileio::mtime(&m))
+                                .unwrap_or_default()
+                        } else {
+                            0
+                        };
+                        (text, mtime)
+                    },
+                    events.as_deref_mut(),
+                );
             }
         }
+        if !failed.is_empty() {
+            let confirmed = |id: &String| {
+                let path = Path::new(&id[r.id.len() + 1..]);
+                !path.ancestors().any(|p| failed.contains(p))
+            };
+            docs.retain(confirmed);
+            dirs.retain(confirmed);
+        }
+        let incomplete = self.incomplete.entry(r.id.clone()).or_default();
+        let was_complete = incomplete.is_empty();
+        incomplete.retain(|path| !path.starts_with(rel));
+        incomplete.extend(failed);
+        changed |= was_complete != incomplete.is_empty();
         changed |= !docs.is_empty() || !dirs.is_empty();
         for id in dirs {
             self.folders.remove(&id);
         }
         for id in docs {
             self.drop_doc(&id);
-            events.push(WorkspaceEvent::doc(&r.id, &id, None));
+            if let Some(events) = &mut events {
+                events.push(WorkspaceEvent::doc(&r.id, &id, None));
+            }
         }
-        if changed {
+        if changed && let Some(events) = events {
             events.push(WorkspaceEvent::tree(Some(&r.id)))
         }
-        events
     }
     pub fn default_doc<'a>(&'a self, roots: &[Root], preferred: Option<&str>) -> Option<&'a str> {
         for id in preferred.into_iter().chain([crate::workspace::LEGACY]) {
@@ -376,7 +494,11 @@ impl WorkspaceIndex {
         tree["children"] = Value::Array(children);
         tree["fileCount"] = json!(count);
         tree["folderCount"] = json!(folders);
-        tree["truncated"] = json!(false);
+        tree["truncated"] = json!(
+            self.incomplete
+                .get(&r.id)
+                .is_some_and(|paths| !paths.is_empty())
+        );
         (root, tree)
     }
     pub fn tags(&self, root: Option<&str>) -> Vec<Value> {
@@ -471,13 +593,16 @@ impl WorkspaceIndex {
         )
     }
     pub fn search(&self, s: &Search) -> Value {
-        let folded = s.query.to_lowercase();
-        let words: Vec<_> = folded.split_whitespace().collect();
+        const LIMIT: usize = 60;
+        let folded = s.query.trim().to_lowercase();
+        let words: BTreeSet<_> = folded.split_whitespace().collect();
+        let words: Vec<_> = words.into_iter().collect();
         let ext = s
             .ext
             .as_ref()
             .map(|e| format!(".{}", e.trim_start_matches('.').to_lowercase()));
-        let (mut results, mut total, mut hits, mut truncated) = (vec![], 0, 0, false);
+        let mut ranked = BTreeMap::new();
+        let (mut total, mut hits) = (0usize, 0usize);
         for (id, d) in &self.docs {
             if s.root_id.as_ref().is_some_and(|r| *r != d.root)
                 || s.kind.as_deref().is_some_and(|k| k != d.kind)
@@ -488,28 +613,40 @@ impl WorkspaceIndex {
             {
                 continue;
             }
-            let mut path = true;
-            if !words.iter().all(|w| {
-                if d.folded_path.contains(w) {
-                    return true;
-                }
-                path = false;
-                d.folded.contains(w)
+            let mut path = !words.is_empty();
+            let mut count = 0usize;
+            if !words.iter().all(|&word| {
+                let in_path = d.folded_path.contains(word);
+                path &= in_path;
+                let occurrences = d.folded.matches(word).count();
+                count += occurrences;
+                in_path || occurrences > 0
             }) {
                 continue;
             }
             total += 1;
-            let (count, matches) = d.matches(&words, total <= 60);
-            truncated |= count > 8 || total > 60;
             hits += count;
-            if total <= 60 {
-                let mut result = d.node(id);
-                result["rootName"] = json!(d.root_name);
-                result["filenameMatch"] = json!(path);
-                result["matchCount"] = json!(count);
-                result["matches"] = json!(matches);
-                results.push(result);
+            let key = (d.rank(&folded, path), std::cmp::Reverse(count), &d.rel, id);
+            ranked.insert(key, (d, path, count));
+            if ranked.len() > LIMIT {
+                ranked.pop_last();
             }
+        }
+        let mut truncated = total > LIMIT;
+        let mut results = Vec::with_capacity(ranked.len());
+        for ((_, _, _, id), (d, path, count)) in ranked {
+            let (matches, more) = if count > 0 {
+                d.snippets(&words)
+            } else {
+                (vec![], false)
+            };
+            truncated |= more;
+            let mut result = d.node(id);
+            result["rootName"] = json!(d.root_name);
+            result["filenameMatch"] = json!(path);
+            result["matchCount"] = json!(count);
+            result["matches"] = Value::Array(matches);
+            results.push(result);
         }
         json!({"query":s.query,"totalDocs":total,"totalMatches":hits,"truncated":truncated,"results":results})
     }
@@ -609,5 +746,46 @@ impl WorkspaceIndex {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn root_disappearing_after_probe_preserves_index_until_reconnected() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let path = base.join("mount");
+        fs::create_dir_all(path.join("folder")).unwrap();
+        fs::write(path.join("folder/note.md"), "# Note").unwrap();
+        let root: Root = serde_json::from_value(json!({
+            "id":"r", "name":"Mount", "path":path, "readOnly":false
+        }))
+        .unwrap();
+        let mut index = WorkspaceIndex::default();
+        index.refresh(&root, "");
+        let online = security::online(&path);
+        assert!(online);
+        assert!(index.docs.contains_key("r:folder/note.md"));
+
+        fs::rename(&path, base.join("offline")).unwrap();
+        let mut events = vec![];
+        index.scan_after_probe(&root, "", online, Some(&mut events));
+        assert!(!events.iter().any(|e| e.kind == "doc_deleted"));
+        assert!(index.docs.contains_key("r:folder/note.md"));
+        assert!(index.folders.contains("r:folder"));
+        assert!(index.incomplete["r"].contains(Path::new("")));
+        assert!(index.has_offline_roots(std::slice::from_ref(&root)));
+
+        fs::rename(base.join("offline"), &path).unwrap();
+        index.refresh(&root, "");
+        assert!(index.incomplete["r"].is_empty());
+        fs::remove_file(path.join("folder/note.md")).unwrap();
+        let events = index.refresh(&root, "folder/note.md");
+        assert!(events.iter().any(|e| e.kind == "doc_deleted"));
+        assert!(!index.docs.contains_key("r:folder/note.md"));
     }
 }

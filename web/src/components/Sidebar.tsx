@@ -20,8 +20,8 @@ export function Sidebar({ newTarget, compact }: { newTarget: TreeTarget | null; 
   const setModal = useWorkbench(state => state.setModal)
   const ready = useWorkbench(state => state.ready)
   const openDailyNote = useWorkbench(state => state.openDailyNote)
-  if (closed && (!compact || compactPanel !== 'sidebar')) return null
-  return <aside className="sidebar panel" hidden={compact && compactPanel !== 'sidebar'} inert={zenMode} aria-hidden={zenMode || undefined} aria-label={titles[rail]}>
+  if (closed && (!compact || compactPanel !== 'sidebar')) return <aside id="folio-sidebar" hidden />
+  return <aside id="folio-sidebar" className="sidebar panel" hidden={compact && compactPanel !== 'sidebar'} inert={zenMode} aria-hidden={zenMode || undefined} aria-label={titles[rail]}>
     <div className="panel-heading">
       <h2>{titles[rail]}</h2>
       <div className={rail === 'files' ? 'toolbar files-toolbar' : 'toolbar'}>

@@ -125,12 +125,17 @@ pub fn resolve(base: &Path, rel: &str, repository: bool) -> Result<PathBuf> {
         if next.is_symlink() {
             return Err(Error::invalid("禁止访问符号链接"));
         }
-        if next.try_exists()?
-            && !fs::read_dir(&path)?
-                .filter_map(|e| e.ok())
-                .any(|e| e.file_name() == part)
-        {
-            return Err(Error::invalid("路径大小写不符"));
+        if next.try_exists()? {
+            let mut found = false;
+            for entry in fs::read_dir(&path)? {
+                if entry?.file_name() == part {
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return Err(Error::invalid("路径大小写不符"));
+            }
         }
         path = next;
     }

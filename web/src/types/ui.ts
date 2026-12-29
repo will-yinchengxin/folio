@@ -22,6 +22,7 @@ export interface InlineEdit {
 export interface Tab {
   id: string
   pinned?: boolean
+  editorRevision?: number
   document: DocumentResult | null
   text: string
   baseVersion: string
@@ -62,4 +63,4 @@ export type ModalState =
   | { type: 'restore' | 'trash-delete'; item: TrashItem }
   | { type: 'history'; docId: string }
   | { type: 'disk-version'; docId: string }
-  | { type: 'discard' | 'save-empty' | 'close-tab'; docId: string }
+  | { type: 'discard' | 'discard-orphan' | 'save-empty' | 'close-tab'; docId: string }

@@ -28,26 +28,28 @@ export interface TreeRow {
   key: string
   depth: number
   parent: number
+  position: number
+  siblings: number
   open: boolean
   writable: boolean
 }
 
 export function visibleRows(roots: RootNode[], expanded: Record<string, boolean>, searching: boolean, files?: FileNode[]) {
   const rows: TreeRow[] = []
-  function append(node: Node, root: RootNode, depth: number, parent: number) {
+  function append(node: Node, root: RootNode, depth: number, parent: number, position: number, siblings: number) {
     const key = node.type === 'file' ? node.docId : root.id + ':' + (node.type === 'folder' ? node.relPath : '')
     const open = node.type !== 'file' && (expanded[key] ?? (searching || node.type === 'root'))
     const writable = root.exists && !root.readOnly && !node.readOnly && (parent < 0 || rows[parent].writable)
     const index = rows.length
-    rows.push({ node, root, key, depth, parent, open, writable })
-    if (node.type !== 'file' && open) node.children.forEach(child => append(child, root, depth + 1, index))
+    rows.push({ node, root, key, depth, parent, position, siblings, open, writable })
+    if (node.type !== 'file' && open) node.children.forEach((child, i) => append(child, root, depth + 1, index, i + 1, node.children.length))
   }
   if (files) {
     const byId = new Map(roots.map(root => [root.id, root]))
-    for (const file of files) {
+    files.forEach((file, i) => {
       const root = byId.get(file.rootId)
-      if (root) append(file, root, 0, -1)
-    }
-  } else roots.forEach(root => append(root, root, 0, -1))
+      if (root) append(file, root, 0, -1, i + 1, files.length)
+    })
+  } else roots.forEach((root, i) => append(root, root, 0, -1, i + 1, roots.length))
   return rows
 }

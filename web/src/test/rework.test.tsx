@@ -1,10 +1,11 @@
+import { HistoryModal } from '../features/diff/HistoryModal'
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { App } from '../App'
 import { AssetsPanel } from '../components/AssetsPanel'
 import { PreferencesDialog } from '../components/PreferencesDialog'
 import { markdownParser } from '../features/outline/outlineParser'
-import { markdownHtml } from '../features/reader/markdownPipeline'
+import { markdownFeatures, markdownHtml } from '../features/reader/markdownPipeline'
 import { createDraftStore, draftPrefix } from '../store/drafts'
 import { createWorkbenchStore, WorkbenchContext, type WorkbenchStore } from '../store/workbenchStore'
 import { alpha, beta, bootstrapResponse, docResponse, fakeBackend, removed } from './fixtures'
@@ -157,7 +158,15 @@ it('retains, copies, saves as and discards debounced input after a remote rename
   await waitFor(() => expect(b.state().activeDocId).toBe(copy))
   expect(b.backend.requests('doc/create')[0]).toMatchObject({ name: 'Copy.md', content: 'latest' })
   await act(() => b.state().openDoc(alpha))
-  fireEvent.click(screen.getByText('关闭并丢弃草稿'))
+  const discard = screen.getByText('关闭并丢弃草稿')
+  const confirmation = () => within(screen.getByRole('dialog', { name: '放弃孤立草稿' }))
+  fireEvent.click(discard)
+  expect(confirmation().getByRole('button', { name: '取消' })).toHaveFocus()
+  fireEvent.click(confirmation().getByRole('button', { name: '取消' }))
+  expect(discard).toHaveFocus()
+  expect(b.state().tabs.find(tab => tab.id === alpha)).toMatchObject({ text: 'latest', orphaned: true })
+  fireEvent.click(discard)
+  await act(async () => { fireEvent.click(confirmation().getByRole('button', { name: '放弃孤立草稿' })) })
   expect(b.state().tabs.some(t => t.id === alpha)).toBe(false)
   expect(b.drafts.list()).toEqual([])
   expect(b.backend.requests('doc/save')).toEqual([])
@@ -213,8 +222,11 @@ it('offers the main editor image picker for structured TXT without markdown cont
   expect(screen.queryByText('沉浸写作')).toBeNull()
 })
 
-it('keeps math fences literal while rendering actual math and prose highlights', () => {
-  const html = markdownHtml(markdownParser.parse('```math\nx==y==\n```\n\n> ```math\n> a+b\n> ```\n\n$x$ ==prose=='))
+it('keeps math fences literal while rendering actual math and prose highlights', async () => {
+  const tree = markdownParser.parse('```math\nx==y==\n```\n\n> ```math\n> a+b\n> ```\n\n$x$ ==prose==')
+  const features = markdownFeatures(tree)
+  await features.pending
+  const html = markdownHtml(tree, features)
   const node = document.createElement('div')
   node.innerHTML = html
   expect(node.querySelectorAll('pre code.language-plaintext')).toHaveLength(2)
@@ -501,7 +513,15 @@ it('discards only the orphan owner’s latest draft after another window moves i
   expect(b.drafts.list(alpha)).toEqual([])
   expect(b.drafts.list(next).map(d => d.text).sort()).toEqual(['latest', 'other window'])
   render(<WorkbenchContext.Provider value={b.store}><App /></WorkbenchContext.Provider>)
-  fireEvent.click(screen.getByText('关闭并丢弃草稿'))
+  const discard = screen.getByText('关闭并丢弃草稿')
+  const confirmation = () => within(screen.getByRole('dialog', { name: '放弃孤立草稿' }))
+  fireEvent.click(discard)
+  expect(confirmation().getByRole('button', { name: '取消' })).toHaveFocus()
+  fireEvent.click(confirmation().getByRole('button', { name: '取消' }))
+  expect(discard).toHaveFocus()
+  expect(b.state().tabs.find(tab => tab.id === alpha)).toMatchObject({ text: 'latest', orphaned: true })
+  fireEvent.click(discard)
+  await act(async () => { fireEvent.click(confirmation().getByRole('button', { name: '放弃孤立草稿' })) })
   expect(b.state().tabs).toEqual([])
   expect(a.drafts.list()).toMatchObject([{ docId: next, ownerId: a.drafts.windowId, text: 'other window' }])
   expect(b.backend.requests('doc/save')).toEqual([])
@@ -572,4 +592,75 @@ it.each(['new', 'edit'] as const)('protects inline.title assets in %s sections f
   ])
   await expect(a.state().deleteAssets([id])).rejects.toThrow('草稿引用')
   expect(a.backend.requests('assets/delete')).toEqual([])
+})
+
+it('reattaches only a successful explicit save-as to the orphan’s original path', async () => {
+  const a = await start()
+  a.state().edit(alpha, 'recovered')
+  await a.state().onEvent({ type: 'doc_deleted', docId: alpha, rootId: 'default' })
+  const saved = docResponse(alpha, 'recovered', 'created')
+  a.backend.on('doc/create', () => ({ tree: [], doc: saved.doc }))
+  render(<WorkbenchContext.Provider value={a.store}><App /></WorkbenchContext.Provider>)
+  fireEvent.click(screen.getByText('另存为'))
+  fireEvent.change(screen.getByLabelText('名称'), { target: { value: 'Alpha.md' } })
+  fireEvent.change(screen.getByLabelText('目标文件夹'), { target: { value: 'folder' } })
+  await act(async () => { fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '另存为' })) })
+  expect(a.backend.requests('doc/create')).toEqual([{ rootId: 'default', folderPath: 'folder', name: 'Alpha.md', content: 'recovered' }])
+  expect(a.state().tabs[0]).toMatchObject({ dirty: false, orphaned: false, baseVersion: 'created', externalChanged: false,
+    document: { doc: saved.doc } })
+  expect(a.drafts.list()).toEqual([])
+})
+
+it.each([true, false])('rejects stale history confirmation when the draft owner advances (storage event %s)', async delivered => {
+  const a = await start()
+  a.state().edit(alpha, 'draft-1')
+  a.drafts.flush()
+  const b = await start()
+  expect(b.state().tabs[0].text).toBe('draft-1')
+  b.backend.on('doc/history', () => ({ docId: alpha, snapshots: [
+    { name: 'old', snapshotId: 's', original: false, size: 3, mtimeMs: 1 },
+  ] }))
+  b.backend.on('doc/preview', () => ({ snapshotId: 's', version: 'v', currentVersion: 'v1', readonly: false, text: 'old',
+    diff: { raw: '', hasChanges: false, added: 0, removed: 0, hunks: [] } }))
+  b.backend.on('doc/restore', () => docResponse(alpha, 'old', 'v2'))
+  render(<WorkbenchContext.Provider value={b.store}><HistoryModal docId={alpha} close={() => {}} /></WorkbenchContext.Provider>)
+  await screen.findByText('old')
+  fireEvent.click(screen.getByText('恢复快照'))
+  const confirm = screen.getByText('确认恢复')
+  a.state().edit(alpha, 'draft-2')
+  a.drafts.flush()
+  if (delivered) act(() => change(a.drafts.keyFor(alpha)))
+  await act(async () => { fireEvent.click(confirm) })
+  expect(b.backend.requests('doc/restore')).toEqual([])
+  expect(b.drafts.list()).toMatchObject([{ text: 'draft-2' }])
+  expect(screen.getByText(/请重新确认/)).toBeVisible()
+})
+
+it('clears the exact orphan revision even if a remote rename moved its storage key', async () => {
+  const a = await start(), b = await start()
+  b.state().edit(alpha, 'recovered')
+  await b.state().onEvent({ type: 'doc_deleted', docId: alpha, rootId: 'default' })
+  expect(a.drafts.move(alpha, beta)).toBe('stored')
+  a.drafts.set(alpha, { baseVersion: 'v1', text: 'another draft' })
+  b.backend.on('doc/create', () => ({ tree: [], doc: docResponse(alpha, 'recovered', 'created').doc }))
+  await b.state().create({ rootId: 'default', folderPath: 'folder' }, 'Alpha.md', false, 'recovered', b.state().tabs[0])
+  expect(b.state().tabs[0]).toMatchObject({ dirty: false, orphaned: false, baseVersion: 'created' })
+  expect(b.drafts.list()).toMatchObject([{ docId: alpha, text: 'another draft', ownerId: a.drafts.windowId }])
+})
+
+it('preserves a newer source published while doc/restore is in flight', async () => {
+  const a = await start()
+  a.drafts.set(alpha, { text: 'draft-1', baseVersion: 'v1' })
+  const b = await start()
+  const expected = b.state().captureRestore(b.state().tabs[0], 's')
+  b.backend.on('doc/restore', () => {
+    a.drafts.set(alpha, { text: 'draft-2', baseVersion: 'v1' })
+    change(a.drafts.keyFor(alpha))
+    const disk = docResponse(alpha, 'old', 'v2')
+    b.backend.docs.set(alpha, disk)
+    return disk
+  })
+  await expect(b.state().restoreSnapshot(alpha, 's', 'v1', false, expected)).rejects.toThrow(/保留草稿/)
+  expect(b.drafts.list()).toMatchObject([{ text: 'draft-2' }])
+  await waitFor(() => expect(b.state().tabs[0]).toMatchObject({ dirty: true, text: 'draft-2', externalChanged: true }))
 })

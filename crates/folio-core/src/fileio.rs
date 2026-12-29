@@ -20,7 +20,17 @@ pub fn mtime(meta: &fs::Metadata) -> u64 {
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_millis() as u64)
 }
+#[cfg(test)]
+thread_local! {
+    pub(crate) static READS: std::cell::RefCell<Option<Vec<std::path::PathBuf>>> = const { std::cell::RefCell::new(None) };
+}
 pub fn regular(path: &Path) -> Result<fs::File> {
+    #[cfg(test)]
+    READS.with_borrow_mut(|reads| {
+        if let Some(paths) = reads {
+            paths.push(path.to_owned());
+        }
+    });
     let parent = path.parent().ok_or_else(|| Error::invalid("缺少父目录"))?;
     if parent.canonicalize()? != parent {
         return Err(Error::invalid("父目录包含符号链接"));
@@ -56,14 +66,27 @@ pub(crate) fn read_file(f: fs::File, limit: usize) -> Result<Vec<u8>> {
     }
     Ok(bytes)
 }
-pub fn normalize(s: &str) -> Result<String> {
+fn validate(s: &str) -> Result<&str> {
     if s.contains('\0') || s.len() > MAX_BYTES {
         return Err(Error::invalid("仅支持 16 MiB 以内的 UTF-8 文本"));
     }
-    Ok(s.replace("\r\n", "\n").replace('\r', "\n"))
+    Ok(s)
+}
+fn normalize_endings(s: &str) -> String {
+    if s.contains('\r') {
+        s.replace("\r\n", "\n").replace('\r', "\n")
+    } else {
+        s.to_owned()
+    }
+}
+pub fn normalize(s: &str) -> Result<String> {
+    validate(s).map(normalize_endings)
 }
 pub fn decode(raw: &[u8]) -> Result<String> {
-    normalize(
+    validated_text(raw).map(normalize_endings)
+}
+pub(crate) fn validated_text(raw: &[u8]) -> Result<&str> {
+    validate(
         std::str::from_utf8(raw.strip_prefix(BOM).unwrap_or(raw))
             .map_err(|_| Error::invalid("文件不是 UTF-8 文本"))?,
     )

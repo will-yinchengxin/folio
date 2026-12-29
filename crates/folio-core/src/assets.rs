@@ -693,7 +693,7 @@ impl AssetStore {
         }))
     }
 
-    pub(crate) fn summary(&self, refs: &AssetReferences) -> Result<Value> {
+    pub(crate) fn summary(&self, refs: Option<&AssetReferences>) -> Result<Value> {
         let cache = self.index.read();
         if let Some(index) = cache.as_ref() {
             return Ok(build_summary(index, refs));
@@ -751,7 +751,7 @@ impl AssetStore {
                     .unwrap_or(0),
             )
         });
-        let summary = build_summary(&index, refs);
+        let summary = build_summary(&index, Some(refs));
         Ok(json!({ "items": items, "summary": summary }))
     }
 
@@ -956,10 +956,10 @@ impl AssetStore {
 }
 
 pub(crate) fn empty_summary() -> Value {
-    build_summary(&AssetIndex::default(), &AssetReferences::default())
+    build_summary(&AssetIndex::default(), None)
 }
 
-fn build_summary(index: &AssetIndex, refs: &AssetReferences) -> Value {
+fn build_summary(index: &AssetIndex, refs: Option<&AssetReferences>) -> Value {
     let mut total_count = 0usize;
     let mut total_bytes = 0u64;
     let mut saved_bytes = 0u64;
@@ -976,11 +976,13 @@ fn build_summary(index: &AssetIndex, refs: &AssetReferences) -> Value {
         if rec.trashed_at_ms.is_some() {
             trashed_count += 1;
             trashed_bytes += rec.size;
-        } else if refs.live.contains_key(&rec.id) || refs.snapshots.contains(&rec.id) {
-            referenced_count += 1;
-        } else if !refs.trash.contains_key(&rec.id) {
-            unreferenced_count += 1;
-            unreferenced_bytes += rec.size;
+        } else if let Some(refs) = refs {
+            if refs.live.contains_key(&rec.id) || refs.snapshots.contains(&rec.id) {
+                referenced_count += 1;
+            } else if !refs.trash.contains_key(&rec.id) {
+                unreferenced_count += 1;
+                unreferenced_bytes += rec.size;
+            }
         }
     }
 
@@ -993,6 +995,6 @@ fn build_summary(index: &AssetIndex, refs: &AssetReferences) -> Value {
         "unreferencedBytes": unreferenced_bytes,
         "trashedCount": trashed_count,
         "trashedBytes": trashed_bytes,
-        "offlineRoots": refs.offline_roots,
+        "offlineRoots": refs.is_some_and(|refs| refs.offline_roots),
     })
 }

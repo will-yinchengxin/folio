@@ -1,12 +1,12 @@
 import { useEffect, useState } from 'react'
 import { ApiError } from '../../api/client'
 import { Dialog } from '../../components/Dialog'
-import { errorMessage, useWorkbench, useWorkbenchStore } from '../../store/workbenchStore'
+import { errorMessage, type RestoreTarget, useWorkbench, useWorkbenchStore } from '../../store/workbenchStore'
 import type { PostRoutes, Snapshot } from '../../types/api'
 import { copyText } from '../../utils/clipboard'
 import { DiffView } from './DiffView'
 
-type Preview = PostRoutes['doc/preview'][1] & { diskVersion: string; readOnly: boolean }
+type Preview = PostRoutes['doc/preview'][1]
 export function HistoryModal({ docId, close }: { docId: string; close(): void }) {
   const store = useWorkbenchStore()
   const api = useWorkbench(s => s.api)
@@ -18,7 +18,8 @@ export function HistoryModal({ docId, close }: { docId: string; close(): void })
   const [preview, setPreview] = useState<Preview>()
   const [diff, setDiff] = useState(false)
   const [error, setError] = useState('')
-  const [confirm, setConfirm] = useState(false)
+  const [confirm, setConfirm] = useState<RestoreTarget>()
+  const draftRevision = useWorkbench(s => s.draftRevision)
   const [revision, setRevision] = useState(0)
 
   useEffect(() => {
@@ -35,33 +36,39 @@ export function HistoryModal({ docId, close }: { docId: string; close(): void })
     if (!selected) return
     const controller = new AbortController()
     const { signal } = controller
-    setConfirm(false)
+    setConfirm(undefined)
     setPreview(undefined)
-    void (async () => {
-      // Preview.version hashes the snapshot. Bracket its diff with disk version checks.
-      const before = await api.post('doc/check', { docId }, signal)
+    void api.previewSnapshot(docId, selected, signal).then(result => {
       if (signal.aborted) return
-      const result = await api.post('doc/preview', { docId, snapshotId: selected }, signal)
-      if (signal.aborted) return
-      const { doc } = await api.read(docId, signal)
-      if (signal.aborted) return
-      if (before.version !== doc.version) throw new Error('预览期间文件已变化，请刷新后再恢复')
       if (result.snapshotId !== selected) throw new Error('快照已变化，请刷新重试')
-      setPreview({ ...result, diskVersion: doc.version, readOnly: doc.readOnly })
-    })().catch(e => { if (!signal.aborted) setError(errorMessage(e)) })
+      setPreview(result)
+    }).catch(e => { if (!signal.aborted) setError(errorMessage(e)) })
     return () => controller.abort()
   }, [api, docId, selected, revision])
   const current = preview?.snapshotId === selected ? preview : undefined
+  useEffect(() => {
+    if (!confirm || tab?.saving) return
+    try { store.getState().checkRestore(docId, selected, confirm) }
+    catch (e) { setConfirm(undefined); setError(errorMessage(e)) }
+  }, [confirm, docId, selected, tab, draftRevision, store])
+
   async function apply() {
-    if (!current || current.readOnly || tab?.document?.doc.readOnly) return
-    if ((!current.text.trim() || tab?.dirty) && !confirm) return setConfirm(true)
+    if (!current || current.readonly || !tab?.document || tab.document.doc.readOnly) return
+    if ((!current.text.trim() || tab.dirty) && !confirm) {
+      setError('')
+      return setConfirm(store.getState().captureRestore(tab, selected))
+    }
     const epoch = store.getState().bootstrapEpoch
     try {
-      await restore(docId, selected, current.diskVersion, !current.text.trim())
+      const target = confirm ?? store.getState().captureRestore(tab, selected)
+      store.getState().checkRestore(docId, selected, target)
+      setConfirm(undefined)
+      await restore(docId, selected, current.currentVersion, !current.text.trim(), target)
       if (store.getState().bootstrapEpoch !== epoch || store.getState().tabs.find(t => t.id === docId)?.orphaned) return
       notify('已恢复快照')
       close()
     } catch (e) {
+      setConfirm(undefined)
       if (e instanceof ApiError && e.isConflict) {
         setPreview(undefined)
         setRevision(v => v + 1)
@@ -76,7 +83,7 @@ export function HistoryModal({ docId, close }: { docId: string; close(): void })
         {!items && !error && <p>正在读取快照…</p>}
         {items?.length === 0 && <p>暂无历史快照</p>}
         {items?.map(s => <button key={s.snapshotId} title={s.name} aria-pressed={selected === s.snapshotId}
-          onClick={() => { setSelected(s.snapshotId); setError(''); setConfirm(false) }}>
+          onClick={() => { setSelected(s.snapshotId); setError(''); setConfirm(undefined) }}>
           {s.original ? '初始版本' : new Date(s.mtimeMs).toLocaleString('zh-CN')}<small>{s.size.toLocaleString()} B</small>
         </button>)}
       </nav>
@@ -93,7 +100,7 @@ export function HistoryModal({ docId, close }: { docId: string; close(): void })
     <footer className="dialog-actions">
       {confirm && <span role="alert">{current?.text.trim() ? '恢复会丢弃当前草稿。' : '此快照会清空文档及草稿。'}</span>}
       <button className="button" disabled={!current} onClick={() => current && void copyText(current.text, notify)}>复制快照</button>
-      <button className="button primary" disabled={!current || !tab?.document || tab.saving || tab.document.doc.readOnly || current.readOnly}
+      <button key={confirm ? 'confirm' : 'restore'} className="button primary" disabled={!current || !tab?.document || tab.saving || tab.document.doc.readOnly || current.readonly}
         onClick={() => void apply()}>{confirm ? '确认恢复' : '恢复快照'}</button>
     </footer>
   </Dialog>

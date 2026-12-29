@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { ConfirmDialogs } from '../../components/ConfirmDialogs'
 import { Dialog } from '../../components/Dialog'
 import { errorMessage, useWorkbench, useWorkbenchStore } from '../../store/workbenchStore'
 import type { DocumentResult, PostRoutes } from '../../types/api'
@@ -7,7 +8,7 @@ import { DiffView } from './DiffView'
 
 export function ConflictModal({ docId, close }: { docId: string; close(): void }) {
   const store = useWorkbenchStore()
-  const { api, notify, readDisk, reload, save, useDiskVersion } = store.getState()
+  const { api, notify, readDisk, save, useDiskVersion } = store.getState()
   const tab = useWorkbench(state => state.tabs.find(item => item.id === docId))
   const draft = tab?.text ?? ''
   const [disk, setDisk] = useState<DocumentResult>()
@@ -15,6 +16,7 @@ export function ConflictModal({ docId, close }: { docId: string; close(): void }
   const [showText, setShowText] = useState(false)
   const [error, setError] = useState('')
   const [revision, setRevision] = useState(0)
+  const [discarding, setDiscarding] = useState(false)
   const [confirm, setConfirm] = useState(false)
   useEffect(() => {
     const controller = new AbortController()
@@ -45,7 +47,7 @@ export function ConflictModal({ docId, close }: { docId: string; close(): void }
     if (!current()?.dirty) close()
     else { setRevision(v => v + 1); notify('覆盖未完成，已保留草稿并刷新比较') }
   }
-  return <Dialog title="对照磁盘版本" close={close} wide>
+  return <><Dialog title="对照磁盘版本" close={close} wide>
     <div className="version-body conflict-body">
       <div className="toolbar">
         <button className="text-button" aria-pressed={!showText} onClick={() => setShowText(false)}>磁盘 → 草稿 Diff</button>
@@ -63,10 +65,9 @@ export function ConflictModal({ docId, close }: { docId: string; close(): void }
     <footer className="dialog-actions">
       {confirm && <span role="alert">继续将清空磁盘正文。</span>}
       <button className="button" onClick={() => void copyText(draft, notify)}>复制草稿</button>
-      <button className="button" disabled={tab?.saving} onClick={async () => {
-        const epoch = store.getState().bootstrapEpoch
-        await reload(docId, false)
-        if (store.getState().bootstrapEpoch === epoch && !current()?.dirty) close()
+      <button className="button" disabled={!tab?.dirty || tab.saving} onClick={event => {
+        event.currentTarget.focus()
+        setDiscarding(true)
       }}>放弃修改并重载</button>
       <button className="button" disabled={locked} onClick={() => {
         if (disk) useDiskVersion(docId, disk)
@@ -76,4 +77,7 @@ export function ConflictModal({ docId, close }: { docId: string; close(): void }
         {confirm ? '确认清空' : '以比较版本覆盖'}</button>
     </footer>
   </Dialog>
+    {discarding && <ConfirmDialogs modal={{ type: 'discard', docId }} close={() => setDiscarding(false)}
+      onConfirmed={() => { if (!current()?.dirty) close() }} />}
+  </>
 }

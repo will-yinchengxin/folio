@@ -37,7 +37,7 @@ const editor = () => EditorView.findFromDOM(screen.getByLabelText('文档编辑�
 const change = () => ({ type: 'doc_changed' as const, rootId: 'default', docId: alpha, version: 'v2', mtimeMs: 12 })
 
 describe('editor and interactive reader', () => {
-  it('updates cursor, keeps undo across theme changes and destroys it on document switch', async () => {
+  it('updates cursor, keeps each document’s undo across theme changes and tab switches', async () => {
     const { store } = await start('# First\nBody')
     click('编辑')
     await screen.findByLabelText('文档编辑器')
@@ -57,7 +57,10 @@ describe('editor and interactive reader', () => {
     expect(editor().state.doc.toString()).toBe('# Beta\n\nSee [[Alpha]]')
     await act(() => store.getState().openDoc(alpha))
     expect(editor().state.doc.toString()).toBe('# First\n新Body')
-    expect(undoDepth(editor().state)).toBe(0)
+    expect(undoDepth(editor().state)).toBe(1)
+    expect(editor().state.selection.main.anchor).toBe(9)
+    act(() => { expect(undo(editor())).toBe(true) })
+    expect(editor().state.doc.toString()).toBe('# First\nBody')
   })
   it('keeps text ranges and multiple cursors while the workbench records the main cursor', async () => {
     const { store } = await start('First line\nSecond line')
@@ -154,7 +157,7 @@ describe('editor and interactive reader', () => {
     fireEvent.keyDown(window, { key: 'f', metaKey: true })
     const input = screen.getByLabelText('文内查找')
     fireEvent.change(input, { target: { value: 'a+b' } })
-    expect(document.querySelectorAll('mark')).toHaveLength(2)
+    await waitFor(() => expect(document.querySelectorAll('mark')).toHaveLength(2))
     fireEvent.keyDown(input, { key: 'Enter' })
     expect(document.querySelector('.current-hit')).toHaveTextContent('A+B')
     fireEvent.keyDown(input, { key: 'Escape' })
@@ -208,7 +211,7 @@ describe('version dialogs', () => {
       { name: 'v', snapshotId: 'snap', original: true, size: 10, mtimeMs: 1 },
     ] }))
     ctx.backend.on('doc/check', () => ({ docId: alpha, version: 'v1', exists: true, mtimeMs: 1 }))
-    ctx.backend.on('doc/preview', () => ({ snapshotId: 'snap', text, version: 'snapshot-hash', diff }))
+    ctx.backend.on('doc/preview', () => ({ snapshotId: 'snap', text, version: 'snapshot-hash', currentVersion: 'v1', readonly: false, diff }))
     ctx.backend.on('doc/restore', () => docResponse(alpha, text, 'v3'))
     click('更多')
     fireEvent.click(screen.getByRole('menuitem', { name: '历史快照' }))
@@ -220,6 +223,9 @@ describe('version dialogs', () => {
   }
   it('previews a snapshot, compares with paired line numbers and restores against the disk hash', async () => {
     const { store, backend } = await history('snapshot body')
+    expect(backend.requests('doc/preview')).toEqual([{ docId: alpha, snapshotId: 'snap', includeUnified: false }])
+    expect(backend.requests('doc/check')).toEqual([])
+    expect(backend.requests('doc/read')).toEqual([{ docId: alpha }])
     click('磁盘 → 快照 Diff')
     expect(screen.getByText('old line')).toBeVisible()
     click('双栏')
@@ -262,10 +268,32 @@ describe('version dialogs', () => {
   it('reloads the latest file and clears the draft without saving', async () => {
     const { backend, store } = await conflict()
     const modal = within(screen.getByRole('dialog'))
-    fireEvent.click(modal.getByText('放弃修改并重载'))
+    const discard = modal.getByText('放弃修改并重载')
+    fireEvent.click(discard)
+    const confirmation = () => within(screen.getByRole('dialog', { name: '放弃草稿' }))
+    expect(confirmation().getByRole('button', { name: '取消' })).toHaveFocus()
+    fireEvent.click(confirmation().getByRole('button', { name: '取消' }))
+    expect(discard).toHaveFocus()
+    expect(store.getState().tabs[0]).toMatchObject({ text: 'draft', dirty: true })
+    fireEvent.click(discard)
+    fireEvent.click(confirmation().getByRole('button', { name: '放弃草稿' }))
     await waitFor(() => expect(store.getState().tabs[0]).toMatchObject({ text: 'disk', dirty: false, externalChanged: false }))
     expect(backend.requests('doc/save')).toEqual([])
   })
+  it('requires a fresh confirmation if the conflict draft changes while the confirmation is open', async () => {
+    const { backend, store } = await conflict()
+    click('放弃修改并重载')
+    const reads = backend.requests('doc/read').length
+    act(() => store.getState().edit(alpha, 'newer draft'))
+    await act(async () => {
+      fireEvent.click(within(screen.getByRole('dialog', { name: '放弃草稿' })).getByRole('button', { name: '放弃草稿' }))
+    })
+    expect(screen.getByRole('alert')).toHaveTextContent('草稿已变化，请重新确认。')
+    expect(store.getState().tabs[0]).toMatchObject({ text: 'newer draft', dirty: true })
+    expect(backend.requests('doc/read').length).toBe(reads + 1)
+    expect(backend.requests('doc/save')).toEqual([])
+  })
+
 })
 
 describe('concurrent changes and drag targets', () => {
@@ -303,7 +331,7 @@ describe('concurrent changes and drag targets', () => {
       { name: 'v', snapshotId: 'snap', original: true, size: 10, mtimeMs: 1 },
     ] }))
     backend.on('doc/check', () => ({ docId: alpha, version: backend.docs.get(alpha)!.doc.version, exists: true, mtimeMs: 1 }))
-    backend.on('doc/preview', () => ({ snapshotId: 'snap', text: 'snapshot', version: 'snapshot-hash', diff }))
+    backend.on('doc/preview', () => ({ snapshotId: 'snap', text: 'snapshot', version: 'snapshot-hash', currentVersion: backend.docs.get(alpha)!.doc.version, readonly: false, diff }))
     backend.on('doc/restore', () => docResponse(alpha, 'snapshot', 'v5'))
     click('更多')
     fireEvent.click(screen.getByRole('menuitem', { name: '历史快照' }))

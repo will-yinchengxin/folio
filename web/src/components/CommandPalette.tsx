@@ -3,7 +3,7 @@ import { useEffect, useId, useMemo, useState } from 'react'
 import { errorMessage, useWorkbench, useWorkbenchStore } from '../store/workbenchStore'
 import type { SearchMatch, SearchQuery, SearchResult } from '../types/api'
 import type { TreeTarget } from '../types/ui'
-import { downloadHtml, printPdf, shareActions } from '../utils/export'
+import { exportTab, printTab, shareActions } from '../utils/exportActions'
 import { Dialog } from './Dialog'
 
 export function parseSearch(input: string, filters: Omit<SearchQuery, 'query'> = {}): SearchQuery {
@@ -77,14 +77,13 @@ export function CommandPalette({ close, newTarget }: { close: () => void; newTar
     { label: '打包导出工作区 / 目录…', alias: 'bundle package zip export', enabled: ready, run: () => state.setModal({ type: 'bundle-export' }) },
     { label: '导入 Folio 分享包…', alias: 'bundle package zip import', enabled: ready, run: () => state.setModal({ type: 'bundle-import' }) },
     { label: '保存文档', alias: 'save', key: '⌘S', enabled: !!tab?.dirty && !activeDoc?.readOnly, run: () => { if (tab) void state.save(tab.id) } },
-    ...shareActions(tab, state).map(action => ({
+    ...(tab && activeDoc ? shareActions(tab.id, activeDoc.kind, store.getState) : []).map(action => ({
       ...action, run: () => { void action.run().catch(error => state.notify(errorMessage(error))) },
     })),
     { label: '导出 HTML', alias: 'export html', enabled: !!activeDoc, run: () => {
-      if (tab && activeDoc) void downloadHtml(activeDoc.name ?? 'Folio', tab.text, activeDoc.kind, path => state.readImage(tab.id, path), activeDoc.ext)
-        .catch(error => state.notify(errorMessage(error)))
+      if (tab) void exportTab(tab.id, store.getState)
     } },
-    { label: '打印或保存 PDF', alias: 'print pdf', enabled: !!activeDoc, run: printPdf },
+    { label: '打印或保存 PDF', alias: 'print pdf', enabled: !!activeDoc, run: () => { if (tab) void printTab(tab.id, store.getState) } },
     { label: zenMode ? '退出专注模式' : '切换专注模式', alias: 'zen focus', key: '⌘⇧F', enabled: true, run: state.toggleZenMode },
     { label: '切换文件侧栏', alias: 'toggle sidebar', key: '⌘B', enabled: true, run: () => state.togglePanel('sidebar') },
     { label: '切换检查器', alias: 'toggle inspector', key: '⌘\\', enabled: true, run: () => state.togglePanel('inspector') },
@@ -179,7 +178,9 @@ export function CommandPalette({ close, newTarget }: { close: () => void; newTar
         const label = expanded.has(hit.docId) ? '收起其他命中' : '展开其他命中'
         return <div key={`${hit.docId}-${primary ? 'doc' : match?.lineNumber}`} className="search-result-row" role="presentation">
           <div className={`palette-option ${primary ? '' : 'search-match-row'}`} id={`${list}-${i}`}
-            role="option" aria-selected={i === index} onClick={() => choose(i)}>
+            role="option" aria-selected={i === index}
+            aria-keyshortcuts={primary && hit.matches.length > 1 ? 'Alt+ArrowRight Alt+ArrowLeft' : undefined}
+            onClick={() => choose(i)}>
             {primary && <FileText />}
             <span className="option-main">
               {primary && <><strong className="truncate">{highlight(hit.name)}</strong>
@@ -188,19 +189,25 @@ export function CommandPalette({ close, newTarget }: { close: () => void; newTar
               {match?.sectionTitle && <small className="result-section truncate">{highlight(match.sectionTitle)}</small>}
             </span>
             <span className="result-meta">
-              {primary && <span className="row-count">{hit.matchCount} 处匹配</span>}
+              {primary && query && (hit.matchCount > 0 || hit.filenameMatch) &&
+                <span className="row-count">{hit.matchCount > 0 ? `${hit.matchCount} 处匹配` :
+                  query.toLowerCase().split(/\s+/).every(word => hit.name.toLowerCase().includes(word)) ? '文件名匹配' : '路径匹配'}</span>}
               {match && <span className="row-count">L{match.lineNumber}</span>}
             </span>
+            {primary && hit.matches.length > 1 && <span className="icon-button result-expand" aria-hidden="true"
+              data-expanded={expanded.has(hit.docId) || undefined}
+              data-tooltip={label} data-tooltip-shortcut={expanded.has(hit.docId) ? '⌥←' : '⌥→'}
+              onMouseDown={event => event.preventDefault()} onClick={event => {
+                event.stopPropagation()
+                toggleMatches(hit.docId, i, !expanded.has(hit.docId))
+              }}><ChevronRight /></span>}
           </div>
-          {primary && hit.matches.length > 1 && <button type="button" className="icon-button result-expand"
-            data-tooltip={label} data-tooltip-shortcut={expanded.has(hit.docId) ? '⌥←' : '⌥→'} aria-label={`${label}：${hit.name}`} aria-expanded={expanded.has(hit.docId)}
-            onClick={() => toggleMatches(hit.docId, i, !expanded.has(hit.docId))}><ChevronRight /></button>}
         </div>
       })}
-      {!count && <p className="panel-empty" role={error ? 'alert' : 'status'}>{commands ? '没有匹配的命令' : error || (pending ? '正在搜索…' : '没有匹配的文档')}</p>}
     </div>
+    {!count && <p className="panel-empty" role={error ? 'alert' : 'status'}>{commands ? '没有匹配的命令' : error || (pending ? '正在搜索…' : '没有匹配的文档')}</p>}
     <footer className="palette-footer">
-      <span><ArrowUp /><ArrowDown /> 选择 <CornerDownLeft /> 打开</span>
+      <span><ArrowUp /><ArrowDown /> 选择 <CornerDownLeft /> 打开{!commands && (rows[index]?.hit.matches.length ?? 0) > 1 && ' · ⌥→ / ⌥← 展开或收起命中'}</span>
       <span>{commands ? `${count} 条命令` : result ? `${result.totalDocs} 篇文档${result.truncated ? ' · 部分结果' : ''}` : '全文搜索'}</span>
     </footer>
   </Dialog>

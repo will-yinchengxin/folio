@@ -27,10 +27,18 @@ pub fn stamp(s: &str) -> bool {
         })
 }
 pub fn diff(old: &str, new: &str, from: &str, to: &str) -> Value {
+    preview_diff(old, new, from, to, true)
+}
+pub(crate) fn preview_diff(
+    old: &str,
+    new: &str,
+    from: &str,
+    to: &str,
+    include_unified: bool,
+) -> Value {
     let diff = TextDiff::from_lines(old, new);
     let mut unified = diff.unified_diff();
     unified.context_radius(3).header(from, to);
-    let raw = unified.to_string();
     let (mut added, mut removed) = (0, 0);
     let mut hunks = vec![];
     for h in unified.iter_hunks() {
@@ -51,7 +59,12 @@ pub fn diff(old: &str, new: &str, from: &str, to: &str) -> Value {
         }
         hunks.push(json!({"header":h.header().to_string(),"lines":lines}));
     }
-    json!({"raw":raw,"hasChanges":old!=new,"added":added,"removed":removed,"hunks":hunks})
+    let mut result = json!({"hasChanges":old!=new,"added":added,"removed":removed});
+    result["hunks"] = Value::Array(hunks);
+    if include_unified {
+        result["raw"] = Value::String(unified.to_string());
+    }
+    result
 }
 
 pub struct SnapshotStore(pub PathBuf);
@@ -279,7 +292,7 @@ impl SnapshotStore {
             .find(|(k, _)| filename(id, k) == snapshot)
             .ok_or_else(|| Error::invalid("快照不存在"))?;
         let raw = fileio::read(&p, MAX_BYTES)?;
-        fileio::decode(&raw)?;
+        fileio::validated_text(&raw)?;
         Ok(raw)
     }
     pub fn under(&self, prefix: &str) -> Result<Vec<String>> {

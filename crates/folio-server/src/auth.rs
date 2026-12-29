@@ -54,7 +54,12 @@ pub async fn guard(State(s): State<AppState>, req: Request, next: Next) -> ApiRe
     let public = read
         && (matches!(
             path,
-            "/" | "/index.html" | "/favicon.png" | "/logo.png" | "/api/v1/health"
+            "/" | "/index.html"
+                | "/favicon.png"
+                | "/logo.png"
+                | "/signature-will-yin.png"
+                | "/signature-will-yin-dark.png"
+                | "/api/v1/health"
         ) || path.starts_with("/assets/"));
     let query_ok = read && matches!(path, "/api/v1/events" | "/api/v1/assets/raw" | "/api/asset");
     let preflight = req.method() == Method::OPTIONS;
@@ -102,7 +107,8 @@ pub async fn guard(State(s): State<AppState>, req: Request, next: Next) -> ApiRe
 pub async fn security_headers(mut response: Response) -> Response {
     let h = response.headers_mut();
     h.insert(X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
-    h.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.entry(CACHE_CONTROL)
+        .or_insert(HeaderValue::from_static("no-store"));
     h.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     h.insert(REFERRER_POLICY, HeaderValue::from_static("strict-origin"));
     h.insert(CONTENT_SECURITY_POLICY,HeaderValue::from_static("default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'"));

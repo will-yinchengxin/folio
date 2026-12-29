@@ -1,7 +1,7 @@
 import { useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { basicSetup } from 'codemirror'
-import { EditorView, placeholder } from '@codemirror/view'
-import { Compartment, EditorState, Transaction } from '@codemirror/state'
+import { EditorView, placeholder, type ViewUpdate } from '@codemirror/view'
+import { Compartment, EditorState, Transaction, type Extension } from '@codemirror/state'
 import { LanguageDescription } from '@codemirror/language'
 import { searchPanelOpen } from '@codemirror/search'
 import { languages } from '@codemirror/language-data'
@@ -14,13 +14,15 @@ import { useDark } from '../../utils/useDark'
 import { wikilinkCompletion } from './wikilinkCompletion'
 import { imageFiles, supportsImages } from './imageUpload'
 import { EditorToolbar } from './EditorToolbar'
-import { SelectionToolbar } from './SelectionToolbar'
+import { SelectionToolbar, selectionToolbarListener } from './SelectionToolbar'
 import { tagCompletion, slashCompletion } from './writingCompletion'
 import { imagePlaceholders, insertImageUploads } from './imagePlaceholders'
 import { copyText } from '../../utils/clipboard'
 
 const theme = new Compartment(), language = new Compartment(), access = new Compartment(), wrapping = new Compartment()
-const inputHint = new Compartment()
+const emptyLanguage: Extension = []
+const markdownSupport = markdown({ base: markdownLanguage, codeLanguages: languages })
+const inputHint = new Compartment(), listener = new Compartment(), completion = new Compartment()
 const permissions = (readOnly: boolean) => [EditorState.readOnly.of(readOnly), EditorView.editable.of(!readOnly),
   EditorView.contentAttributes.of({ 'aria-label': '文档编辑器', 'aria-readonly': String(readOnly), tabindex: '0' })]
 
@@ -33,11 +35,15 @@ function placeholderFor(kind: DocumentDto['kind'], readOnly: boolean) {
   }
 }
 
-export function CodeMirrorEditor({ doc, value, jump, view, onView }: {
-  doc: DocumentDto; value: string; jump: ContentTarget | null
+export function CodeMirrorEditor({ doc, value, revision, jump, view, onView }: {
+  doc: DocumentDto; value: string; revision?: number; jump: ContentTarget | null
   view: EditorView | null; onView(view: EditorView | null): void
 }) {
   const host = useRef<HTMLDivElement>(null)
+  const syncedValue = useRef(value)
+  const lineEnding = useRef('\n')
+  const appliedJump = useRef<number>(undefined)
+  const presentation = useRef<{ wrap: boolean; mode: 'writing' | 'source' }>({ wrap: true, mode: 'writing' })
   const insertImagesRef = useRef<(files: File[], pos?: number) => void>(() => {})
   const dark = useDark()
   const [wrap, setWrap] = useState(true)
@@ -48,38 +54,74 @@ export function CodeMirrorEditor({ doc, value, jump, view, onView }: {
   const tags = useWorkbench(state => state.tags)
   const completeLink = useMemo(() => wikilinkCompletion(tree), [tree])
   const completeTag = useMemo(() => tagCompletion(tags), [tags])
+  const completions = useRef({ link: completeLink, tag: completeTag })
+  const completionData = useMemo(() => {
+    // Autocomplete uses source identity to retain an active completion session.
+    const sources = [
+      { autocomplete: (context: Parameters<typeof completeLink>[0]) => completions.current.link(context) },
+      { autocomplete: slashCompletion },
+      { autocomplete: (context: Parameters<typeof completeTag>[0]) => completions.current.tag(context) },
+    ]
+    return EditorState.languageData.of(() => sources)
+  }, [])
+  useLayoutEffect(() => { completions.current = { link: completeLink, tag: completeTag } }, [completeLink, completeTag])
+  useLayoutEffect(() => { presentation.current = { wrap, mode } }, [wrap, mode])
   const { docId, readOnly, kind, relPath } = doc
+
+  function extensions(state: EditorState | undefined, onUpdate: (update: ViewUpdate) => void): Extension[] {
+    return [basicSetup, EditorState.allowMultipleSelections.of(true), imagePlaceholders,
+      wrapping.of((state && wrapping.get(state)) ?? EditorView.lineWrapping),
+      theme.of(cmTheme(dark)), access.of(permissions(readOnly)), inputHint.of(placeholderFor(kind, readOnly)),
+      language.of((state && language.get(state)) ?? (kind === 'markdown' ? markdownSupport : emptyLanguage)),
+      selectionToolbarListener.of((state && selectionToolbarListener.get(state)) ?? []),
+      completion.of(kind === 'markdown' ? completionData : []),
+      listener.of(EditorView.updateListener.of(onUpdate)),
+    ]
+  }
+  const buildExtensions = useRef(extensions)
+  useLayoutEffect(() => { buildExtensions.current = extensions })
+  const listenerRef = useRef<(update: ViewUpdate) => void>(() => {})
 
   useLayoutEffect(() => {
     const { edit, setCursor, notify, api } = store.getState()
     let active = true
-    const eol = value.match(/\r\n?|\n/)?.[0] ?? '\n'
-    const editor = new EditorView({
-      parent: host.current!, doc: value,
-      extensions: [basicSetup, EditorState.allowMultipleSelections.of(true), wrapping.of(EditorView.lineWrapping), imagePlaceholders,
-        theme.of(cmTheme(dark)), language.of([]), inputHint.of(placeholderFor(kind, readOnly)),
-        access.of(permissions(readOnly)), EditorView.updateListener.of(update => {
-          if (searchPanelOpen(update.state) && !searchPanelOpen(update.startState)) {
-            const close = update.view.dom.querySelector<HTMLButtonElement>('.cm-search button[name="close"]')
-            if (close) {
-              close.dataset.tooltip = '关闭查找替换'
-              close.dataset.tooltipShortcut = 'Esc'
-            }
-          }
-          if (update.docChanged) {
-            if (!update.transactions.some(t => t.annotation(Transaction.remote))) {
-              edit(docId, update.state.doc.sliceString(0, undefined, eol))
-            }
-          }
-          if (update.docChanged || update.selectionSet) {
-            const head = update.state.selection.main.head
-            const line = update.state.doc.lineAt(head)
-            setCursor(docId, { line: line.number, column: head - line.from + 1 })
-          }
-        })],
-    })
+    syncedValue.current = value
+    lineEnding.current = value.match(/\r\n?|\n/)?.[0] ?? '\n'
+    const cached = store.documentMemory.takeEditor(docId)
+    const reuse = cached?.value === value && cached.kind === kind && cached.path === relPath ? cached : undefined
+    function onUpdate(update: ViewUpdate) {
+      if (searchPanelOpen(update.state) && !searchPanelOpen(update.startState)) {
+        const close = update.view.dom.querySelector<HTMLButtonElement>('.cm-search button[name="close"]')
+        if (close) {
+          close.dataset.tooltip = '关闭查找替换'
+          close.dataset.tooltipShortcut = 'Esc'
+        }
+      }
+      if (update.docChanged && !update.transactions.some(t => t.annotation(Transaction.remote))) {
+        const next = update.state.doc.sliceString(0, undefined, lineEnding.current)
+        syncedValue.current = next
+        edit(docId, next)
+      }
+      if (update.docChanged || update.selectionSet) {
+        const head = update.state.selection.main.head
+        const line = update.state.doc.lineAt(head)
+        setCursor(docId, { line: line.number, column: head - line.from + 1 })
+      }
+    }
+    listenerRef.current = onUpdate
+    const state = reuse ? reuse.state.update({ effects: [
+      listener.reconfigure(EditorView.updateListener.of(onUpdate)),
+      completion.reconfigure(kind === 'markdown' ? completionData : []),
+    ] }).state : EditorState.create({ doc: value, extensions: buildExtensions.current(undefined, onUpdate) })
+    const editor = new EditorView({ parent: host.current!, state })
     const cursor = store.getState().cursorByDocId[docId]
-    if (cursor) {
+    if (reuse) {
+      appliedJump.current = reuse.jumpSequence
+      presentation.current = { wrap: reuse.wrap, mode: reuse.mode }
+      setWrap(reuse.wrap)
+      setMode(reuse.mode)
+      editor.dispatch({ effects: EditorView.scrollIntoView(editor.state.selection.main.head) })
+    } else if (cursor) {
       const line = editor.state.doc.line(Math.min(cursor.line, editor.state.doc.lines))
       editor.dispatch({ selection: { anchor: Math.min(line.to, line.from + cursor.column - 1) }, scrollIntoView: true })
     }
@@ -115,10 +157,19 @@ export function CodeMirrorEditor({ doc, value, jump, view, onView }: {
       editor.dom.removeEventListener('dragover', allowDrop)
       editor.dom.removeEventListener('paste', receive, true)
       editor.dom.removeEventListener('drop', receive, true)
+      const tab = store.getState().tabs.find(item => item.id === docId)
+      if (tab?.text === syncedValue.current && tab.editorRevision === revision) {
+        // The detached view can no longer complete uploads. Clear its pending widgets.
+        const state = editor.state.update({ annotations: Transaction.remote.of(true),
+          effects: [listener.reconfigure([]), completion.reconfigure([]), selectionToolbarListener.reconfigure([])],
+        }).state
+        store.documentMemory.saveEditor(docId, { state, value: syncedValue.current, kind, path: relPath,
+          ...presentation.current, jumpSequence: appliedJump.current })
+      }
       editor.destroy()
       onView(null)
     }
-  }, [store, docId, kind, onView])
+  }, [store, docId, kind, relPath, revision, onView])
 
   useLayoutEffect(() => {
     if (!view || view.dom.parentNode !== host.current) return
@@ -126,32 +177,30 @@ export function CodeMirrorEditor({ doc, value, jump, view, onView }: {
       inputHint.reconfigure(placeholderFor(kind, readOnly))] })
   }, [view, dark, readOnly, kind])
   useLayoutEffect(() => {
-    if (!view || view.dom.parentNode !== host.current) return
+    if (!view || view.dom.parentNode !== host.current || kind === 'markdown' || language.get(view.state) !== emptyLanguage) return
     let active = true
-    if (kind === 'markdown') {
-      view.dispatch({ effects: language.reconfigure([markdown({ base: markdownLanguage, codeLanguages: languages }),
-        EditorState.languageData.of(() => [{ autocomplete: completeLink }, { autocomplete: slashCompletion },
-          { autocomplete: completeTag }])]) })
-    } else {
-      const filename = relPath.replace(/\.(zsh|bash)$/i, '.sh').replace(/\.(cfg|conf)$/i, '.ini')
-      const lang = LanguageDescription.matchFilename(languages, filename)
-      view.dispatch({ effects: language.reconfigure([]) })
-      void lang?.load().then(extension => {
-        if (active) view.dispatch({ effects: language.reconfigure(extension) })
-      }).catch(() => { if (active) store.getState().notify('语言包未加载，已切换为纯文本') })
-    }
+    const filename = relPath.replace(/\.(zsh|bash)$/i, '.sh').replace(/\.(cfg|conf)$/i, '.ini')
+    const lang = LanguageDescription.matchFilename(languages, filename)
+    void lang?.load().then(extension => {
+      if (active) view.dispatch({ effects: language.reconfigure(extension) })
+    }).catch(() => { if (active) store.getState().notify('语言包未加载，已切换为纯文本') })
     return () => { active = false }
-  }, [view, kind, relPath, completeLink, completeTag, store])
+  }, [view, kind, relPath, store])
   useLayoutEffect(() => {
     if (!view || view.dom.parentNode !== host.current) return
+    if (syncedValue.current === value) return
+    syncedValue.current = value
+    lineEnding.current = value.match(/\r\n?|\n/)?.[0] ?? lineEnding.current
     const text = value.replace(/\r\n?/g, '\n')
     if (view.state.doc.toString() === text) return
     const anchor = Math.min(text.length, view.state.selection.main.head)
-    view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: text }, selection: { anchor },
-      annotations: [Transaction.remote.of(true), Transaction.addToHistory.of(false)] })
+    // A replacement from outside this view starts a fresh undo history.
+    view.setState(EditorState.create({ doc: text, selection: { anchor },
+      extensions: buildExtensions.current(view.state, listenerRef.current) }))
   }, [view, value])
   useLayoutEffect(() => {
-    if (!view || !jump || view.dom.parentNode !== host.current) return
+    if (!view || !jump || view.dom.parentNode !== host.current || appliedJump.current === jump.sequence) return
+    appliedJump.current = jump.sequence
     const anchor = view.state.doc.line(Math.max(1, Math.min(jump.line, view.state.doc.lines))).from
     view.dispatch({ selection: { anchor }, effects: EditorView.scrollIntoView(anchor, { y: 'start', yMargin: 0 }) })
   }, [view, jump])

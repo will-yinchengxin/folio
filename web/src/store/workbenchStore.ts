@@ -18,15 +18,15 @@ import { createDraftStore, sameDraft } from './drafts'
 import type { Draft, DraftResult, DraftStore } from './drafts'
 import { loadUiPreferences, saveUiPreferences, type UiPreferences } from './uiPreferences'
 import { installAutoSave } from './autoSave'
+import { createDocumentMemory } from './documentMemory'
 import { dailyNote } from '../utils/dailyNote'
+import { clampWidth, isCompactWorkspace } from '../utils/panelLayout'
 
 const defaults: Preferences = {
   theme: 'native', fontSize: 'md', contentWidth: 'comfortable',
   sidebarWidth: 240, inspectorWidth: 240, sidebarClosed: false, outlineOpen: false, inspectorTab: 'outline',
 }
 const initialCursor = { line: 1, column: 1 }
-export const clampWidth = (panel: 'sidebar' | 'inspector', width: number) =>
-  Math.round(Math.min(Math.max(width, panel === 'sidebar' ? 188 : 214), panel === 'sidebar' ? 480 : 520))
 
 function oneOf<T extends string>(value: unknown, options: T[], fallback: T): T {
   return options.find(option => option === value) ?? fallback
@@ -49,7 +49,7 @@ export const joinPath = (parent: string, name: string) => parent ? `${parent}/${
 export const parentPath = (path: string) => path.slice(0, Math.max(path.lastIndexOf('/'), 0))
 export const baseName = (path: string) => path.slice(path.lastIndexOf('/') + 1)
 export const idPath = (id: string) => id.slice(id.indexOf(':') + 1)
-export const documentName = (tab: Tab) => tab.document?.doc.name ?? baseName(idPath(tab.id))
+export const documentName = (tab: Pick<Tab, 'id' | 'document'>) => tab.document?.doc.name ?? baseName(idPath(tab.id))
 
 export function tabAssetIds(tabs: Tab[]) {
   const ids = new Set<string>()
@@ -77,12 +77,20 @@ const emptyAssetSummary: AssetSummary = {
   totalCount: 0, totalBytes: 0, savedBytes: 0, referencedCount: 0,
   unreferencedCount: 0, unreferencedBytes: 0, trashedCount: 0, trashedBytes: 0, offlineRoots: false,
 }
+export interface RestoreTarget {
+  readonly tab: Readonly<Tab>
+  readonly snapshotId: string
+  readonly drafts: readonly Draft[]
+}
+
 export interface Workbench {
   api: ApiClient
   visibleLine: number
   setVisibleLine(line: number): void
   setDocPrefs(id: string, patch: Fields): void
-  restoreSnapshot(id: string, snapshotId: string, version: string, confirmEmpty: boolean): Promise<void>
+  captureRestore(tab: Tab, snapshotId: string): RestoreTarget
+  checkRestore(id: string, snapshotId: string, expected: RestoreTarget): void
+  restoreSnapshot(id: string, snapshotId: string, version: string, confirmEmpty: boolean, expected?: RestoreTarget): Promise<void>
   bootstrapEpoch: number
   ready: boolean
   startupError: string | null
@@ -98,6 +106,8 @@ export interface Workbench {
   tasksError: string | null
   trash: TrashItem[]
   trashCount: number
+  trashStatus: 'idle' | 'loading' | 'ready' | 'error'
+  trashError: string | null
   assets: AssetItem[]
   assetSummary: AssetSummary
   assetsLoading: boolean
@@ -148,7 +158,7 @@ export interface Workbench {
   setInline(id: string, inline?: InlineEdit): void
   commitText(id: string, source: string, next: string, message: string,
     options?: { inline?: InlineEdit; order?: Fields; confirmEmpty?: boolean }): Promise<boolean>
-  reload(id: string, keepDraft?: boolean): Promise<void>
+  reload(id: string, keepDraft?: boolean, expected?: Tab): Promise<void>
   onEvent(event: WorkspaceEvent): Promise<void>
   setConnection(connection: Connection): void
   setRail(rail: RailView): void
@@ -168,7 +178,7 @@ export interface Workbench {
   listDrafts(): Draft[]
   listLegacyDrafts(): Draft[]
   claimLegacyDraft(draft: Draft): void
-  discardOrphan(id: string): void
+  discardOrphan(id: string, expected?: Tab): void
   openDraft(draft: Draft): Promise<void>
   discardDraft(draft: Draft): Promise<void>
   toggleStar(id: string): void
@@ -187,7 +197,7 @@ export interface Workbench {
   unmount(rootId: string): Promise<void>
   pickFolder(): Promise<string | null>
   reveal(target: TreeTarget): Promise<void>
-  create(target: FolderLocation, name: string, folder: boolean, content?: string): Promise<void>
+  create(target: FolderLocation, name: string, folder: boolean, content?: string, saveAs?: Tab): Promise<void>
   rename(target: TreeTarget, name: string): Promise<void>
   move(target: TreeTarget, folder: FolderLocation): Promise<void>
   remove(target: TreeTarget): Promise<void>
@@ -195,7 +205,17 @@ export interface Workbench {
   purgeTrash(id?: string): Promise<void>
 }
 
+function checkDiscardTarget(tab: Tab, expected: Tab) {
+  if (tab.id !== expected.id || tab.dirty !== expected.dirty || tab.text !== expected.text || tab.baseVersion !== expected.baseVersion ||
+    tab.editorRevision !== expected.editorRevision || tab.orphanedDraftRev !== expected.orphanedDraftRev ||
+    tab.orphaned !== expected.orphaned || tab.inline !== expected.inline ||
+    (expected.restoredFrom ? !sameDraft(tab.restoredFrom ?? null, expected.restoredFrom) : !!tab.restoredFrom)) {
+    throw new Error('草稿已变化，请重新确认。')
+  }
+}
+
 export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = createDraftStore(), tauri = false) {
+  const documentMemory = createDocumentMemory()
   let disposed = false
   let disconnect: () => void
   let unwatch: () => void
@@ -213,6 +233,7 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
         async downloadBundle(payload) { requireReady(); return api.downloadBundle(payload) },
         async uploadBundle(file) { requireReady(); return api.uploadBundle(file) },
         async uploadAsset(...args) { requireReady(); return api.uploadAsset(...args) },
+        async previewSnapshot(...args) { requireReady(); return api.previewSnapshot(...args) },
         async updateRoot(body) { requireReady(); return api.updateRoot(body) },
       }
     }
@@ -224,6 +245,8 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
     let dailyRequest: Promise<void> | undefined
     const taskWrites = new Set<string>()
     let workspaceRevision = 0
+    let trashRequest = 0
+    let trashRevision = 0
     let sequence = 0
     const acknowledged = new Set<string>()
     let prefsTimer: ReturnType<typeof setTimeout> | undefined
@@ -235,8 +258,22 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
     const backlinksRequests = new Map<string, symbol>()
     const pendingEvents = new Map<string, WorkspaceEvent>()
     const deferredEvents: WorkspaceEvent[] = []
+    const pendingChecks = new Set<string>()
+    const checks = new Map<string, symbol>()
+    let suppressLegacyTreeUntil = 0
+    let initialResync: Extract<WorkspaceEvent, { type: 'resync' }> | undefined
 
-    const compact = () => globalThis.matchMedia?.('(max-width: 760px)').matches ?? (window.innerWidth <= 760)
+    function clearDocRequests(id: string) {
+      requests.delete(id)
+      reloadRequests.delete(id)
+      backlinksRequests.delete(id)
+      pendingEvents.delete(id)
+      queuedSaves.delete(id)
+      pendingChecks.delete(id)
+      checks.delete(id)
+      documentMemory.close(id)
+    }
+
     const activeDraftAssetIds = () => {
       const ids = tabAssetIds(get().tabs)
       for (const draft of [...drafts.list(), ...drafts.legacyRecords()]) {
@@ -254,7 +291,12 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
       ...(pinned ? { pinned } : {}),
     })
     const updateTab = (id: string, patch: Partial<Tab>) =>
-      set(state => ({ tabs: state.tabs.map(tab => tab.id === id ? liveTab({ ...tab, ...patch }) : tab) }))
+      set(state => ({ tabs: state.tabs.map(tab => {
+        if (tab.id !== id) return tab
+        if ((patch.text !== undefined && patch.text !== tab.text) ||
+            (patch.editorRevision !== undefined && patch.editorRevision !== tab.editorRevision)) documentMemory.clearEditor(id)
+        return liveTab({ ...tab, ...patch })
+      }) }))
 
     function warnDraft(result: DraftResult) {
       if (result === 'stored') {
@@ -311,6 +353,18 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
       const draft = drafts.get(draftKey(tab.id))
       return draft?.text === tab.text ? draft : null
     }
+    function orphanSource(tab: Tab) {
+      const key = draftKey(tab.id)
+      const owner = drafts.owner(key)
+      const mine = sourceDraft(key, owner)
+      if (mine?.text === tab.text && mine.baseVersion === tab.baseVersion) return mine
+      if (tab.restoredFrom?.text === tab.text) return tab.restoredFrom
+      // A remote rename can move this exact revision before Save As.
+      if (tab.orphanedDraftRev !== undefined) {
+        return drafts.list().find(item => item.ownerId === owner && item.movedFromDocId &&
+          item.rev === tab.orphanedDraftRev && item.text === tab.text && item.baseVersion === tab.baseVersion)
+      }
+    }
     function persistDraft(tab: Tab, previous?: Draft | null, afterWrite = false) {
       const key = draftKey(tab.id)
       if (afterWrite) takeOver(tab)
@@ -331,7 +385,7 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
     function fromDocument(result: DocumentResult, tab: Tab, draft: Draft | null = null): Tab {
       const dirty = draft !== null && draft.text !== result.doc.text
       return {
-        ...tab, pendingOrder: undefined, document: result, text: dirty ? draft.text : result.doc.text,
+        ...tab, editorRevision: ++sequence, pendingOrder: undefined, document: result, text: dirty ? draft.text : result.doc.text,
         baseVersion: dirty ? draft.baseVersion : result.doc.version,
         dirty, localEdited: false, restoredFrom: undefined, orphaned: false, orphanedDraftRev: undefined,
         externalChanged: dirty && draft.baseVersion !== result.doc.version, error: undefined,
@@ -377,12 +431,7 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
       }
       set({ cursorByDocId, draftConflicts: get().draftConflicts.filter(id => !ids.has(id)) })
       const { tabs, activeDocId } = get()
-      for (const id of ids) {
-        requests.delete(id)
-        reloadRequests.delete(id)
-        backlinksRequests.delete(id)
-        pendingEvents.delete(id)
-      }
+      for (const id of ids) clearDocRequests(id)
       const remaining = tabs.filter(tab => !ids.has(tab.id))
       if (activeDocId && ids.has(activeDocId)) {
         const position = tabs.findIndex(tab => tab.id === activeDocId)
@@ -429,6 +478,7 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
           const event = pendingEvents.get(id)
           pendingEvents.delete(id)
           if (event) void get().onEvent(event)
+          if (pendingChecks.has(id)) void reconcileDisk(id)
         }
       }
     }
@@ -448,7 +498,7 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
       const { history, historyIndex, recent, modeById } = get()
       const next = history[historyIndex] === id ? history : [...history.slice(0, historyIndex + 1), id]
       set({
-        activeDocId: id, treeFocus: null, history: next, historyIndex: next === history ? historyIndex : next.length - 1,
+        activeDocId: id, jump: get().activeDocId === id ? get().jump : null, treeFocus: null, history: next, historyIndex: next === history ? historyIndex : next.length - 1,
         recent: [id, ...recent.filter(docId => docId !== id)].slice(0, 40), view: modeById[id] ?? 'read',
       })
     }
@@ -479,12 +529,7 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
       const ids = new Set<string>()
       for (const tab of tabs) {
         const id = translate(tab.id)
-        if (id !== tab.id) {
-          requests.delete(tab.id)
-          reloadRequests.delete(tab.id)
-          backlinksRequests.delete(tab.id)
-          pendingEvents.delete(tab.id)
-        }
+        if (id !== tab.id) clearDocRequests(tab.id)
         if (!id || ids.has(id)) continue
         ids.add(id)
         if (state.cursorByDocId[tab.id]) cursorByDocId[id] = tab.cursor
@@ -569,6 +614,8 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
       if (get().changingTree || get().tabs.some(tab => tab.saving)) throw new Error('请等待当前文件操作完成')
       flushDrafts()
       set({ changingTree: true })
+      trashRevision++
+      if (get().trashStatus === 'loading') set({ trashStatus: 'idle' })
       workspaceRevision++
       try {
         await flushPrefs()
@@ -579,6 +626,7 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
           set({ changingTree: false })
           void flushPrefs()
           for (const event of deferredEvents.splice(0)) void get().onEvent(event)
+          for (const id of pendingChecks) void reconcileDisk(id)
           scheduleRefresh()
         }
       }
@@ -592,18 +640,38 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
       if (disposed || !get().ready || get().changingTree) return
       const revision = ++workspaceRevision
       try {
-        const [result, tags, trash] = await Promise.all([
-          api.post('tree', {}), api.post('tags', {}), api.post('trash/list', {}),
+        const [result, tags] = await Promise.all([
+          api.post('tree', {}), api.post('tags', {}), readTrash(false),
         ])
         if (revision !== workspaceRevision) return
         syncRoots(result.roots, result.tree)
-        set({ tags: tags.tags, trash: trash.items, trashCount: trash.items.length })
+        set({ tags: tags.tags })
         void refreshTasks()
         const active = get().activeDocId
         if (active && find(active)?.document) await get().refreshBacklinks(active)
         if (revision === workspaceRevision && get().rail === 'assets') await get().refreshAssets()
       } catch (error) {
         if (revision === workspaceRevision && get().connection === 'online') get().notify(errorMessage(error))
+      }
+    }
+
+    async function readTrash(interactive: boolean) {
+      if (disposed || !get().ready || get().changingTree) return
+      if (!interactive && get().trashStatus === 'loading') return
+      const request = ++trashRequest
+      const revision = trashRevision
+      const epoch = bootstrapEpoch
+      if (interactive) set({ trashStatus: 'loading', trashError: null })
+      const current = () => request === trashRequest && revision === trashRevision && !stale(epoch)
+      try {
+        const { items } = await api.post('trash/list', {})
+        if (current()) {
+          set({ trash: items, trashCount: items.length, trashStatus: 'ready', trashError: null })
+        }
+      } catch (error) {
+        if (current()) {
+          set({ trashStatus: 'error', trashError: errorMessage(error) })
+        }
       }
     }
 
@@ -651,13 +719,110 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
       checkDraft(tab.id, !!draft)
     })
     const queuedSaves = new Set<string>()
-    function finishWrite(id: string) {
+    async function finishWrite(id: string) {
       const event = pendingEvents.get(id)
       pendingEvents.delete(id)
       if (event) void get().onEvent(event)
       const tab = find(id)
       if (tab?.restoredFrom) reconcilePassive(tab, sourceDraft(draftKey(id), tab.restoredFrom.ownerId))
-      if (queuedSaves.delete(id) && !find(id)?.externalChanged) void get().save(id)
+      if (pendingChecks.has(id)) {
+        if (checks.has(id)) return
+        await reconcileDisk(id)
+      }
+      resumeSave(id)
+    }
+
+    function resumeSave(id: string) {
+      const tab = find(id)
+      if (disposed || !tab || tab.saving || tab.inline || pendingChecks.has(id)) return
+      if (queuedSaves.delete(id) && !tab.externalChanged) void get().save(id)
+    }
+
+    async function reconcileDisk(id: string) {
+      const tab = find(id)
+      if (!tab) return
+      if (tab.saving || tab.inline || requests.has(id) || checks.has(id) || get().changingTree) {
+        pendingChecks.add(id)
+        return
+      }
+      pendingChecks.delete(id)
+      const epoch = bootstrapEpoch
+      const request = Symbol()
+      checks.set(id, request)
+      try {
+        const result = await api.post('doc/check', { docId: id })
+        const current = find(id)
+        if (stale(epoch) || checks.get(id) !== request || !current) return
+        if (current.saving || current.inline || get().changingTree ||
+            current.document?.doc.version !== tab.document?.doc.version) {
+          pendingChecks.add(id)
+          return
+        }
+        // A newer notification arrived during this read. Check again before applying it.
+        if (pendingChecks.has(id) || current.orphaned) return
+        const rootId = current.document?.doc.rootId ?? id.split(':')[0]
+        if (!result.exists) {
+          await applyDocEvent({ type: 'doc_deleted', docId: id, rootId })
+        } else if (!current.document) {
+          await load(id)
+        } else if (current.dirty && result.version === current.baseVersion && result.version !== current.document.doc.version) {
+          await get().reload(id)
+        } else if (result.version !== current.document.doc.version) {
+          await applyDocEvent({ type: 'doc_changed', docId: id, rootId, version: result.version, mtimeMs: result.mtimeMs })
+        } else if (current.externalChanged && result.version === current.baseVersion) {
+          updateTab(id, { externalChanged: false })
+        }
+      } catch (error) {
+        if (checks.get(id) === request) reportError(epoch)(error)
+      } finally {
+        if (!stale(epoch) && checks.get(id) === request) {
+          checks.delete(id)
+          const current = find(id)
+          if (pendingChecks.has(id) && current && !current.saving && !current.inline && !get().changingTree)
+            await reconcileDisk(id)
+          resumeSave(id)
+        }
+      }
+    }
+
+    async function applyDocEvent(event: Extract<WorkspaceEvent, { docId: string }>) {
+      const { docId } = event
+      const tab = find(docId)
+      if (!tab) {
+        if (event.type === 'doc_deleted' && get().history.includes(docId)) {
+          remap(id => id === docId ? null : id, true)
+          navigationPrefs()
+        }
+        return
+      }
+      if (tab.orphaned) return
+      if (event.type === 'doc_deleted' && (tab.dirty || drafts.hasPending(draftKey(docId)))) {
+        flushDrafts()
+        reloadRequests.delete(docId)
+        queuedSaves.delete(docId)
+        const key = draftKey(docId)
+        const orphanedDraftRev = tab.orphanedDraftRev ?? sourceDraft(key, drafts.owner(key))?.rev
+        updateTab(docId, { orphaned: true, orphanedDraftRev })
+        return
+      }
+      if (tab.saving || tab.inline || requests.has(docId)) { pendingEvents.set(docId, event); return }
+      if (event.type === 'doc_deleted') {
+        remap(id => id === docId ? null : id, true)
+        navigationPrefs()
+        return
+      }
+      if (tab.document?.doc.version === event.version && !tab.externalChanged) return
+      if (tab.dirty) {
+        updateTab(docId, { externalChanged: true })
+        if (tab.restoredFrom && !tab.localEdited && reloadRequests.has(docId)) await get().reload(docId)
+        return
+      }
+      get().notify('检测到外部变更，正在重新加载文档。')
+      await get().reload(docId)
+    }
+
+    function reconcileOpenTabs() {
+      return Promise.all(get().tabs.map(tab => reconcileDisk(tab.id)))
     }
 
     return {
@@ -679,8 +844,11 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
         clearTimeout(prefsTimer)
         workspaceRevision++
         requests.clear()
+        checks.clear()
+        pendingChecks.clear()
         queuedSaves.clear()
         flushDrafts()
+        documentMemory.clear()
       },
       setVisibleLine(line) { if (get().visibleLine !== line) set({ visibleLine: line }) },
       setDocPrefs(id, patch) {
@@ -695,14 +863,34 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
           catch (error) { reportError(epoch)(error) }
         })
       },
-      async restoreSnapshot(id, snapshotId, version, confirmEmpty) {
+      captureRestore(tab, snapshotId) {
+        const restoredFrom = tab.restoredFrom && { ...tab.restoredFrom }
+        return { tab: { ...tab, restoredFrom }, snapshotId, drafts: drafts.list(draftKey(tab.id)) }
+      },
+      checkRestore(id, snapshotId, expected) {
+        const tab = find(id)
+        if (!tab || expected.snapshotId !== snapshotId) throw new Error('恢复目标已变化，请重新确认。')
+        checkDiscardTarget(tab, expected.tab)
+        // Storage events can lag behind an owner publishing a new revision.
+        const live = drafts.list(draftKey(id))
+        const source = expected.tab.restoredFrom
+        if (live.length !== expected.drafts.length ||
+            expected.drafts.some(draft => !live.some(item => sameDraft(item, draft))) ||
+            (source && !live.some(item => sameDraft(item, source)))) {
+          throw new Error('草稿已变化，请重新确认。')
+        }
+      },
+      async restoreSnapshot(id, snapshotId, version, confirmEmpty, expected) {
         if (!get().ready) return
         const epoch = bootstrapEpoch
+        if (expected) get().checkRestore(id, snapshotId, expected)
         flushDrafts()
         const tab = find(id)
         if (!tab?.document || tab.orphaned || tab.document.doc.readOnly || tab.saving || get().changingTree)
           throw new Error('当前无法恢复快照')
+        if (expected) get().checkRestore(id, snapshotId, expected)
         const submitted = submittedDraft(tab)
+        if (checks.has(id)) pendingChecks.add(id)
         updateTab(id, { saving: true })
         try {
           const saved = await api.post('doc/restore', { docId: id, snapshotId, version, confirmEmpty })
@@ -710,10 +898,17 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
           const current = find(id)
           if (!current) return
           if (current.orphaned) { updateTab(id, { saving: false }); return }
+          if (expected) {
+            try { get().checkRestore(id, snapshotId, expected) }
+            catch {
+              updateTab(id, { externalChanged: true })
+              throw new Error('磁盘已恢复，但草稿已变化，已保留草稿。请重新核对。')
+            }
+          }
           const text = current.text === tab.text ? saved.doc.text : current.text
           const dirty = text !== saved.doc.text
           const next = { ...current, document: saved, text, baseVersion: saved.doc.version,
-            dirty, localEdited: dirty, externalChanged: false, saving: false }
+            editorRevision: ++sequence, dirty, localEdited: dirty, externalChanged: false, saving: false }
           updateTab(id, next)
           persistDraft(next, submitted, true)
           scheduleRefresh()
@@ -721,12 +916,12 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
           if (stale(epoch)) return
           updateTab(id, { saving: false })
           throw error
-        } finally { if (!stale(epoch)) finishWrite(id) }
+        } finally { if (!stale(epoch)) void finishWrite(id) }
       },
       bootstrapEpoch, ready: false, startupError: null, tauri, roots: [], tree: [], docTypes: [],
       capabilities: { nativePicker: false, revealInFinder: false },
       taskFilters: { status: 'open' }, tasks: null, tasksLoading: false, tasksError: null,
-      tags: [], trash: [], trashCount: 0, assets: [], assetSummary: emptyAssetSummary, assetsLoading: false, stars: [], recent: [], tabs: [],
+      tags: [], trash: [], trashCount: 0, trashStatus: 'idle', trashError: null, assets: [], assetSummary: emptyAssetSummary, assetsLoading: false, stars: [], recent: [], tabs: [],
       activeDocId: null, history: [], historyIndex: -1, rail: 'files', view: 'read', modeById: {},
       prefs: defaults, uiPrefs: loadUiPreferences(), modal: null, toast: null, connection: 'offline', changingTree: false, jump: null, treeFocus: null, compactPanel: null, zenMode: false,
       async bootstrap() {
@@ -744,11 +939,16 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
         reloadRequests.clear()
         backlinksRequests.clear()
         pendingEvents.clear()
+        checks.clear()
+        pendingChecks.clear()
+        suppressLegacyTreeUntil = 0
+        initialResync = undefined
+        documentMemory.clear()
         deferredEvents.length = 0
         queuedSaves.clear()
         set({ changingTree: false,
           tabs: [], activeDocId: null, modal: null, toast: null, jump: null, treeFocus: null,
-          modeById: {}, view: 'read', assets: [], assetsLoading: false, trash: [],
+          modeById: {}, view: 'read', assets: [], assetsLoading: false, trash: [], trashCount: 0, trashStatus: 'idle', trashError: null,
           taskFilters: { status: 'open' }, tasks: null, tasksLoading: false, tasksError: null })
         try {
           const { workspaceId, workspace, tree, docTypes, tags, trashCount, assetSummary, defaultDocId, capabilities } = await api.post('bootstrap', {})
@@ -773,7 +973,12 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
             tabs, cursorByDocId: {}, draftConflicts: [], activeDocId: active, history: active ? [active] : [], historyIndex: active ? 0 : -1,
           })
           if (get().rail === 'tasks') void refreshTasks()
-          if (active) await load(active)
+          if (get().rail === 'trash') void get().refreshTrash()
+          const loading = active ? load(active) : undefined
+          const resync = initialResync
+          initialResync = undefined
+          if (resync) void get().onEvent(resync)
+          await loading
         } catch (error) {
           if (!stale(epoch)) set({ startupError: errorMessage(error) })
         }
@@ -886,7 +1091,7 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
         const id = history[index]
         if (!id || (!activeDocId && step === 1)) return
         if (!find(id)) set(state => ({ tabs: [...state.tabs, loadingTab(id)] }))
-        set({ activeDocId: id, treeFocus: null, historyIndex: index, view: modeById[id] ?? 'read', recent: [id, ...recent.filter(item => item !== id)].slice(0, 40) })
+        set({ activeDocId: id, jump: null, treeFocus: null, historyIndex: index, view: modeById[id] ?? 'read', recent: [id, ...recent.filter(item => item !== id)].slice(0, 40) })
         navigationPrefs()
         if (!find(id)?.document) void load(id)
         else {
@@ -899,7 +1104,7 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
         const tab = find(id)
         if (!tab?.document || tab.document.doc.readOnly || tab.text === text) return
         const { doc } = tab.document
-        const dirty = text !== doc.text
+        const dirty = !!tab.orphaned || text !== doc.text
         const next = { ...tab, text, dirty, localEdited: dirty, restoredFrom: dirty ? tab.restoredFrom : undefined,
           baseVersion: dirty ? tab.baseVersion : doc.version,
           pendingOrder: dirty ? tab.pendingOrder : undefined }
@@ -916,7 +1121,7 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
       setInline(id, inline) {
         if (!get().ready) return
         updateTab(id, { inline })
-        if (!inline) finishWrite(id)
+        if (!inline) void finishWrite(id)
       },
       async commitText(id, source, next, message, options = {}) {
         if (!get().ready) return false
@@ -928,11 +1133,11 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
           return false
         }
         if (options.inline) updateTab(id, { inline: undefined })
-        if (next === source) { finishWrite(id); return false }
+        if (next === source) { void finishWrite(id); return false }
         get().edit(id, next)
         if (!find(id)?.dirty) {
           if (options.order) get().setDocPrefs(id, options.order)
-          finishWrite(id)
+          void finishWrite(id)
           return false
         }
         if (options.order) updateTab(id, { pendingOrder: options.order })
@@ -952,6 +1157,7 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
         if (get().changingTree) { get().notify('请等待当前文件操作完成'); return false }
         if (!tab.text.trim() && tab.document.doc.text.trim() && !confirmEmpty) { get().setModal({ type: 'save-empty', docId: id }); return false }
         const submitted = submittedDraft(tab)
+        if (checks.has(id)) pendingChecks.add(id)
         updateTab(id, { saving: true, error: undefined })
         try {
           const saved = await api.post('doc/save', { docId: id, text: tab.text, version: comparedVersion ?? tab.baseVersion, confirmEmpty })
@@ -967,6 +1173,7 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
           const next = {
             ...current, document: { ...saved, docPrefs: { ...saved.docPrefs, ...current.document?.docPrefs } },
             text, dirty, localEdited: dirty,
+            ...(comparedVersion !== undefined ? { editorRevision: ++sequence } : {}),
             baseVersion: saved.doc.version, externalChanged: false, saving: false, pendingOrder: undefined,
           }
           updateTab(id, next)
@@ -980,21 +1187,28 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
           updateTab(id, { saving: false, ...(conflict ? { externalChanged: true } : {}) })
           get().notify(conflict ? '磁盘版本已变更，草稿已保留，请对比差异。' : errorMessage(error))
           return false
-        } finally { if (!stale(epoch)) finishWrite(id) }
+        } finally { if (!stale(epoch)) void finishWrite(id) }
       },
-      async reload(id, keepDraft = true) {
+      async reload(id, keepDraft = true, expected) {
         if (!get().ready) return
         const epoch = bootstrapEpoch
         const start = find(id)
-        if (!start || start.saving) return
+        if (!start || start.saving || start.orphaned) return
+        if (!keepDraft && expected) checkDiscardTarget(start, expected)
         const request = Symbol()
         reloadRequests.set(id, request)
+        const roots = get().roots
         try {
           const result = await api.read(id)
           if (stale(epoch)) return
           const tab = find(id)
-          if (reloadRequests.get(id) !== request || !tab || tab.saving || tab.document?.doc !== start.document?.doc) return
+          if (reloadRequests.get(id) !== request || !tab || tab.saving || tab.orphaned ||
+              tab.document?.doc.version !== start.document?.doc.version || tab.editorRevision !== start.editorRevision) return
+          if (result.doc.docId !== id) throw new Error('读取结果与请求的文档不一致。')
+          const root = get().roots.find(item => item.id === result.doc.rootId)
+          if (root && get().roots !== roots) result.doc = { ...result.doc, rootName: root.name, readOnly: root.readOnly }
           // Explicit discard only applies to the draft that the user confirmed.
+          if (!keepDraft && expected) checkDiscardTarget(tab, expected)
           const discard = !keepDraft && tab.text === start.text
           if (discard) {
             takeOver(tab)
@@ -1008,7 +1222,8 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
             const next = fromDocument(result, tab, source)
             updateTab(id, { ...next, restoredFrom: next.dirty ? source : undefined })
           } else if (!discard && tab.dirty) {
-            updateTab(id, { document: result, externalChanged: tab.baseVersion !== result.doc.version })
+            updateTab(id, { document: result, editorRevision: ++sequence,
+              externalChanged: tab.baseVersion !== result.doc.version })
           } else updateTab(id, fromDocument(result, tab, null))
           checkDraft(id)
         } catch (error) {
@@ -1018,68 +1233,41 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
         }
       },
       async onEvent(event) {
-        if (!get().ready || event.type === 'heartbeat') return
+        if (disposed || event.type === 'heartbeat') return
+        if (!get().ready) {
+          if (event.type === 'resync') initialResync = event
+          return
+        }
+        if (event.type === 'tree_changed' && !event.rootId && Date.now() < suppressLegacyTreeUntil) {
+          suppressLegacyTreeUntil = 0
+          return
+        }
+        if (event.type === 'resync') suppressLegacyTreeUntil = Date.now() + 120
         if (get().changingTree) { deferredEvents.push(event); return }
         scheduleRefresh()
+        if (event.type === 'resync') { await reconcileOpenTabs(); return }
         if (event.type === 'tree_changed') return
-        const { docId } = event
-        const tab = find(docId)
-        if (!tab) {
-          if (event.type === 'doc_deleted' && get().history.includes(docId)) {
-            remap(id => id === docId ? null : id, true)
-            navigationPrefs()
-          }
-          return
+        if (checks.has(event.docId)) {
+          pendingChecks.add(event.docId)
+          if (event.type === 'doc_deleted' && !find(event.docId)?.dirty) return
         }
-        if (event.type === 'doc_deleted' && (tab.dirty || drafts.hasPending(draftKey(docId)))) {
-          flushDrafts()
-          reloadRequests.delete(docId)
-          queuedSaves.delete(docId)
-          const key = draftKey(docId)
-          const orphanedDraftRev = tab.orphanedDraftRev ?? sourceDraft(key, drafts.owner(key))?.rev
-          updateTab(docId, { orphaned: true, orphanedDraftRev })
-          return
-        }
-        if (tab.saving || tab.inline || requests.has(docId)) { pendingEvents.set(docId, event); return }
-        if (event.type === 'doc_deleted') {
-          remap(id => id === docId ? null : id, true)
-          navigationPrefs()
-          return
-        }
-        if (tab.document?.doc.version === event.version && !tab.externalChanged) return
-        if (tab.dirty) {
-          updateTab(docId, { externalChanged: true })
-          if (tab.restoredFrom && !tab.localEdited && reloadRequests.has(docId)) await get().reload(docId)
-          return
-        }
-        get().notify('检测到外部变更，正在重新加载文档。')
-        await get().reload(docId)
+        await applyDocEvent(event)
       },
       setConnection(connection) {
-        const epoch = bootstrapEpoch
         const previous = get().connection
         set({ connection })
         if (connection === 'online' && previous === 'reconnecting') {
           scheduleRefresh()
-          for (const tab of get().tabs) {
-            if (tab.saving) continue
-            void api.post('doc/check', { docId: tab.id }).then(result => {
-              if (stale(epoch) || find(tab.id)?.document !== tab.document) return
-              if (!result.exists) void get().onEvent({ type: 'doc_deleted', docId: tab.id, rootId: tab.id.split(':')[0] })
-              else if (tab.document?.doc.version !== result.version) {
-                void get().onEvent({ type: 'doc_changed', docId: tab.id, rootId: tab.id.split(':')[0], version: result.version, mtimeMs: result.mtimeMs })
-              }
-            }).catch(reportError(bootstrapEpoch))
-          }
+          void reconcileOpenTabs()
         }
       },
       setRail(rail) {
         if (!get().zenMode) {
-          if (compact()) set({ compactPanel: 'sidebar' })
+          if (isCompactWorkspace()) set({ compactPanel: 'sidebar' })
           else if (get().prefs.sidebarClosed) get().setPrefs({ sidebarClosed: false })
         }
         set({ rail })
-        if (rail === 'trash') void get().refreshTrash().catch(reportError(bootstrapEpoch))
+        if (rail === 'trash') void get().refreshTrash()
         if (rail === 'assets') void get().refreshAssets().catch(reportError(bootstrapEpoch))
         if (rail === 'tasks') void refreshTasks()
       },
@@ -1152,7 +1340,7 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
       toggleZenMode: () => get().setZenMode(!get().zenMode),
       togglePanel(panel) {
         if (get().zenMode) return
-        if (compact()) set(state => ({ compactPanel: state.compactPanel === panel ? null : panel }))
+        if (isCompactWorkspace()) set(state => ({ compactPanel: state.compactPanel === panel ? null : panel }))
         else if (panel === 'sidebar') get().setPrefs({ sidebarClosed: !get().prefs.sidebarClosed })
         else get().setPrefs({ outlineOpen: !get().prefs.outlineOpen })
       },
@@ -1166,7 +1354,7 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
         if (!tab?.dirty || tab.saving || tab.document?.doc.readOnly || result.doc.docId !== id || result.doc.readOnly) return
         const next = {
           ...tab, document: result, baseVersion: result.doc.version,
-          dirty: tab.text !== result.doc.text, externalChanged: false,
+          editorRevision: ++sequence, dirty: tab.text !== result.doc.text, externalChanged: false,
         }
         updateTab(id, next)
         persistDraft(next)
@@ -1197,10 +1385,11 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
         draftsChanged()
         checkDraft(draft.docId, true)
       },
-      discardOrphan(id) {
+      discardOrphan(id, expected) {
         if (!get().ready) return
         const tab = find(id)
         if (!tab?.orphaned || tab.saving || tab.inline) return
+        if (expected) checkDiscardTarget(tab, expected)
         const key = draftKey(id)
         const session = drafts.owner(key)
         for (const draft of drafts.list()) {
@@ -1296,11 +1485,7 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
         queuePrefs({ starredDocs: next })
       },
       search: (query, signal) => api.post('search', query, signal),
-      async refreshTrash() {
-        const revision = workspaceRevision
-        const { items } = await api.post('trash/list', {})
-        if (revision === workspaceRevision) set({ trash: items, trashCount: items.length })
-      },
+      refreshTrash: () => readTrash(true),
       async refreshAssets() {
         const epoch = bootstrapEpoch
         set({ assetsLoading: true })
@@ -1439,8 +1624,9 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
         await api.post('system/reveal', target.docId ? { docId: target.docId } :
           { rootId: target.rootId, folderPath: target.folderPath })
       },
-      async create(target, name, folder, content) {
+      async create(target, name, folder, content, saveAs) {
         writable(target.rootId)
+        const submitted = saveAs?.orphaned && orphanSource(saveAs)
         await changeTree(async epoch => {
           if (folder) {
             const { tree } = await api.post('doc/folder', { rootId: target.rootId, parentPath: target.folderPath, name })
@@ -1450,6 +1636,16 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
             const { doc, tree } = await api.post('doc/create', { rootId: target.rootId, folderPath: target.folderPath, name, content })
             if (stale(epoch)) return
             set({ tree })
+            if (saveAs?.orphaned && doc.docId === saveAs.id && doc.text === saveAs.text) {
+              const current = find(doc.docId)
+              if (current?.document && current.orphaned) {
+                checkDiscardTarget(current, saveAs)
+                if (submitted) warnDraft(drafts.removeIfSame(submitted))
+                retainedKeys.delete(doc.docId)
+                updateTab(doc.docId, fromDocument({ ...current.document, doc }, current))
+                checkDraft(doc.docId, false, true)
+              }
+            }
             await get().openDoc(doc.docId)
             if (stale(epoch)) return
             if (get().activeDocId === doc.docId) get().setView('edit')
@@ -1538,16 +1734,18 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
         if (!get().ready) return
         const epoch = bootstrapEpoch
         let recycled = 0
+        let warning: string | undefined
         await changeTree(async epoch => {
           const result = id ? await api.post('trash/delete', { id }) : await api.post('trash/empty', {})
           if (stale(epoch)) return
           recycled = result.recycledAssets ?? 0
+          warning = result.recycleWarning
           set(state => ({ trashCount: result.trashCount, trash: id ? state.trash.filter(item => item.id !== id) : [] }))
         })
-        if (!stale(epoch) && recycled > 0) {
-          get().notify(`已彻底删除，并自动将 ${recycled} 张无引用图片移入图片回收站`)
-          void get().refreshAssets().catch(() => {})
-        }
+        if (stale(epoch)) return
+        if (warning) get().notify(`已彻底删除。自动回收图片时出现问题：${warning}`)
+        else if (recycled > 0) get().notify(`已彻底删除，并自动将 ${recycled} 张无引用图片移入图片回收站`)
+        if (recycled > 0) void get().refreshAssets().catch(() => {})
       },
     }
   })
@@ -1564,7 +1762,7 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
     window.removeEventListener('beforeunload', flush)
     document.removeEventListener('visibilitychange', onVisibility)
   }
-  return Object.assign(store, { dispose: store.getState().dispose })
+  return Object.assign(store, { documentMemory, dispose: store.getState().dispose })
 }
 
 export type WorkbenchStore = ReturnType<typeof createWorkbenchStore>

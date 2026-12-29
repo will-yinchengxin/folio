@@ -20,7 +20,7 @@ export function paired(lines: DiffLine[]) {
 
 function Cell({ line, side }: { line?: DiffLine; side?: 'old' | 'new' }) {
   const prefix = line?.type === 'del' ? '−' : line?.type === 'add' ? '+' : ' '
-  return <span className={'diff-cell ' + (line?.type ?? '')}>
+  return <span className={'diff-cell ' + (line?.type ?? '')} data-empty={!line || undefined}>
     {side !== 'new' && <i>{line?.oldLine}</i>}
     {side !== 'old' && <i>{line?.newLine}</i>}
     <b>{prefix}</b><code>{line?.text}</code>
@@ -35,7 +35,7 @@ export function DiffView({ diff }: { diff: Diff }) {
       <button className="text-button" aria-pressed={!split} onClick={() => setSplit(false)}>统一</button>
       <button className="text-button" aria-pressed={split} onClick={() => setSplit(true)}>双栏</button>
     </div>
-    <div className="diff-lines">
+    <div className="diff-lines" role="region" aria-label="内容差异" tabIndex={0}>
       {!diff.hasChanges && <p>内容一致</p>}
       {diff.hunks.map(({ header, lines }, i) => <section key={i}>
         <div className="hunk-header">{header}</div>

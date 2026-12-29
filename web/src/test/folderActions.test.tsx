@@ -24,11 +24,11 @@ async function start(builtin = true) {
   return { backend, store, drafts, root }
 }
 function menu(name: string) {
-  fireEvent.contextMenu(screen.getByRole('button', { name }), { clientX: 30, clientY: 200 })
+  fireEvent.contextMenu(screen.getByRole('treeitem', { name }), { clientX: 30, clientY: 200 })
   return within(document.querySelector<HTMLElement>('.tree-menu')!)
 }
 function choose(name: string, action: string) {
-  const item = menu(name).getByRole('button', { name: action })
+  const item = menu(name).getByRole('menuitem', { name: action })
   fireEvent.pointerDown(item)
   fireEvent.mouseDown(item)
   expect(item).toBeInTheDocument()
@@ -46,7 +46,7 @@ async function submit(label: string, name?: string) {
 
 it('keeps folder actions alive through pointerdown and creates at the clicked path', async () => {
   const { backend, root } = await start()
-  expect(menu('archive').getAllByRole('button').map(b => b.textContent)).toEqual([
+  expect(menu('archive').getAllByRole('menuitem').map(b => b.textContent)).toEqual([
     '新建文档', '新建文件夹', '重命名', '移动到…', '打包导出…', '在 Finder 中显示', '删除文件夹',
   ])
   fireEvent.pointerDown(document.body)
@@ -123,7 +123,7 @@ it('updates mount aliases and protects builtin permissions', async () => {
   await submit('重命名', '示例笔记')
   expect(backend.requests('roots/update')).toEqual([{ rootId: 'default', name: '示例笔记' }])
   expect(store.getState().tabs[0].document?.doc.rootName).toBe('示例笔记')
-  expect(screen.getByRole('button', { name: '示例笔记' })).toBeVisible()
+  expect(screen.getByRole('treeitem', { name: '示例笔记' })).toBeVisible()
 })
 
 it('toggles protection on every open tab without dropping drafts or Finder access', async () => {
@@ -133,7 +133,7 @@ it('toggles protection on every open tab without dropping drafts or Finder acces
   act(() => store.getState().edit(alpha, '草稿'))
   choose('Notes', '切换为只读')
   await waitFor(() => expect(store.getState().tabs.map(t => t.document?.doc.readOnly)).toEqual([true, true]))
-  expect(menu('folder').getAllByRole('button').map(button => button.textContent)).toEqual(['打包导出…', '在 Finder 中显示'])
+  expect(menu('folder').getAllByRole('menuitem').map(button => button.textContent)).toEqual(['打包导出…', '在 Finder 中显示'])
   choose('folder', '在 Finder 中显示')
   expect(backend.requests('system/reveal')).toEqual([{ rootId: 'default', folderPath: 'folder' }])
   expect(drafts.get(alpha)?.text).toBe('草稿')
@@ -149,8 +149,8 @@ it('drops a folder into a writable sibling with a WebKit text payload', async ()
   const { backend, root } = await start()
   backend.on('folder/move', () => ({ oldFolderPath: 'folder', folderPath: 'archive/folder', tree: [root], moved: true, movedDocs: [] }))
   const dataTransfer = { setData: vi.fn() }
-  const destination = screen.getByRole('button', { name: 'archive' })
-  fireEvent.dragStart(screen.getByRole('button', { name: 'folder' }), { dataTransfer })
+  const destination = screen.getByRole('treeitem', { name: 'archive' })
+  fireEvent.dragStart(screen.getByRole('treeitem', { name: 'folder' }), { dataTransfer })
   expect(dataTransfer.setData).toHaveBeenCalledWith('text/plain', 'folder')
   fireEvent.dragOver(destination, { dataTransfer })
   expect(destination.closest('.tree-row')).toHaveClass('drop-target')
@@ -180,8 +180,8 @@ it('drops a file into a sibling folder without navigating to it', async () => {
   const { backend, root, store } = await start()
   backend.on('doc/move', () => ({ oldDocId: beta, doc: docResponse('default:archive/Beta.md').doc, tree: [root], moved: true }))
   const dataTransfer = { setData: vi.fn() }
-  const destination = screen.getByRole('button', { name: 'archive' })
-  fireEvent.dragStart(screen.getByRole('button', { name: 'Beta.md' }), { dataTransfer })
+  const destination = screen.getByRole('treeitem', { name: 'archive' })
+  fireEvent.dragStart(screen.getByRole('treeitem', { name: 'Beta.md' }), { dataTransfer })
   fireEvent.dragOver(destination, { dataTransfer })
   fireEvent.drop(destination, { dataTransfer })
   await waitFor(() => expect(backend.requests('doc/move')).toEqual([{ docId: beta, targetFolder: 'archive' }]))

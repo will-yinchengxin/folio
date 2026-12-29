@@ -245,7 +245,7 @@ export function ImportBundleModal({ close }: { close: () => void }) {
 
   const manifest = preview?.manifest
   const plannedItems = new Map(plan?.items.map(item => [item.entryId, item]))
-  return <Dialog title="导入 Folio 分享包" close={close} wide={!!preview} dismissDisabled={!!busy}>
+  return <Dialog title="导入 Folio 分享包" close={close} wide={!!preview} dismissDisabled={!!busy || packageRefresh === 'checking'}>
     {result ? <>
       <div className="dialog-body bundle-body">
         <h3 ref={stageTitle} tabIndex={-1}>导入完成</h3>
@@ -284,7 +284,7 @@ export function ImportBundleModal({ close }: { close: () => void }) {
           entriesChanged: '分享包条目已变化，导入目标已重置，请重新核对全部条目。',
         }[packageRefresh]}</p>}
         {packageRefresh === 'failed' && <button type="button" className="button pick-folder"
-          onClick={() => void refreshPackage(preview, configuration)}>重新检查分享包</button>}
+          disabled={!!busy} onClick={() => void refreshPackage(preview, configuration)}>重新检查分享包</button>}
         <div className="bundle-inline">
           <button type="button" className="button" disabled={!!busy} onClick={() => setAllModes('original')}>全部保留原目录</button>
           <button type="button" className="button" disabled={!!busy} onClick={() => setAllModes('customPath')}>全部定义新目录</button>

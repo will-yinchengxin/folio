@@ -1,3 +1,4 @@
+import type { Theme } from '../types/ui'
 import type { PostRoutes } from '../types/api'
 
 interface RuntimeConnection {
@@ -13,6 +14,7 @@ export type Runtime = RuntimeConnection & (
   | {
       mode: 'tauri'
       native: {
+        showMainWindow?(): Promise<void>
         pickFolder(): Promise<PostRoutes['dialog/pick-folder'][1]>
         revealInFinder(target: RevealTarget): Promise<PostRoutes['system/reveal'][1]>
       }
@@ -55,6 +57,7 @@ export async function resolveRuntime(
       pickSaveBundleFile: defaultName => invoke('pick_save_bundle_file', { defaultName }),
       pickOpenBundleFile: () => invoke('pick_open_bundle_file'),
       native: {
+        showMainWindow: () => invoke('show_main_window'),
         async pickFolder() { return { path: await invoke<string | null>('pick_folder') } },
         async revealInFinder({ docId, rootId, folderPath }) {
           await invoke<void>('reveal_in_finder', { docId, rootId, folderPath })
@@ -71,4 +74,28 @@ export async function resolveRuntime(
   }
   if (!token || token === '__TOKEN__') throw new Error('请使用启动时提供的一次性链接。链接已使用时，请重启 Folio 服务获取新链接。')
   return browserRuntime('', token)
+}
+
+export function applyTheme(preference: Theme | undefined, dark = false) {
+  const root = document.documentElement
+  if (!preference && root.dataset.theme) return
+  const theme = !preference || preference === 'auto' ? (dark ? 'graphite' : 'native') : preference
+  root.dataset.theme = theme
+  if (preference) {
+    try { localStorage.setItem('folio.theme', preference) } catch { /* Storage may be disabled. */ }
+    root.style.removeProperty('background-color')
+  }
+}
+
+export function showMainWindow(runtime: Runtime) {
+  if (runtime.mode !== 'tauri' || !runtime.native.showMainWindow) return
+  // This runs after the first themed React commit. A hidden WebView can throttle animation frames.
+  const show = () => {
+    cancelAnimationFrame(frame)
+    clearTimeout(timer)
+    void Promise.resolve().then(() => runtime.native.showMainWindow?.()).catch(() => {})
+  }
+  const frame = requestAnimationFrame(show)
+  const timer = setTimeout(show, 250)
+  return () => { cancelAnimationFrame(frame); clearTimeout(timer) }
 }

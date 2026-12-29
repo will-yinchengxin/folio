@@ -191,20 +191,42 @@ impl TrashStore {
             security::resolve(&dir, &format!("{id}.meta.json"), false)?,
         ))
     }
-    fn item(&self, id: &str) -> Result<TrashItem> {
-        let (p, meta) = self.paths(id)?;
+    fn metadata(id: &str, p: &Path, meta: &Path) -> Result<(fs::Metadata, Option<TrashItem>)> {
         let info = p.symlink_metadata()?;
         if !info.is_dir() && !info.is_file() {
             return Err(Error::invalid("无效的回收站条目"));
         }
         let kind = if info.is_dir() { "folder" } else { "file" };
         if meta.try_exists()? {
-            let item: TrashItem = serde_json::from_slice(&fileio::read(&meta, MAX_BYTES)?)?;
+            let item: TrashItem = serde_json::from_slice(&fileio::read(meta, MAX_BYTES)?)?;
             if item.id != id || item.kind != kind {
                 return Err(Error::invalid("回收站索引不符"));
             }
+            return Ok((info, Some(item)));
+        }
+        Ok((info, None))
+    }
+    // Use enumerated payload names and validate sidecars without walking legacy folders.
+    pub(crate) fn count(&self) -> Result<usize> {
+        let mut count = 0;
+        for (id, path) in self.payloads(false)? {
+            let name = format!("{id}.meta.json");
+            if security::component(&id).is_ok()
+                && security::component(&name).is_ok()
+                && Self::metadata(&id, &path, &path.with_file_name(name)).is_ok()
+            {
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+    fn item(&self, id: &str) -> Result<TrashItem> {
+        let (p, meta) = self.paths(id)?;
+        let (info, item) = Self::metadata(id, &p, &meta)?;
+        if let Some(item) = item {
             return Ok(item);
         }
+        let kind = if info.is_dir() { "folder" } else { "file" };
         let inv = inventory(&p, None)?;
         let suffix = id
             .get(..22)

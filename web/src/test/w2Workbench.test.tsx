@@ -75,7 +75,7 @@ describe('W2 workbench layout', () => {
     fireEvent.click(within(path).getByRole('button', { name: '定位目录：Notes' }))
     const sidebar = screen.getByRole('complementary', { name: '文件' })
     expect(store.getState().treeFocus).toEqual({ rootId: 'default', folderPath: '' })
-    await waitFor(() => expect(within(sidebar).getByRole('button', { name: 'Notes' })).toHaveFocus())
+    await waitFor(() => expect(within(sidebar).getByRole('treeitem', { name: 'Notes' })).toHaveFocus())
     const filter = screen.getByRole('textbox', { name: '筛选文件树' })
     fireEvent.change(filter, { target: { value: 'beta' } })
     expect(within(sidebar).getByRole('status')).toHaveTextContent('1 项')
@@ -86,7 +86,7 @@ describe('W2 workbench layout', () => {
 
     fireEvent.click(within(path).getByRole('button', { name: '定位目录：folder' }))
     expect(filter).toHaveValue('')
-    const folder = within(sidebar).getByRole('button', { name: 'folder' })
+    const folder = within(sidebar).getByRole('treeitem', { name: 'folder' })
     expect(folder).toHaveAttribute('aria-expanded', 'true')
     await waitFor(() => expect(folder).toHaveFocus())
     fireEvent.click(within(path).getByRole('button', { name: '复制文档路径：Alpha.md' }))

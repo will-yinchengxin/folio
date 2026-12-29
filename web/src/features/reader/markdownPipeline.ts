@@ -4,34 +4,34 @@ import type { Root as MarkdownTree, Nodes } from 'mdast'
 import type { TaskItem } from '../../types/api'
 import { JSON_SCHEMA, load } from 'js-yaml'
 import remarkRehype from 'remark-rehype'
-import rehypeKatex from 'rehype-katex'
-import rehypeHighlight from 'rehype-highlight'
 import rehypeStringify from 'rehype-stringify'
 import { markdownParser } from '../outline/outlineParser'
 
 function annotate() {
   return (tree: Root) => {
-    tree.children.forEach((node, i) => {
-      if (node.type !== 'element' || !node.position) return
-      const line = node.position.start.line
-      node.properties.dataSourceLine = line
-      // KaTeX replaces the pre element, so keep the source anchor outside it.
-      if (node.tagName !== 'pre') return
-      const code = node.children[0]
-      if (code?.type !== 'element' || !Array.isArray(code.properties.className)) return
-      if (code.properties.className.includes('math-display')) {
-        tree.children[i] = { type: 'element', tagName: 'div', properties: { dataSourceLine: line }, children: [node] }
-      }
-    })
-    function visit(node: Root['children'][number]) {
+    let slot = 0
+    function visit(node: Root['children'][number], index: number, siblings: Root['children']) {
       if (node.type !== 'element') return
+      const line = node.position?.start.line
+      if (line && (siblings === tree.children || node.tagName === 'li')) node.properties.dataSourceLine = line
+      const block = node.tagName === 'pre'
+      const code = block ? node.children[0] : node
+      if (code?.type === 'element' && code.tagName === 'code') {
+        const classes = code.properties.className
+        if (Array.isArray(classes) && classes.includes(block ? 'math-display' : 'math-inline')) {
+          // The wrapper survives KaTeX replacing the original pre or inline code.
+          siblings[index] = { type: 'element', tagName: block ? 'div' : 'span',
+            properties: { dataMathSource: true, dataReaderId: 'math-' + slot++, dataSourceLine: line }, children: [node] }
+          return
+        }
+        if (block) code.properties.dataReaderId = 'code-' + slot++
+      }
       // Only remark-math nodes may opt into KaTeX, even inside lists and quotes.
       const classes = node.properties.className
       if (node.tagName === 'code' && Array.isArray(classes) && classes.includes('language-math')
         && !classes.includes('math-display') && !classes.includes('math-inline')) {
         node.properties.className = ['language-plaintext']
       }
-      if (node.tagName === 'li' && node.position) node.properties.dataSourceLine = node.position.start.line
       if (node.tagName === 'blockquote') {
         const p = node.children.find(c => c.type === 'element')
         const head = p?.children[0]
@@ -49,8 +49,7 @@ function annotate() {
         node.children.forEach(visit)
         return
       }
-      if (node.tagName === 'code' ||
-        (Array.isArray(classes) && classes.includes('math-inline'))) return
+      if (node.tagName === 'code') return
       node.children = node.children.flatMap((child): typeof node.children => {
         if (child.type !== 'text' || !child.value.includes('==')) return [child]
         const parts = child.value.split(/==([^=\n]+)==/)
@@ -66,14 +65,55 @@ function annotate() {
     tree.children.forEach(visit)
   }
 }
-const pipeline = markdownParser().use(remarkRehype, {
+const basePipeline = markdownParser().use(remarkRehype, {
   footnoteLabel: '脚注', footnoteLabelProperties: { className: ['footnote-heading'] },
   footnoteBackLabel: '返回正文',
 }).use(annotate)
-  .use(rehypeKatex, { trust: false, maxExpand: 500, maxSize: 20 })
-  .use(rehypeHighlight, { plainText: ['mermaid'] }).use(rehypeStringify).freeze()
 
-export function markdownHtml(tree: MarkdownTree) {
+let math: typeof import('rehype-katex').default | undefined
+let highlight: typeof import('rehype-highlight').default | undefined
+let mathLoading: Promise<void> | undefined
+let highlightLoading: Promise<void> | undefined
+const pipelines = new Map<number, ReturnType<typeof makePipeline>>()
+
+function makePipeline(useMath: boolean, useHighlight: boolean) {
+  const pipeline = basePipeline()
+  if (useMath && math) pipeline.use(math, { trust: false, maxExpand: 500, maxSize: 20 })
+  if (useHighlight && highlight) pipeline.use(highlight, { plainText: ['mermaid'] })
+  return pipeline.use(rehypeStringify).freeze()
+}
+
+export function markdownFeatures(tree: MarkdownTree) {
+  let useMath = false, useHighlight = false
+  function visit(node: Nodes) {
+    if (useMath && useHighlight) return
+    if (node.type === 'math' || node.type === 'inlineMath') useMath = true
+    if (node.type === 'code' && node.lang && !/^(mermaid|math|text|plaintext)$/i.test(node.lang)) useHighlight = true
+    if ('children' in node) node.children.forEach(visit)
+  }
+  visit(tree)
+  const pending: Promise<void>[] = []
+  if (useMath && !math) {
+    pending.push(mathLoading ??= import('./katexPlugin').then(module => { math = module.default })
+      .finally(() => { mathLoading = undefined }))
+  }
+  if (useHighlight && !highlight) {
+    pending.push(highlightLoading ??= import('rehype-highlight').then(module => { highlight = module.default })
+      .finally(() => { highlightLoading = undefined }))
+  }
+  return { useMath, useHighlight, pending: pending.length ? Promise.all(pending) : undefined }
+}
+
+export function markdownHtml(tree: MarkdownTree, features = markdownFeatures(tree)) {
+  // Direct synchronous callers can use the readable fallback while the plugins load.
+  void features.pending?.catch(() => {})
+  const { useMath, useHighlight } = features
+  const key = Number(useMath && !!math) + 2 * Number(useHighlight && !!highlight)
+  let pipeline = pipelines.get(key)
+  if (!pipeline) {
+    pipeline = makePipeline(useMath, useHighlight)
+    pipelines.set(key, pipeline)
+  }
   const yaml = tree.children[0]
   let front = ''
   if (yaml?.type === 'yaml') {
@@ -244,14 +284,33 @@ export function cleanHtml(raw: string, markdown: boolean, options: RenderOptions
       }
     }
   }
+  if (options.interactive) {
+    for (const table of fragment.querySelectorAll('table')) {
+      const frame = document.createElement('div')
+      frame.className = 'table-scroll'
+      if (table.dataset.sourceLine) {
+        frame.dataset.sourceLine = table.dataset.sourceLine
+        delete table.dataset.sourceLine
+      }
+      table.replaceWith(frame)
+      frame.append(table)
+    }
+  }
   for (const pre of fragment.querySelectorAll('pre')) {
     const code = pre.querySelector('code')
-    if (!code) continue
+    if (!code || code.classList.contains('math-display') || pre.closest('[data-math-source]')) continue
     const standalone = pre.classList.contains('code-document')
+    if (standalone && options.interactive) code.dataset.readerId = 'document'
     const lang = standalone ? options.ext?.replace(/^\./, '').toLowerCase() || 'text' :
       code.className.match(/(?:^|\s)language-(\S+)/)?.[1] ?? 'text'
     if (markdown && lang.toLowerCase() === 'mermaid') {
-      pre.className = 'mermaid-block'
+      if (options.interactive) {
+        const diagram = document.createElement('figure')
+        diagram.className = 'mermaid-block'
+        if (pre.dataset.sourceLine) diagram.dataset.sourceLine = pre.dataset.sourceLine
+        diagram.textContent = code.textContent
+        pre.replaceWith(diagram)
+      } else pre.className = 'mermaid-block'
       continue
     }
     if (!options.interactive || (!markdown && !standalone)) continue

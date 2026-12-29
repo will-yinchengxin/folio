@@ -15,10 +15,12 @@
   --space-5: 24px;
   --space-6: 32px;
   --rail-width: 46px;
+  --control: 28px;
+  --control-compact: 24px;
+  --focus-ring: 2px solid var(--text-selected);
   --header-height: 42px;
   --status-height: 27px;
   --theme-motion: 140ms ease;
-  --button-motion: 170ms cubic-bezier(0.34, 1.56, 0.64, 1);
   --layout-motion: 190ms ease;
   --read-size: 16px;
   --content-width: 780px;

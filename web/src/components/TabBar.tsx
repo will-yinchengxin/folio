@@ -1,8 +1,11 @@
 import { ArrowLeft, ArrowRight, BookOpen, Columns2, FileText, PanelRight, Pencil, X, Star, MoreHorizontal, Focus, ChevronDown, Pin } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
+import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
 import { documentName, errorMessage, idPath, parentPath, useWorkbench, useWorkbenchStore } from '../store/workbenchStore'
-import { downloadHtml, printPdf, shareActions } from '../utils/export'
+import { exportTab, printTab, shareActions } from '../utils/exportActions'
+import { shallow } from 'zustand/shallow'
+import { useShallow } from 'zustand/react/shallow'
+import type { Tab } from '../types/ui'
 import { copyText } from '../utils/clipboard'
 import { TabPopup, type TabPopupAnchor } from './TabPopup'
 
@@ -17,11 +20,35 @@ type TabBarMenu =
   | (TabPopupAnchor & { kind: 'overflow' })
   | (TabPopupAnchor & { kind: 'more'; docId: string })
 
-export function TabBar() {
+function tabMetadata(tab: Tab) {
+  return { id: tab.id, name: documentName(tab), doc: tab.document?.doc, pinned: tab.pinned, dirty: tab.dirty,
+    saving: tab.saving, orphaned: tab.orphaned }
+}
+
+export const TabBar = memo(function TabBar({ inspectorOpen = false }: { inspectorOpen?: boolean }) {
   const store = useWorkbenchStore()
   const [menu, setMenu] = useState<TabBarMenu | null>(null)
   const tauri = useWorkbench(state => state.tauri)
-  const tabs = useWorkbench(state => state.tabs)
+  const selectTabs = useMemo(() => {
+    let source: Tab[] | undefined
+    let rows = new Map<string, ReturnType<typeof tabMetadata>>()
+    let ordered: ReturnType<typeof tabMetadata>[] = []
+    return (tabs: Tab[]) => {
+      if (tabs === source) return ordered
+      const oldTabs = source
+      const oldOrder = ordered
+      source = tabs
+      ordered = tabs.map((tab, index) => {
+        if (oldTabs?.[index] === tab) return oldOrder[index]
+        const row = tabMetadata(tab)
+        const previous = rows.get(tab.id)
+        return previous && shallow(previous, row) ? previous : row
+      })
+      rows = new Map(ordered.map(row => [row.id, row]))
+      return ordered
+    }
+  }, [])
+  const tabs = useWorkbench(useShallow(state => selectTabs(state.tabs)))
   const active = useWorkbench(state => state.activeDocId)
   const historyIndex = useWorkbench(state => state.historyIndex)
   const historyLength = useWorkbench(state => state.history.length)
@@ -34,14 +61,12 @@ export function TabBar() {
   const setView = useWorkbench(state => state.setView)
   const nextView = views[(views.findIndex(item => item.mode === view) + 1) % views.length]
   const CurrentView = views.find(item => item.mode === view)!.icon
-  const inspectorOpen = useWorkbench(state => state.prefs.outlineOpen)
   const togglePanel = useWorkbench(state => state.togglePanel)
   const tab = tabs.find(item => item.id === active)
-  const doc = tab?.document?.doc
+  const doc = tab?.doc
   const stars = useWorkbench(state => state.stars)
   const toggleStar = useWorkbench(state => state.toggleStar)
   const setModal = useWorkbench(state => state.setModal)
-  const readImage = useWorkbench(state => state.readImage)
   const notify = useWorkbench(state => state.notify)
   const reveal = useWorkbench(state => state.reveal)
   const save = useWorkbench(state => state.save)
@@ -54,6 +79,12 @@ export function TabBar() {
       document.querySelector<HTMLElement>('.empty-actions button')
     target?.focus()
   }, [active, activeIndex, tabs.length])
+  useEffect(() => {
+    document.getElementById(`folio-tab-${activeIndex}`)?.scrollIntoView?.({
+      block: 'nearest', inline: 'nearest',
+      behavior: window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth',
+    })
+  }, [active, activeIndex])
   const staleMoreMenu = menu?.kind === 'more' && (!tab || !doc || menu.docId !== tab.id)
   useEffect(() => {
     if (staleMoreMenu) setMenu(null)
@@ -76,9 +107,15 @@ export function TabBar() {
     </div>
     <div className="tabs-scroll" data-tauri-drag-region={tauri ? '' : undefined} role="tablist" aria-label="打开的文档">
       {tabs.map((tab, index) => {
-        const name = documentName(tab)
+        const name = tab.name
         const selected = tab.id === active
         return <div key={tab.id} className={`document-tab ${selected ? 'active' : ''}`}
+          onMouseDown={event => { if (event.button === 1) event.preventDefault() }}
+          onAuxClick={event => {
+            if (event.button !== 1) return
+            event.preventDefault()
+            closeOne(tab.id)
+          }}
           onContextMenu={event => {
             event.preventDefault()
             const trigger = event.currentTarget.querySelector<HTMLButtonElement>('.tab-label')!
@@ -86,9 +123,8 @@ export function TabBar() {
           }}>
           <button
             type="button" role="tab" id={`folio-tab-${index}`} aria-selected={selected} aria-controls="folio-canvas"
-            tabIndex={selected ? 0 : -1} className="tab-label" title={tab.document?.doc.relPath ?? name}
+            tabIndex={selected ? 0 : -1} className="tab-label" title={tab.doc?.relPath ?? name}
             onClick={() => void openDoc(tab.id)}
-            onFocus={event => { if (selected) event.currentTarget.scrollIntoView?.({ block: 'nearest', inline: 'nearest' }) }}
             onKeyDown={event => {
               if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
                 event.preventDefault()
@@ -104,11 +140,11 @@ export function TabBar() {
             }}>
             {tab.pinned ? <Pin aria-label="已固定" /> : <FileText />}<span className="truncate">{name}</span>
           </button>
-          <button type="button" className="icon-button tab-menu-trigger" tabIndex={selected ? 0 : -1}
+          <button type="button" className="icon-button tab-menu-trigger" tabIndex={-1}
             data-tooltip="标签页操作" aria-label={`标签页操作 ${name}`} aria-haspopup="menu" aria-expanded={menu?.kind === 'tab' && menu.id === tab.id}
             onClick={event => setMenu(menu?.kind === 'tab' && menu.id === tab.id ? null : { kind: 'tab', id: tab.id, trigger: event.currentTarget })}><MoreHorizontal /></button>
           <button type="button" className={`icon-button tab-close ${tab.dirty ? 'dirty' : ''}`}
-            data-tooltip={tab.dirty ? '关闭标签页，保留草稿' : '关闭标签页'} data-tooltip-shortcut={selected ? '⌘W' : undefined} aria-label={`关闭 ${name}`}
+            data-tooltip={tab.dirty ? '关闭标签页，保留草稿' : '关闭标签页'} data-tooltip-shortcut={selected ? '⌘W' : undefined} aria-label={`关闭 ${name}`} tabIndex={-1}
             onClick={() => closeOne(tab.id)}><X />{tab.dirty && <span className="dirty-dot" />}</button>
         </div>
       })}
@@ -125,7 +161,7 @@ export function TabBar() {
         aria-label={`切换视图至${nextView.label}`} data-tooltip={`切换至${nextView.label}`} data-tooltip-shortcut={`⌘${nextView.key}`} onClick={() => setView(nextView.mode)}><CurrentView /></button>
       {tab && doc && <button type="button" className="icon-button star-toggle" aria-label="收藏" data-tooltip={stars.includes(tab.id) ? '取消收藏' : '收藏'} aria-pressed={stars.includes(tab.id)} onClick={() => toggleStar(tab.id)}><Star /></button>}
       {!zenMode && <button type="button" className="icon-button inspector-toggle" data-drawer-trigger="inspector"
-        aria-label="切换检查器" aria-pressed={inspectorOpen} data-tooltip="切换检查器" data-tooltip-shortcut="⌘\"
+        aria-label="切换检查器" aria-pressed={inspectorOpen} aria-expanded={inspectorOpen} aria-controls="folio-inspector" data-tooltip="切换检查器" data-tooltip-shortcut="⌘\"
         onClick={() => togglePanel('inspector')}><PanelRight /></button>}
       <button id="folio-zen-toggle" type="button" className="icon-button zen-toggle" aria-pressed={zenMode}
         aria-label={zenMode ? '退出专注模式' : '切换专注模式'} data-tooltip={zenMode ? '退出专注模式' : '切换专注模式'} data-tooltip-shortcut={zenMode ? 'Esc' : '⌘⇧F'}
@@ -139,22 +175,22 @@ export function TabBar() {
         closeMenu(false)
         setModal({ type: 'history', docId: tab.id })
       }}>历史快照</button>
-      {shareActions(tab, store.getState()).map(action => <button key={action.label} type="button" role="menuitem" onClick={() => {
+      {shareActions(tab.id, doc.kind, store.getState).map(action => <button key={action.label} type="button" role="menuitem" onClick={() => {
         closeMenu(true)
         void action.run().catch(error => notify(errorMessage(error)))
       }}>{action.label}</button>)}
       <button type="button" role="menuitem" onClick={() => {
         closeMenu(true)
-        void downloadHtml(documentName(tab), tab.text, doc.kind, path => readImage(tab.id, path), doc.ext).catch(error => notify(errorMessage(error)))
+        void exportTab(tab.id, store.getState)
       }}>导出 HTML</button>
       <button type="button" role="menuitem" onClick={() => {
         // Commit the close before the browser opens the blocking print dialog.
         flushSync(() => closeMenu(true))
-        printPdf()
+        void printTab(tab.id, store.getState)
       }}>打印或保存 PDF</button>
       <button type="button" role="menuitem" onClick={() => {
         closeMenu(true)
-        void copyText(tab.text, notify)
+        void copyText(store.getState().tabs.find(item => item.id === tab.id)?.text ?? '', notify)
       }}>复制全文</button>
       <button type="button" role="menuitem" disabled={!tab.dirty || tab.saving || doc.readOnly} onClick={() => {
         closeMenu(true)
@@ -162,13 +198,13 @@ export function TabBar() {
       }}>保存</button>
       <button type="button" role="menuitem" onClick={() => {
         closeMenu(true)
-        void reveal({ rootId: doc.rootId, folderPath: parentPath(doc.relPath), docId: tab.id, name: documentName(tab) }).catch(error => notify(errorMessage(error)))
+        void reveal({ rootId: doc.rootId, folderPath: parentPath(doc.relPath), docId: tab.id, name: tab.name }).catch(error => notify(errorMessage(error)))
       }}>在文件管理器中显示</button>
     </TabPopup>}
     {menu?.trigger.isConnected && (menu.kind === 'overflow' || menuTab) && <TabPopup anchor={menu} label={menuTab ? '标签页操作' : '所有已打开标签'} close={closeMenu}>
       {menuTab ? (() => {
         const { id, pinned } = menuTab
-        const path = menuTab.document?.doc.relPath ?? idPath(id)
+        const path = menuTab.doc?.relPath ?? idPath(id)
         const actions = store.getState()
         const closeMany = (scope: Parameters<typeof actions.closeTabs>[1]) => {
           actions.closeTabs(id, scope)
@@ -188,21 +224,21 @@ export function TabBar() {
           <div role="separator" />
           {item('在文件树中定位', () => {
             actions.setZenMode(false)
-            actions.focusFolder({ rootId: menuTab.document?.doc.rootId ?? id.split(':')[0], folderPath: parentPath(path), docId: id })
+            actions.focusFolder({ rootId: menuTab.doc?.rootId ?? id.split(':')[0], folderPath: parentPath(path), docId: id })
           })}
           {item('复制相对路径', () => void copyText(path, notify))}
           {item('复制双链', () => void copyText(`[[${path}]]`, notify))}
         </>
       })() : tabs.map(item => <button key={item.id} type="button" role="menuitem" aria-current={item.id === active || undefined}
-        title={item.document?.doc.relPath ?? idPath(item.id)} onClick={() => {
+        title={item.doc?.relPath ?? idPath(item.id)} onClick={() => {
           closeMenu(true)
           focusTab.current = item.id !== active
           void openDoc(item.id)
         }}>
         {item.pinned ? <Pin aria-label="已固定" /> : <FileText />}
-        <span className="truncate">{documentName(item)}</span>
+        <span className="truncate">{item.name}</span>
         {item.dirty && <span className="overflow-dirty" aria-label="未保存" />}
       </button>)}
     </TabPopup>}
   </div>
-}
+})

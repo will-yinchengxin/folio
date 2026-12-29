@@ -1,22 +1,26 @@
 import { AlertCircle, ChevronRight, Lock } from 'lucide-react'
-import { documentName, joinPath, useWorkbench } from '../store/workbenchStore'
-import type { Tab } from '../types/ui'
+import { joinPath, useWorkbench, useWorkbenchStore } from '../store/workbenchStore'
+import { useShallow } from 'zustand/react/shallow'
 import { copyText } from '../utils/clipboard'
 
-export function BreadcrumbBar({ tab }: { tab: Tab | undefined }) {
-  const discardOrphan = useWorkbench(state => state.discardOrphan)
+export function BreadcrumbBar() {
+  const store = useWorkbenchStore()
+  const { id, doc, orphaned, externalChanged, dirty, inline, saving } = useWorkbench(useShallow(state => {
+    const tab = state.tabs.find(item => item.id === state.activeDocId)
+    return { id: tab?.id, doc: tab?.document?.doc, orphaned: tab?.orphaned, externalChanged: tab?.externalChanged,
+      dirty: tab?.dirty, inline: !!tab?.inline, saving: tab?.saving }
+  }))
   const reload = useWorkbench(state => state.reload)
   const setModal = useWorkbench(state => state.setModal)
   const focusFolder = useWorkbench(state => state.focusFolder)
   const notify = useWorkbench(state => state.notify)
   const zenMode = useWorkbench(state => state.zenMode)
-  const root = useWorkbench(state => state.roots.find(item => item.id === tab?.document?.doc.rootId))
-  const doc = tab?.document?.doc
-  if (!doc || !tab) return null
+  const root = useWorkbench(state => state.roots.find(item => item.id === doc?.rootId))
+  if (!doc || !id) return null
   let path = ''
   const segments = [{ name: root?.name ?? doc.rootName, path }, ...doc.relPath.split('/').slice(0, -1)
     .map(name => ({ name, path: path = joinPath(path, name) }))]
-  const name = documentName(tab)
+  const name = doc.name
   return <>
     {(!zenMode || doc.readOnly) && <div className="document-location">
       {!zenMode && <nav className="document-path" aria-label="文档路径">
@@ -33,20 +37,23 @@ export function BreadcrumbBar({ tab }: { tab: Tab | undefined }) {
       </nav>}
       {doc.readOnly && <span className="readonly-label"><Lock /><span>只读挂载</span></span>}
     </div>}
-    {tab.orphaned ? <div className="external-banner" role="alert">
+    {orphaned ? <div className="external-banner" role="alert">
       <AlertCircle /><span>原文件已被移动或删除，未保存正文已保留</span>
-      <button type="button" className="text-button" onClick={() => void copyText(tab.text, notify)}>复制正文</button>
-      <button type="button" className="text-button" disabled={!!tab.inline || tab.saving}
-        onClick={() => setModal({ type: 'save-as', docId: tab.id })}>另存为</button>
-      <button type="button" className="text-button danger-text" disabled={!!tab.inline || tab.saving}
-        onClick={() => discardOrphan(tab.id)}>关闭并丢弃草稿</button>
-    </div> : tab.externalChanged && <div className="external-banner" role="status">
-      <AlertCircle /><span>{tab.dirty ? '磁盘版本已变更，草稿仍保留。' : '磁盘版本已变更。'}</span>
+      <button type="button" className="text-button" onClick={() => void copyText(store.getState().tabs.find(item => item.id === id)?.text ?? '', notify)}>复制正文</button>
+      <button type="button" className="text-button" disabled={!!inline || saving}
+        onClick={() => setModal({ type: 'save-as', docId: id })}>另存为</button>
+      <button type="button" className="text-button danger-text" disabled={!!inline || saving}
+        onClick={event => {
+          event.currentTarget.focus()
+          setModal({ type: 'discard-orphan', docId: id })
+        }}>关闭并丢弃草稿</button>
+    </div> : externalChanged && <div className="external-banner" role="status">
+      <AlertCircle /><span>{dirty ? '磁盘版本已变更，草稿仍保留。' : '磁盘版本已变更。'}</span>
       <button type="button" className="text-button" onClick={() => {
-        if (tab.dirty) setModal({ type: 'disk-version', docId: tab.id })
-        else void reload(tab.id)
-      }}>{tab.dirty ? '对比差异' : '读取磁盘版本'}</button>
-      {tab.dirty && <button type="button" className="text-button" onClick={() => setModal({ type: 'discard', docId: tab.id })}>放弃草稿</button>}
+        if (dirty) setModal({ type: 'disk-version', docId: id })
+        else void reload(id)
+      }}>{dirty ? '对比差异' : '读取磁盘版本'}</button>
+      {dirty && <button type="button" className="text-button" onClick={() => setModal({ type: 'discard', docId: id })}>放弃草稿</button>}
     </div>}
   </>
 }

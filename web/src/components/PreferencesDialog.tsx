@@ -23,7 +23,7 @@ export function PreferencesDialog({ close }: { close: () => void }) {
         <option value="narrow">窄版</option><option value="comfortable">标准版心</option><option value="wide">宽版</option>
       </select></label>
       <label>正文字体<select value={uiPrefs.font} onChange={event => setUiPrefs({ font: event.target.value as FontStyle })}>
-        <option value="sans">系统无衬线</option><option value="serif">人文衬线</option><option value="mono">等宽</option>
+        <option value="auto">跟随主题</option><option value="sans">系统无衬线</option><option value="serif">人文衬线</option><option value="mono">等宽</option>
       </select></label>
       <label className="checkbox-label auto-save-setting">
         <input type="checkbox" checked={uiPrefs.autoSave} onChange={event => setUiPrefs({ autoSave: event.target.checked })} />

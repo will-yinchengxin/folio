@@ -1,8 +1,8 @@
 import { X } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { formatBytes } from '../features/editor/imageUpload'
 import { errorMessage, parentPath, useWorkbench, useWorkbenchStore } from '../store/workbenchStore'
-import type { ModalState } from '../types/ui'
+import type { ModalState, Tab } from '../types/ui'
 import type { PostRoutes } from '../types/api'
 import { isMarkdownName, templateContent, templates, type TemplateId } from '../utils/templates'
 import { Dialog } from './Dialog'
@@ -12,13 +12,15 @@ type ConfirmModal = Exclude<ModalState, { type: 'mount' | 'prefs' | 'palette' | 
 const titles: Record<ConfirmModal['type'], string> = {
   'save-as': '另存为', create: '新建文档', 'create-folder': '新建文件夹', rename: '重命名', move: '移动到',
   delete: '移入回收站', unmount: '移除挂载', restore: '选择恢复位置',
-  'trash-delete': '彻底删除', 'empty-trash': '清空回收站', discard: '放弃草稿', 'save-empty': '保存空文档', 'close-tab': '关闭标签页',
+  'trash-delete': '彻底删除', 'empty-trash': '清空回收站', discard: '放弃草稿', 'discard-orphan': '放弃孤立草稿', 'save-empty': '保存空文档', 'close-tab': '关闭标签页',
   'asset-trash': '移入图片回收站', 'asset-delete': '彻底删除图片', 'empty-asset-trash': '清空图片回收站',
 }
 
-export function ConfirmDialogs({ modal, close }: { modal: ConfirmModal; close: () => void }) {
+export function ConfirmDialogs({ modal, close, onConfirmed }: { modal: ConfirmModal; close: () => void; onConfirmed?: () => void }) {
   const tree = useWorkbench(state => state.tree)
   const store = useWorkbenchStore()
+  const expected = useRef<Tab | undefined>(modal.type === 'discard' || modal.type === 'discard-orphan'
+    ? store.getState().tabs.find(tab => tab.id === modal.docId) : undefined)
   const [value, setValue] = useState(modal.type === 'rename' ? modal.target.name : modal.type === 'create' ? modal.suggestedName ?? '' : '')
   const [template, setTemplate] = useState<TemplateId>('blank')
   const availableRoots = tree.filter(root => root.exists && !root.readOnly)
@@ -45,7 +47,7 @@ export function ConfirmDialogs({ modal, close }: { modal: ConfirmModal; close: (
   const savingAs = modal.type === 'save-as'
   const naming = savingAs || modal.type === 'rename' || modal.type === 'create' || modal.type === 'create-folder'
   const relocating = savingAs || modal.type === 'move' || modal.type === 'restore'
-  const dangerous = ['delete', 'trash-delete', 'empty-trash', 'discard', 'asset-trash', 'asset-delete', 'empty-asset-trash'].includes(modal.type)
+  const dangerous = ['delete', 'trash-delete', 'empty-trash', 'discard', 'discard-orphan', 'asset-trash', 'asset-delete', 'empty-asset-trash'].includes(modal.type)
   const locations = modal.type === 'move' ? folderOptions(tree, modal.target.rootId, modal.target.docId ? '' : modal.target.folderPath) : folderOptions(tree, rootId)
   const destination = manualPath ? folder.trim() : locations.some(entry => entry.value === folder) ? folder : locations[0]?.value ?? ''
   const explanation = (() => {
@@ -56,6 +58,7 @@ export function ConfirmDialogs({ modal, close }: { modal: ConfirmModal; close: (
       case 'trash-delete': return `永久删除「${modal.item.name}」。该操作无法撤销。`
       case 'empty-trash': return '永久删除回收站内的所有项目。该操作无法撤销。'
       case 'discard': return '删除未保存的草稿，并重新读取磁盘版本。'
+      case 'discard-orphan': return '关闭标签页并永久删除当前窗口的未保存草稿。'
       case 'close-tab': return '此文档有未保存的改动。关闭标签页后可从本地草稿继续编辑。'
       case 'save-empty': return '将磁盘中的正文替换为空白。'
       case 'asset-trash': {
@@ -82,7 +85,7 @@ export function ConfirmDialogs({ modal, close }: { modal: ConfirmModal; close: (
         const tab = state.tabs.find(item => item.id === modal.docId)
         if (!tab?.orphaned || !tab.document || tab.inline) throw new Error('正文已变化，请重新选择。')
         const filename = name.includes('.') ? name : name + tab.document.doc.ext
-        await state.create({ rootId, folderPath: destination }, filename, false, tab.text)
+        await state.create({ rootId, folderPath: destination }, filename, false, tab.text, tab)
         break
       }
       case 'create': {
@@ -98,7 +101,14 @@ export function ConfirmDialogs({ modal, close }: { modal: ConfirmModal; close: (
       case 'restore': await state.restoreTrash({ id: modal.item.id, targetRootId: rootId, targetFolder: destination }); break
       case 'trash-delete': await state.purgeTrash(modal.item.id); break
       case 'empty-trash': await state.purgeTrash(); break
-      case 'discard': await state.reload(modal.docId, false); break
+      case 'discard':
+        if (!expected.current) throw new Error('草稿已变化，请重新确认。')
+        await state.reload(modal.docId, false, expected.current)
+        break
+      case 'discard-orphan':
+        if (!expected.current) throw new Error('草稿已变化，请重新确认。')
+        state.discardOrphan(modal.docId, expected.current)
+        break
       case 'close-tab': state.closeTab(modal.docId); break
       case 'save-empty': await state.save(modal.docId, true); break
       case 'asset-trash': await state.trashAssets([modal.item.id], true); break
@@ -107,7 +117,7 @@ export function ConfirmDialogs({ modal, close }: { modal: ConfirmModal; close: (
     }
   }
   const disabled = busy || (naming && !value.trim()) || (relocating && !locations.length) || (!!inspect && !inventory)
-  return <Dialog title={alias ? '重命名挂载显示名' : titles[modal.type]} close={close}>
+  return <Dialog title={alias ? '重命名挂载显示名' : titles[modal.type]} close={close} dismissDisabled={busy}>
     <form onSubmit={async event => {
       event.preventDefault()
       if (disabled) return
@@ -116,7 +126,10 @@ export function ConfirmDialogs({ modal, close }: { modal: ConfirmModal; close: (
       const epoch = store.getState().bootstrapEpoch
       try {
         await run()
-        if (store.getState().bootstrapEpoch === epoch) close()
+        if (store.getState().bootstrapEpoch === epoch) {
+          close()
+          onConfirmed?.()
+        }
       }
       catch (reason) { setError(errorMessage(reason)) }
       finally { setBusy(false) }
@@ -150,7 +163,7 @@ export function ConfirmDialogs({ modal, close }: { modal: ConfirmModal; close: (
         {error && <p className="form-error" role="alert">{error}</p>}
       </div>
       <footer className="dialog-actions">
-        <button type="button" className="button" data-initial-focus={!naming && !relocating ? '' : undefined} onClick={close}>取消</button>
+        <button type="button" className="button" data-initial-focus={!naming && !relocating ? '' : undefined} disabled={busy} onClick={close}>取消</button>
         <button type="submit" className={`button ${dangerous ? 'danger' : 'primary'}`} disabled={disabled}>
           {busy ? '处理中…' : modal.type === 'restore' ? '恢复' : modal.type === 'move' ? '移动' : titles[modal.type]}
         </button>
@@ -159,7 +172,7 @@ export function ConfirmDialogs({ modal, close }: { modal: ConfirmModal; close: (
   </Dialog>
 }
 
-export function Toast() {
+export function Toast({ inert = false }: { inert?: boolean }) {
   const toast = useWorkbench(state => state.toast)
   const clear = useWorkbench(state => state.clearToast)
   useEffect(() => {
@@ -168,7 +181,7 @@ export function Toast() {
     return () => clearTimeout(timer)
   }, [toast, clear])
   if (!toast) return null
-  return <div className="toast popup" role="status">
+  return <div className="toast popup" role="status" inert={inert}>
     <span>{toast.message}</span><button type="button" className="icon-button" aria-label="关闭通知" data-tooltip="关闭通知" onClick={() => clear(toast.id)}><X /></button>
   </div>
 }

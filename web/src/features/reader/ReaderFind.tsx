@@ -1,35 +1,52 @@
 import { ChevronDown, ChevronUp, X } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { registerReaderFind } from '../../utils/shortcuts'
 
-export function ReaderFind({ article, html }: { article: HTMLElement | null; html: string }) {
+export function ReaderFind({ article, html, enhancement }: { article: HTMLElement | null; html: string; enhancement: number }) {
   const input = useRef<HTMLInputElement>(null)
+  const trigger = useRef<HTMLElement | null>(null)
   const [open, setOpen] = useState(false)
   const [query, setQuery] = useState('')
+  const [term, setTerm] = useState('')
+  const searched = useRef('')
+  const scrollQuery = useRef<string | null>(null)
   const [index, setIndex] = useState(0)
+  useEffect(() => {
+    const timer = setTimeout(() => setTerm(query), 100)
+    return () => clearTimeout(timer)
+  }, [query])
   const [hits, setHits] = useState<HTMLElement[]>([])
+  const close = () => {
+    scrollQuery.current = null
+    setOpen(false)
+    if (trigger.current?.isConnected && !trigger.current.closest('[inert]')) trigger.current.focus()
+  }
+  useLayoutEffect(() => open ? registerReaderFind(close) : undefined, [open])
   useEffect(() => {
     function search(e: KeyboardEvent) {
-      if (e.defaultPrevented || document.querySelector('[role=dialog]')) return
+      if (e.defaultPrevented || e.isComposing || document.querySelector('[aria-modal="true"], .drawer-scrim')) return
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'f') {
         e.preventDefault()
+        if (!input.current) trigger.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
         setOpen(true)
+        input.current?.focus()
         input.current?.select()
       }
-      if (e.key === 'Escape') setOpen(false)
     }
     window.addEventListener('keydown', search)
     return () => window.removeEventListener('keydown', search)
   }, [])
-  useEffect(() => {
-    setIndex(0)
+  useLayoutEffect(() => {
+    const newQuery = searched.current !== term
+    if (open && article) searched.current = term
     const marks: HTMLElement[] = []
-    if (open && query && article) {
+    if (open && term && article) {
       const nodes: Text[] = []
       const walker = document.createTreeWalker(article, NodeFilter.SHOW_TEXT)
       for (let n = walker.nextNode(); n; n = walker.nextNode()) {
         if (!n.parentElement?.closest('svg,button,.katex-mathml,.mermaid-block,.reader-controls')) nodes.push(n as Text)
       }
-      const pattern = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'giu')
+      const pattern = new RegExp(term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'giu')
       for (const node of nodes) {
         const matches = [...node.data.matchAll(pattern)]
         if (!matches.length) continue
@@ -47,25 +64,37 @@ export function ReaderFind({ article, html }: { article: HTMLElement | null; htm
       }
     }
     setHits(marks)
+    setIndex(previous => newQuery ? 0 : Math.min(previous, Math.max(0, marks.length - 1)))
+    if (newQuery && scrollQuery.current === term && open && article) {
+      scrollQuery.current = null
+      marks[0]?.scrollIntoView?.({ block: 'center' })
+    }
     return () => {
       const parents = new Set(marks.map(m => m.parentNode))
       marks.forEach(m => m.replaceWith(m.textContent ?? ''))
       parents.forEach(p => p?.normalize())
     }
-  }, [article, html, open, query])
-  useEffect(() => {
+  }, [article, html, enhancement, open, term])
+  useLayoutEffect(() => {
     const current = hits[index]
     current?.classList.add('current-hit')
-    current?.scrollIntoView?.({ block: 'center' })
     return () => current?.classList.remove('current-hit')
   }, [index, hits])
-  const move = (step: number) => setIndex(i => hits.length ? (i + step + hits.length) % hits.length : 0)
+  const move = (step: number) => {
+    if (!hits.length) return
+    const next = (index + step + hits.length) % hits.length
+    setIndex(next)
+    hits[next].scrollIntoView?.({ block: 'center' })
+  }
   return open ? <div className="reader-find toolbar">
-    <input autoFocus ref={input} aria-label="文内查找" value={query} onChange={e => setQuery(e.target.value)}
+    <input autoFocus ref={input} aria-label="文内查找" value={query} onChange={e => {
+      scrollQuery.current = e.target.value
+      setQuery(e.target.value)
+    }}
       onKeyDown={e => { if (e.key === 'Enter') move(e.shiftKey ? -1 : 1) }} />
     <span>{hits.length ? index + 1 : 0} / {hits.length}</span>
     <button className="icon-button" aria-label="上一处" data-tooltip="上一处" data-tooltip-shortcut="⇧↵" onClick={() => move(-1)}><ChevronUp /></button>
     <button className="icon-button" aria-label="下一处" data-tooltip="下一处" data-tooltip-shortcut="↵" onClick={() => move(1)}><ChevronDown /></button>
-    <button className="icon-button" aria-label="关闭查找" data-tooltip="关闭查找" data-tooltip-shortcut="Esc" onClick={() => setOpen(false)}><X /></button>
+    <button className="icon-button" aria-label="关闭查找" data-tooltip="关闭查找" data-tooltip-shortcut="Esc" onClick={close}><X /></button>
   </div> : null
 }

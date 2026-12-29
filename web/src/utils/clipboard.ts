@@ -37,19 +37,26 @@ function copySelection(html: string, plainText: string) {
   }
 }
 
-export async function copyRichText(html: string, plainText: string, notify: (message: string) => void): Promise<boolean> {
+export async function copyRichText(html: string | Promise<string>, plainText: string, notify: (message: string) => void): Promise<boolean> {
   let copied = false
   try {
     if (typeof ClipboardItem !== 'undefined' && navigator.clipboard?.write) {
-      await navigator.clipboard.write([new ClipboardItem({
-        'text/html': new Blob([html], { type: 'text/html' }),
+      const htmlBlob = (markup: string) => new Blob([markup], { type: 'text/html' })
+      const rich = typeof html === 'string' ? htmlBlob(html) : html.then(htmlBlob)
+      // WebKit requires the clipboard call while the click is still active.
+      // The promised HTML can finish after the export chunk and assets load.
+      if (rich instanceof Promise) void rich.catch(() => {})
+      const write = navigator.clipboard.write([new ClipboardItem({
+        'text/html': rich,
         'text/plain': new Blob([plainText], { type: 'text/plain' }),
       })])
+      await Promise.all([write, html])
       copied = true
     }
   } catch { /* WebViews may expose the API but deny the write. */ }
   if (!copied) {
-    try { copied = copySelection(html, plainText) }
+    const markup = await html
+    try { copied = copySelection(markup, plainText) }
     catch { /* Both clipboard mechanisms are unavailable. */ }
   }
   notify(copied ? '已复制为富文本' : '复制富文本失败，请改用导出 HTML 或手动复制')

@@ -107,6 +107,8 @@ export function createClient(runtime: Runtime, request: typeof fetch = globalThi
     updateRoot: (body: PostRoutes['roots/update'][0]) => post('roots/update', body),
     uploadAsset: (docId: string, filename: string, contentBase64: string, originalSize?: number) =>
       post('assets/upload', originalSize !== undefined ? { docId, filename, contentBase64, originalSize } : { docId, filename, contentBase64 }),
+    previewSnapshot: (docId: string, snapshotId: string, signal?: AbortSignal) =>
+      post('doc/preview', { docId, snapshotId, includeUnified: false }, signal),
     diffText: (docId: string, draftText: string, signal?: AbortSignal) => post('doc/diff', { docId, draftText }, signal),
     read: (docId: string, signal?: AbortSignal) => post('doc/read', { docId }, signal) as Promise<DocumentResult>,
     readImage: (docId: string, imagePath: string, signal?: AbortSignal) =>

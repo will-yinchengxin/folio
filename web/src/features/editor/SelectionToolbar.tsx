@@ -1,10 +1,10 @@
 import { useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { Compartment, StateEffect } from '@codemirror/state'
+import { Compartment } from '@codemirror/state'
 import { EditorView } from '@codemirror/view'
 import { applyFormat, inlineFormats } from './markdownFormatting'
 
-const listener = new Compartment()
+export const selectionToolbarListener = new Compartment()
 
 export function SelectionToolbar({ view }: { view: EditorView }) {
   const [point, setPoint] = useState<{ x: number; y: number; below: boolean } | null>(null)
@@ -16,7 +16,7 @@ export function SelectionToolbar({ view }: { view: EditorView }) {
     function position() {
       if (!active) return
       view.requestMeasure({
-        key: listener,
+        key: selectionToolbarListener,
         read() {
           if (!active || view.state.readOnly || (!view.hasFocus && !toolbar.current?.contains(document.activeElement))) return null
           const selection = view.state.selection.main
@@ -39,7 +39,9 @@ export function SelectionToolbar({ view }: { view: EditorView }) {
       })
     }
     recalculate.current = position
-    view.dispatch({ effects: selectionListener(view, position) })
+    view.dispatch({ effects: selectionToolbarListener.reconfigure(EditorView.updateListener.of(update => {
+      if (update.selectionSet || update.docChanged || update.focusChanged || update.geometryChanged || update.viewportChanged) position()
+    })) })
     window.addEventListener('resize', position)
     window.addEventListener('scroll', position, true)
     position()
@@ -57,11 +59,4 @@ export function SelectionToolbar({ view }: { view: EditorView }) {
       aria-label={'选区' + format.label} data-tooltip={format.label} data-tooltip-pos="top" onMouseDown={event => event.preventDefault()}
       onClick={() => applyFormat(view, format)}><format.icon /></button>)}
   </div>, document.body)
-}
-
-function selectionListener(view: EditorView, position: () => void) {
-  const extension = EditorView.updateListener.of(update => {
-    if (update.selectionSet || update.docChanged || update.focusChanged || update.geometryChanged || update.viewportChanged) position()
-  })
-  return listener.get(view.state) ? listener.reconfigure(extension) : StateEffect.appendConfig.of(listener.of(extension))
 }

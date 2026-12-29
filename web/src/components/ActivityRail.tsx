@@ -12,11 +12,10 @@ const views = [
   { id: 'trash', label: '回收站', Icon: Trash2 },
 ] satisfies { id: RailView; label: string; Icon: typeof FolderOpen }[]
 
-export function ActivityRail() {
+export function ActivityRail({ sidebarVisible }: { sidebarVisible: boolean }) {
   const zenMode = useWorkbench(state => state.zenMode)
   const [appearance, setAppearance] = useState<TabPopupAnchor | null>(null)
   const rail = useWorkbench(state => state.rail)
-  const closed = useWorkbench(state => state.prefs.sidebarClosed)
   const theme = useWorkbench(state => state.prefs.theme)
   const setPrefs = useWorkbench(state => state.setPrefs)
   const setRail = useWorkbench(state => state.setRail)
@@ -41,15 +40,15 @@ export function ActivityRail() {
   return (
     <nav className="rail" inert={zenMode} aria-hidden={zenMode || undefined} aria-label="工作台导航">
       <div className="rail-brand" title="Folio"><img src="/logo.png" alt="Folio" width="26" height="26" /></div>
-      <div className="rail-actions">
+      <div className="rail-actions rail-main">
         {views.slice(0, 1).map(({ id, label, Icon }) => (
-          <button key={id} type="button" className="rail-button" data-drawer-trigger="sidebar" data-tooltip={label} data-tooltip-pos="right" aria-label={label} aria-pressed={rail === id && !closed} onClick={() => setRail(id)}><Icon /></button>
+          <button key={id} type="button" className="rail-button" data-drawer-trigger="sidebar" data-tooltip={label} data-tooltip-pos="right" aria-label={label} aria-pressed={rail === id && sidebarVisible} aria-expanded={rail === id && sidebarVisible} aria-controls="folio-sidebar" onClick={() => setRail(id)}><Icon /></button>
         ))}
         <button type="button" className="rail-button" data-tooltip="搜索" data-tooltip-shortcut="⌘K" data-tooltip-pos="right" aria-label="搜索" onClick={() => setModal({ type: 'palette' })}><Search /></button>
         {views.slice(1).map(({ id, label, Icon }) => (
           <button key={id} type="button" className="rail-button" data-drawer-trigger="sidebar"
             data-tooltip={id === 'assets' ? '图片库' : label} data-tooltip-pos="right"
-            aria-label={label} aria-pressed={rail === id && !closed} onClick={() => setRail(id)}>
+            aria-label={label} aria-pressed={rail === id && sidebarVisible} aria-expanded={rail === id && sidebarVisible} aria-controls="folio-sidebar" onClick={() => setRail(id)}>
             <Icon />{id === 'trash' && trashCount > 0 && <span className="rail-indicator" />}
             {id === 'assets' && assetBadge > 0 && <span className="rail-indicator" />}
           </button>

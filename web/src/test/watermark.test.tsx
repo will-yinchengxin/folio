@@ -5,12 +5,13 @@ import { App } from '../App'
 import { createWorkbenchStore, WorkbenchContext } from '../store/workbenchStore'
 import { fakeBackend } from './fixtures'
 
-it('renders both decorative signature images in the workbench through zen mode', () => {
+it('renders both decorative signature images in the status bar for screen and print', () => {
   const store = createWorkbenchStore(fakeBackend().client)
   const { container } = render(<WorkbenchContext.Provider value={store}><App /></WorkbenchContext.Provider>)
   const workbench = container.querySelector('.workbench')!
   const signature = workbench.querySelector('div.signature-watermark')!
 
+  expect(signature.parentElement).toHaveClass('status-bar')
   expect(signature).toHaveAttribute('aria-hidden', 'true')
   expect(signature.querySelectorAll('img')).toHaveLength(2)
   const light = signature.querySelector('img.signature-watermark__img.signature-watermark-light')
@@ -23,6 +24,7 @@ it('renders both decorative signature images in the workbench through zen mode',
     expect(image).toHaveAttribute('width', '924')
     expect(image).toHaveAttribute('height', '288')
     expect(image).toHaveAttribute('decoding', 'async')
+    expect(image).toHaveAttribute('loading', 'eager')
   }
   expect(workbench).not.toHaveAttribute('data-zen')
 
@@ -50,7 +52,8 @@ it('switches to the dark signature in graphite and in auto with a dark system pr
 it('keeps the decoration non-interactive and prints the light signature in the bottom right', () => {
   const css = readFileSync('src/styles/components.css', 'utf8')
   expect(css).toMatch(/\.signature-watermark\s*\{[^}]*pointer-events:\s*none;[^}]*user-select:\s*none;/s)
-  expect(css).toMatch(/\.workbench\[data-zen="true"\] \.signature-watermark\s*\{\s*bottom:\s*16px;/)
+  expect(css).toMatch(/\.workbench\[data-zen="true"\] \.signature-watermark\s*\{\s*display:\s*none;/)
+  expect(css.match(/\.signature-watermark\s*\{([^}]*)/)?.[1]).not.toMatch(/position:\s*(fixed|absolute)/)
   const print = css.match(/@media print\s*\{((?:[^{}]*\{[^{}]*\})*)\s*\}/)?.[1]
   expect(print).toMatch(/\.signature-watermark\s*\{[^}]*display:\s*block\s*!important;[^}]*position:\s*fixed\s*!important;/)
   expect(print).toMatch(/\.signature-watermark\s*\{[^}]*right:\s*8mm\s*!important;[^}]*bottom:\s*6mm\s*!important;/)

@@ -114,6 +114,21 @@ struct RevealTarget {
 }
 
 #[tauri::command]
+fn show_main_window(app: tauri::AppHandle) -> Result<(), String> {
+    let window = app.get_webview_window("main").ok_or("找不到主窗口")?;
+    window.show().map_err(|e| e.to_string())
+}
+
+const FIRST_FRAME_TIMEOUT: Duration = Duration::from_millis(1200);
+
+async fn show_after_timeout(visible: impl FnOnce() -> bool, show: impl FnOnce()) {
+    tokio::time::sleep(FIRST_FRAME_TIMEOUT).await;
+    if !visible() {
+        show();
+    }
+}
+
+#[tauri::command]
 fn get_server_info(server: State<'_, DesktopServer>) -> ServerInfo {
     server.info.clone()
 }
@@ -267,6 +282,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             get_server_info,
+            show_main_window,
             pick_folder,
             pick_save_bundle_file,
             pick_open_bundle_file,
@@ -280,6 +296,18 @@ pub fn run() {
             )?;
             let server = tauri::async_runtime::block_on(DesktopServer::start(data_dir))?;
             app.manage(server);
+            let main = app.get_webview_window("main").ok_or("找不到主窗口")?;
+            tauri::async_runtime::spawn(async move {
+                show_after_timeout(
+                    || main.is_visible().unwrap_or(false),
+                    || {
+                        if let Err(error) = main.show() {
+                            eprintln!("无法显示 Folio 主窗口：{error}");
+                        }
+                    },
+                )
+                .await;
+            });
             Ok(())
         });
     #[cfg(target_os = "macos")]
@@ -312,6 +340,26 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn main_starts_hidden_and_fallback_only_shows_a_missing_first_frame() {
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let main = &config["app"]["windows"][0];
+        assert_eq!(main["label"], "main");
+        assert_eq!(main["visible"], false);
+        let _: fn(tauri::AppHandle) -> Result<(), String> = show_main_window;
+        tauri::async_runtime::block_on(async {
+            let start = std::time::Instant::now();
+            let mut shown = false;
+            tokio::join!(
+                show_after_timeout(|| false, || shown = true),
+                show_after_timeout(|| true, || panic!("already visible")),
+            );
+            assert!(shown);
+            assert!(start.elapsed() >= FIRST_FRAME_TIMEOUT);
+        });
+    }
 
     #[test]
     fn only_debug_defaults_to_an_existing_checkout_workspace() {

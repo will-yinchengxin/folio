@@ -37,7 +37,7 @@ function blobText(blob: Blob) {
 }
 
 class Item {
-  constructor(readonly data: Record<string, Blob>) {}
+  constructor(readonly data: Record<string, Blob | Promise<Blob>>) {}
 }
 
 it('writes the HTML and original plain text together in a single clipboard item', async () => {
@@ -49,10 +49,10 @@ it('writes the HTML and original plain text together in a single clipboard item'
     expect(await copyRichText('<b>稿</b>', '**稿**', notify)).toBe(true)
     expect(write).toHaveBeenCalledOnce()
     const [{ data }] = write.mock.calls[0][0]
-    expect(data['text/html'].type).toBe('text/html')
-    expect(data['text/plain'].type).toBe('text/plain')
-    expect(await blobText(data['text/html'])).toBe('<b>稿</b>')
-    expect(await blobText(data['text/plain'])).toBe('**稿**')
+    expect((await data['text/html']).type).toBe('text/html')
+    expect((await data['text/plain']).type).toBe('text/plain')
+    expect(await blobText(await data['text/html'])).toBe('<b>稿</b>')
+    expect(await blobText(await data['text/plain'])).toBe('**稿**')
     expect(notify).toHaveBeenCalledExactlyOnceWith('已复制为富文本')
   } finally {
     Reflect.deleteProperty(navigator, 'clipboard')
@@ -91,6 +91,29 @@ it.each(['unsupported', 'denied', 'failure'])('restores selection, focus and DOM
   } finally {
     original.remove()
     Reflect.deleteProperty(document, 'execCommand')
+    Reflect.deleteProperty(navigator, 'clipboard')
+    Reflect.deleteProperty(globalThis, 'ClipboardItem')
+  }
+})
+
+it('initiates the clipboard write before lazy rich HTML is ready', async () => {
+  let ready!: (value: string) => void
+  const html = new Promise<string>(resolve => { ready = resolve })
+  const notify = vi.fn()
+  const write = vi.fn(async ([item]: Item[]) => {
+    expect(await blobText(await item.data['text/html'])).toBe('<b>loaded</b>')
+    expect(await blobText(await item.data['text/plain'])).toBe('loaded')
+  })
+  Object.defineProperty(globalThis, 'ClipboardItem', { configurable: true, value: Item })
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { write } })
+  try {
+    const completion = copyRichText(html, 'loaded', notify)
+    expect(write).toHaveBeenCalledOnce()
+    expect(notify).not.toHaveBeenCalled()
+    ready('<b>loaded</b>')
+    await expect(completion).resolves.toBe(true)
+    expect(notify).toHaveBeenCalledExactlyOnceWith('已复制为富文本')
+  } finally {
     Reflect.deleteProperty(navigator, 'clipboard')
     Reflect.deleteProperty(globalThis, 'ClipboardItem')
   }

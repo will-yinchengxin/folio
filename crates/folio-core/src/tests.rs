@@ -206,7 +206,7 @@ fn schema_two_roundtrip_and_existing_history() {
 #[test]
 fn bytes_versions_empty_and_restore() {
     let t = TempDir::new().unwrap();
-    let p = t.path().join("notes/m.md");
+    let p = t.path().canonicalize().unwrap().join("notes/m.md");
     fs::create_dir(p.parent().unwrap()).unwrap();
     let bytes = b"\xef\xbb\xbfone\r\ntwo\r\n";
     fs::write(&p, bytes).unwrap();
@@ -224,7 +224,26 @@ fn bytes_versions_empty_and_restore() {
         json!([])
     );
     fail(&s, save(&initial, "   \n"), 400);
+    let mut events = s.subscribe();
+    fileio::READS.set(Some(vec![]));
     let new = run(&s, save(&initial, "changed\n"));
+    let reads = fileio::READS.take().unwrap();
+    // Only the initial version check and the final compare before replacement.
+    assert_eq!(reads.iter().filter(|path| **path == p).count(), 2);
+    let event = events.try_recv().unwrap();
+    assert_eq!(event.kind, "doc_changed");
+    assert_eq!(event.version.unwrap(), new["doc"]["version"]);
+    assert_eq!(event.mtime_ms.unwrap(), new["doc"]["mtimeMs"]);
+    assert_eq!(
+        run(&s, json!({"Search":{"query":"changed"}}))["results"][0]["docId"],
+        id
+    );
+    assert_eq!(
+        run(&s, json!({"Check":{"docId":id}})),
+        json!({
+            "docId":id,"exists":true,"version":new["doc"]["version"],"mtimeMs":new["doc"]["mtimeMs"]
+        })
+    );
     assert_eq!(fs::read(&p).unwrap(), b"\xef\xbb\xbfchanged\r\n");
     assert_eq!(
         fail(&s, save(&initial, "stale"), 409)["currentVersion"],
@@ -236,10 +255,23 @@ fn bytes_versions_empty_and_restore() {
         fail(&s, restore(json!(initial)), 409)["currentVersion"],
         new["doc"]["version"]
     );
+    fileio::READS.set(Some(vec![]));
     let preview = run(
         &s,
         json!({"Preview":{"docId":id,"snapshotId":"original.bak"}}),
     );
+    let reads = fileio::READS.take().unwrap();
+    assert_eq!(reads.iter().filter(|path| **path == p).count(), 1);
+    assert_eq!(
+        reads
+            .iter()
+            .filter(|path| path.ends_with("original.bak"))
+            .count(),
+        1
+    );
+    assert_eq!(preview["currentVersion"], new["doc"]["version"]);
+    assert_eq!(preview["version"], initial);
+    assert_eq!(preview["readonly"], false);
     assert_eq!(preview["diff"]["added"], 2);
     assert_eq!(preview["diff"]["removed"], 1);
     assert_eq!(preview["diff"]["hunks"][0]["lines"][0]["oldLine"], 1);
@@ -1980,4 +2012,248 @@ fn commonmark_block_boundaries_preserve_paragraph_continuations() {
             "{prefix:?}"
         );
     }
+}
+
+#[test]
+fn search_ranks_before_limiting_and_counts_only_body_occurrences() {
+    let temp = TempDir::new().unwrap();
+    let paths = WorkspacePaths::resolve(Some(temp.path()), None).unwrap();
+    let cfg = WorkspaceConfig::load(&paths).unwrap();
+    let root = &cfg.roots[0];
+    fs::create_dir(paths.notes.join("a-needle")).unwrap();
+    for (name, text) in [
+        ("a-needle/path.md", ""),
+        ("zneedle.md", ""),
+        ("Needle.md", ""),
+        ("needle-list.md", ""),
+        ("a.md", "needle"),
+        ("b.md", "needle"),
+        ("c.md", "NEEDLE needle\nneedle"),
+    ] {
+        fs::write(paths.notes.join(name), text).unwrap();
+    }
+    let mut index = crate::indexer::WorkspaceIndex::default();
+    index.refresh(root, "");
+    let search = |index: &crate::indexer::WorkspaceIndex, query: &str| {
+        index.search(&crate::indexer::Search {
+            query: query.into(),
+            ext: Some("md".into()),
+            ..Default::default()
+        })
+    };
+    let result = search(&index, " needle ");
+    let rows = result["results"].as_array().unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|v| v["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "Needle.md",
+            "needle-list.md",
+            "zneedle.md",
+            "path.md",
+            "c.md",
+            "a.md",
+            "b.md"
+        ]
+    );
+    assert_eq!(result["totalMatches"], 5);
+    assert!(
+        rows[..4]
+            .iter()
+            .all(|v| v["matchCount"] == 0 && v["matches"] == json!([]))
+    );
+    assert_eq!(rows[4]["matchCount"], 3);
+    assert_eq!(rows[4]["matches"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        search(&index, "NEEDLE.md")["results"][0]["name"],
+        "Needle.md"
+    );
+    let browse = search(&index, "  ");
+    assert_eq!(browse["totalMatches"], 0);
+    assert!(
+        browse["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|v| v["matchCount"] == 0)
+    );
+    for i in 0..65 {
+        fs::write(paths.notes.join(format!("0{i}.md")), "needle").unwrap();
+    }
+    index.refresh(root, "");
+    let result = search(&index, "needle");
+    assert_eq!(result["totalDocs"], 72);
+    assert_eq!(result["results"].as_array().unwrap().len(), 60);
+    assert_eq!(result["results"][0]["name"], "Needle.md");
+    assert_eq!(result["truncated"], true);
+}
+
+#[cfg(unix)]
+#[test]
+fn scan_failure_preserves_only_the_failed_subtree_until_recovery() {
+    let temp = TempDir::new().unwrap();
+    let paths = WorkspacePaths::resolve(Some(temp.path()), None).unwrap();
+    let cfg = WorkspaceConfig::load(&paths).unwrap();
+    let root = &cfg.roots[0];
+    let dir = paths.notes.join("blocked");
+    fs::create_dir_all(dir.join("sub")).unwrap();
+    let doc = dir.join("sub/note.md");
+    fs::write(&doc, "#prior").unwrap();
+    fs::create_dir(paths.notes.join("blocked-other")).unwrap();
+    let other = paths.notes.join("blocked-other/remove.md");
+    fs::write(&other, "other").unwrap();
+    let mut index = crate::indexer::WorkspaceIndex::default();
+    index.refresh(root, "");
+    let guard = block_access(&dir);
+    fs::remove_file(other).unwrap();
+    let events = index.refresh(root, "");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.kind == "doc_deleted")
+            .map(|e| e.doc_id.as_deref().unwrap())
+            .collect::<Vec<_>>(),
+        ["default:blocked-other/remove.md"]
+    );
+    assert_eq!(index.tree(&cfg.roots).1[0]["truncated"], true);
+    assert_eq!(
+        index.tags(None)[0]["docIds"],
+        json!(["default:blocked/sub/note.md"])
+    );
+    for rel in ["blocked/sub/note.md", "blocked-other"] {
+        assert!(
+            !index
+                .refresh(root, rel)
+                .iter()
+                .any(|e| e.kind == "doc_deleted")
+        );
+        assert_eq!(index.tree(&cfg.roots).1[0]["truncated"], true);
+    }
+    drop(guard);
+    fs::write(&doc, "#recovered").unwrap();
+    assert!(
+        index
+            .refresh(root, "blocked")
+            .iter()
+            .any(|e| e.kind == "doc_changed")
+    );
+    assert_eq!(index.tags(None)[0]["tag"], "recovered");
+    assert_eq!(index.tree(&cfg.roots).1[0]["truncated"], false);
+    fs::remove_file(&doc).unwrap();
+    assert!(
+        index
+            .refresh(root, "blocked/sub/note.md")
+            .iter()
+            .any(|e| e.kind == "doc_deleted")
+    );
+}
+
+#[test]
+fn depth_limit_is_visible_and_scoped_to_the_affected_subtree() {
+    let temp = TempDir::new().unwrap();
+    let paths = WorkspacePaths::resolve(Some(temp.path()), None).unwrap();
+    let cfg = WorkspaceConfig::load(&paths).unwrap();
+    let root = &cfg.roots[0];
+    let deep = paths.notes.join("x/".repeat(128));
+    fs::create_dir_all(&deep).unwrap();
+    fs::write(deep.join("hidden.md"), "deep").unwrap();
+    let mut index = crate::indexer::WorkspaceIndex::default();
+    index.refresh(root, "");
+    assert_eq!(index.tree(&cfg.roots).1[0]["truncated"], true);
+    let beyond = format!("{}hidden.md", "x/".repeat(128));
+    assert!(index.refresh(root, &beyond).is_empty());
+    index.refresh(root, "unrelated.md");
+    assert_eq!(index.tree(&cfg.roots).1[0]["truncated"], true);
+    fs::remove_dir_all(paths.notes.join("x")).unwrap();
+    index.refresh(root, "x");
+    assert_eq!(index.tree(&cfg.roots).1[0]["truncated"], false);
+}
+
+#[test]
+fn bootstrap_does_not_depend_on_snapshot_or_trash_bodies() {
+    let temp = TempDir::new().unwrap();
+    let s = open(&temp);
+    let id = upload_gif(&s, 1);
+    let backups = temp.path().canonicalize().unwrap().join("backups");
+    fs::create_dir(backups.join("trash")).unwrap();
+    for file in ["kiwear_original.txt", "trash/broken.md"] {
+        let path = backups.join(file);
+        fs::write(&path, [0xff]).unwrap();
+        fileio::READS.set(Some(vec![]));
+        let boot = run(&s, json!({"Bootstrap":{}}));
+        assert!(!fileio::READS.take().unwrap().contains(&path));
+        assert_eq!(boot["assetSummary"]["totalCount"], 1);
+        assert_eq!(boot["assetSummary"]["unreferencedCount"], 0);
+        fail(&s, json!({"AssetsList":{}}), 409);
+        fail(
+            &s,
+            json!({"AssetsCleanup":{"mode":"trash_unreferenced"}}),
+            409,
+        );
+        assert!(s.asset(&id, false).is_ok());
+        fs::remove_file(path).unwrap();
+    }
+    assert_eq!(
+        run(&s, json!({"AssetsList":{}}))["summary"]["unreferencedCount"],
+        1
+    );
+}
+
+#[test]
+fn preview_reads_disk_version_even_on_readonly_mounts_and_check_validates_text() {
+    let temp = TempDir::new().unwrap();
+    let ext = TempDir::new().unwrap();
+    let s = open(&temp);
+    let path = ext.path().join("doc.md");
+    fs::write(&path, "old").unwrap();
+    let root = run(&s, json!({"AddRoot":{"path":ext.path()}}));
+    let rid = root["root"]["id"].as_str().unwrap();
+    let id = format!("{rid}:doc.md");
+    run(
+        &s,
+        json!({"Save":{"docId":id,"version":version(&s,&id),"text":"saved"}}),
+    );
+    run(&s, json!({"UpdateRoot":{"rootId":rid,"readOnly":true}}));
+    fs::write(&path, "external").unwrap();
+    let preview = run(
+        &s,
+        json!({"Preview":{"docId":id,"snapshotId":"original.bak","includeUnified":false}}),
+    );
+    assert_eq!(preview["readonly"], true);
+    assert_eq!(preview["currentVersion"], fileio::digest(b"external"));
+    assert_eq!(preview["diff"]["hunks"][0]["lines"][0]["text"], "external");
+    for bytes in [&[0xff][..], b"bad\0"] {
+        fs::write(&path, bytes).unwrap();
+        fail(&s, json!({"Check":{"docId":id}}), 400);
+    }
+}
+
+#[test]
+fn watcher_catches_a_burst_and_the_next_edit() {
+    let temp = TempDir::new().unwrap();
+    let s = open(&temp);
+    let notes = temp.path().join("notes");
+    for i in 0..550 {
+        fs::write(notes.join(format!("burst-{i}.md")), "stormtoken").unwrap();
+    }
+    let wait_for = |count| {
+        let end = Instant::now() + Duration::from_secs(15);
+        loop {
+            let result = run(&s, json!({"Search":{"query":"stormtoken"}}));
+            if result["totalDocs"] == count {
+                return;
+            }
+            assert!(
+                Instant::now() < end,
+                "expected {count}, saw {}",
+                result["totalDocs"]
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+    };
+    wait_for(550);
+    fs::write(notes.join("burst-549.md"), "later").unwrap();
+    fs::remove_file(notes.join("burst-0.md")).unwrap();
+    wait_for(548);
 }

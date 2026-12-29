@@ -1,6 +1,14 @@
 import type { WorkbenchStore } from '../store/workbenchStore'
 import type { ViewMode } from '../types/ui'
 
+const readerFindClosers = new Set<() => void>()
+
+export function registerReaderFind(close: () => void) {
+  readerFindClosers.add(close)
+  return () => { readerFindClosers.delete(close) }
+}
+
+const openDialog = '[aria-modal="true"]'
 const views: Partial<Record<string, ViewMode>> = { '1': 'read', '2': 'edit', '3': 'split' }
 
 export function installShortcuts(store: WorkbenchStore, target: Window = window) {
@@ -9,7 +17,7 @@ export function installShortcuts(store: WorkbenchStore, target: Window = window)
       (event.key !== '/' && event.code !== 'Slash')) return
     const state = store.getState()
     if (state.modal && state.modal.type !== 'shortcuts') return
-    if (!state.modal && document.querySelector('[aria-modal="true"]')) return
+    if (!state.modal && target.document.querySelector(openDialog)) return
     event.preventDefault()
     event.stopPropagation()
     state.setModal(state.modal ? null : { type: 'shortcuts' })
@@ -20,17 +28,19 @@ export function installShortcuts(store: WorkbenchStore, target: Window = window)
     if (event.isComposing || event.defaultPrevented) return
     if (key === 'escape') {
       // Portaled dialogs handle their own Escape before the window listener.
-      if (document.querySelector('[aria-modal="true"]')) return
+      if (target.document.querySelector(openDialog)) return
+      const closeFind = [...readerFindClosers].at(-1)
       if (state.modal) state.setModal(null)
+      else if (closeFind) closeFind()
+      else if (state.compactPanel && target.document.querySelector('.drawer-scrim')) state.closeCompactPanel()
       else if (state.zenMode) state.setZenMode(false)
-      else if (state.compactPanel) state.closeCompactPanel()
       else return
       event.preventDefault()
       return
     }
     if (!(event.metaKey || event.ctrlKey) || event.altKey) return
     if (event.shiftKey) {
-      if ((key === 'f' || key === 'd') && !state.modal && !document.querySelector('[aria-modal="true"]')) {
+      if ((key === 'f' || key === 'd') && !state.modal && !target.document.querySelector(openDialog)) {
         event.preventDefault()
         if (key === 'f') state.toggleZenMode()
         else if (!event.repeat) void state.openDailyNote()
@@ -39,10 +49,11 @@ export function installShortcuts(store: WorkbenchStore, target: Window = window)
     }
     if (key === 'k') {
       event.preventDefault()
+      if (target.document.querySelector('[data-dismiss-disabled]')) return
       state.setModal(state.modal?.type === 'palette' ? null : { type: 'palette' })
       return
     }
-    if (state.modal) return
+    if (state.modal || target.document.querySelector(openDialog)) return
     const active = state.activeDocId
     const action = views[key]
     if (action) state.setView(action)

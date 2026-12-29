@@ -1,5 +1,4 @@
 import { useSyncExternalStore } from 'react'
-import { clampWidth } from '../store/workbenchStore'
 
 type Panel = 'sidebar' | 'inspector'
 
@@ -11,6 +10,13 @@ function subscribe(listener: () => void) {
 export function useViewportWidth() {
   return useSyncExternalStore(subscribe, () => document.documentElement.clientWidth || window.innerWidth)
 }
+
+export function isCompactWorkspace(width = document.documentElement.clientWidth || window.innerWidth) {
+  return width <= 760
+}
+
+export const clampWidth = (panel: Panel, width: number) =>
+  Math.round(Math.min(Math.max(width, panel === 'sidebar' ? 188 : 214), panel === 'sidebar' ? 480 : 520))
 
 export function panelWidthBounds(panel: Panel, viewport: number) {
   const min = clampWidth(panel, 0)

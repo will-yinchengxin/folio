@@ -16,24 +16,35 @@ import { alpha, rootNode } from './fixtures'
 function read(text: string) {
   const client = createClient(browserRuntime('http://localhost:18761', 'a b&'))
   const result = renderDocument(text, 'markdown', { interactive: true, assetUrl: path => client.assetUrl(alpha, path) })
-  const root = document.createElement('article')
-  root.innerHTML = result.html
-  return { root, ...result }
+  const withRoot = (value: typeof result) => {
+    const root = document.createElement('article')
+    root.innerHTML = value.html
+    return { root, ...value }
+  }
+  return { ...withRoot(result), ready: result.enhanced?.then(withRoot) }
 }
 describe('rich document pipeline', () => {
-  it('retains physical line numbers across YAML, GFM, math, callouts and code', () => {
-    const { root, headings } = read([
+  it('retains physical line numbers across YAML, GFM, math, callouts and code', async () => {
+    const initial = read([
       '---', 'project: Folio', 'tags: [one, two]', '---', '# Title', '',
       '~~old~~ [[Alpha|Open]] $a^2$', '', '|A|B|', '|---|---|', '|1|2|', '',
       '> [!TIP]', '> Try it', '', '- [x] one', '- [ ] two', '', '1. [ ] three', '',
       '$$', 'x=1', '$$', '', '```js', 'const x = 1', '```', '', '```mermaid', 'graph TD; A-->B', '```',
     ].join('\n'))
+    expect(initial.root).toHaveTextContent('a^2')
+    expect(initial.root.querySelector('.katex,.hljs-keyword')).toBeNull()
+    const { root, headings } = await initial.ready!
+    expect(renderDocument('Plain paragraph', 'markdown').enhanced).toBeUndefined()
+    const cached = renderDocument('$a^2$\n\n```js\nconst x = 1\n```', 'markdown')
+    expect(cached.enhanced).toBeUndefined()
+    expect(cached.html).toContain('class="katex"')
+    expect(cached.html).toContain('hljs-keyword')
     expect(headings.map(h => h.line)).toEqual([5])
     expect(root.querySelector('.frontmatter')).toHaveTextContent('project Folio')
     expect(root.textContent).not.toContain('---')
     expect(root.querySelector('del')).toHaveTextContent('old')
     expect(root.querySelector('[data-wikilink=Alpha]')).toHaveTextContent('Open')
-    expect(root.querySelector('table')).toHaveAttribute('data-source-line', '9')
+    expect(root.querySelector('.table-scroll > table')?.parentElement).toHaveAttribute('data-source-line', '9')
     expect(root.querySelector('.callout-tip')).toHaveTextContent('Try it')
     expect(root.querySelectorAll('.katex')).toHaveLength(2)
     expect(root.querySelector('.katex-display')?.parentElement).toHaveAttribute('data-source-line', '21')
@@ -80,12 +91,18 @@ describe('rich document pipeline', () => {
     expect(toggleTask(text, 1)).toContain('* [ ] a')
     expect(toggleTask(text, 3)).toContain('> - [ ] c')
   })
-  it('renders legacy fields and shell continuations and preserves multiline syntax', () => {
+  it('renders legacy fields and shell continuations and preserves multiline syntax', async () => {
     const txt = renderDocument('# Start\n网址：https://folio.test\n账号 demo\n$ git status # note\n#######Next', 'structured-txt', { interactive: true })
     expect(txt.html).toContain('href="https://folio.test"')
     expect(txt.html).toContain('<b>账号</b>')
     expect(txt.html).toContain('<code>git status</code>')
-    const code = renderDocument('{\n "key": 1,\n "key": 2\n}', 'code', { ext: '.json' })
+    const source = '{\n "key": 1,\n "key": 2\n}'
+    const initial = renderDocument(source, 'code', { ext: '.json' })
+    expect(initial.html).toContain('code-row')
+    expect(initial.html).not.toContain('hljs-attr')
+    const code = await initial.enhanced!
+    expect(renderDocument(source, 'code', { ext: '.json' }).enhanced).toBeUndefined()
+    expect(renderDocument(source, 'code', { ext: '.json' }).html).toBe(code.html)
     expect(code.html).toContain('hljs-attr')
     expect(code.html.match(/class="code-row"/g)).toHaveLength(4)
     expect(code.headings.map(h => h.key)).toEqual(['key|1', 'key|2'])

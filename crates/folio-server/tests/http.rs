@@ -4,6 +4,8 @@ use serde_json::{Value, json};
 use std::{fs, time::Duration};
 use tempfile::TempDir;
 
+const IMMUTABLE: &str = "private, max-age=31536000, immutable";
+
 struct Server {
     handle: ServerHandle,
     dir: TempDir,
@@ -56,6 +58,7 @@ impl Server {
 }
 async fn checked(response: Response, status: u16) -> Value {
     let actual = response.status().as_u16();
+    assert_eq!(response.headers()["cache-control"], "no-store");
     if status >= 400 {
         for (name, value) in [
             ("cache-control", "no-store"),
@@ -348,6 +351,16 @@ async fn loopback_auth_origin_and_static() {
     config.host = "127.0.0.1".into();
     fs::create_dir(temp.path().join("web")).unwrap();
     fs::write(temp.path().join("web/index.html"), "<head></head>__TOKEN__").unwrap();
+    let web = temp.path().join("web");
+    fs::create_dir(web.join("assets")).unwrap();
+    for name in [
+        "assets/app-AbC_97-x.js",
+        "assets/app.css",
+        "signature-will-yin.png",
+        "signature-will-yin-dark.png",
+    ] {
+        fs::write(web.join(name), name).unwrap();
+    }
     let h = start_server(config).await.unwrap();
     let html = Client::builder()
         .no_proxy()
@@ -367,8 +380,41 @@ async fn loopback_auth_origin_and_static() {
     let url = format!("http://{}/?code={code}", h.addr);
     let client = Client::builder().no_proxy().build().unwrap();
     for valid in [true, false] {
-        let html = client.get(&url).send().await.unwrap().text().await.unwrap();
+        let response = client.get(&url).send().await.unwrap();
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let html = response.text().await.unwrap();
         assert_eq!(html.contains(&h.token), valid);
+    }
+    for (path, cache) in [
+        ("", "no-store"),
+        ("index.html", "no-store"),
+        ("assets/app-AbC_97-x.js", IMMUTABLE),
+        ("assets/app.css", "no-store"),
+        ("signature-will-yin.png", "no-store"),
+        ("signature-will-yin-dark.png", "no-store"),
+    ] {
+        let response = client
+            .get(format!("http://{}/{path}", h.addr))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200, "{path}");
+        assert_eq!(response.headers()["cache-control"], cache, "{path}");
+        if path.ends_with(".png") {
+            assert_eq!(response.headers()["content-type"], "image/png");
+            assert_eq!(response.text().await.unwrap(), path);
+        }
+    }
+    for (path, status) in [("assets/missing-AbC_97-x.js", 404), ("private.png", 401)] {
+        checked(
+            client
+                .get(format!("http://{}/{path}", h.addr))
+                .send()
+                .await
+                .unwrap(),
+            status,
+        )
+        .await;
     }
     h.shutdown().await.unwrap();
 }
@@ -449,6 +495,19 @@ async fn http_document_lifecycle_search_graph_history() {
         )
         .await;
     assert_eq!(preview["text"], "old\n");
+    assert_eq!(preview["version"], *v);
+    assert_eq!(preview["currentVersion"], *next);
+    assert_eq!(preview["readonly"], false);
+    assert!(preview["diff"]["raw"].as_str().unwrap().contains("-new"));
+    let compact = s
+        .post(
+            "doc/preview",
+            json!({"docId":id,"snapshotId":"original.bak","includeUnified":false}),
+        )
+        .await;
+    assert!(compact["diff"].get("raw").is_none());
+    assert_eq!(compact["diff"]["hunks"], preview["diff"]["hunks"]);
+    assert_eq!(compact["currentVersion"], *next);
     let restored = s
         .post(
             "doc/restore",
@@ -577,17 +636,24 @@ async fn http_folders_roots_images_trash() {
         .send()
         .await
         .unwrap();
+    assert_eq!(raw.headers()["cache-control"], "private, no-store");
     assert_eq!(raw.headers()["content-type"], "image/png");
     assert_eq!(raw.bytes().await.unwrap().as_ref(), b"\x89PNG\r\n\x1a\n");
-    let direct = s
-        .client
-        .get(s.url("assets/raw"))
-        .query(&[("assetId", asset_id), ("token", s.handle.token.as_str())])
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(direct.headers()["content-type"], "image/png");
-    assert_eq!(direct.bytes().await.unwrap().as_ref(), b"\x89PNG\r\n\x1a\n");
+    for url in [
+        s.url("assets/raw"),
+        format!("http://{}/api/asset", s.handle.addr),
+    ] {
+        let direct = s
+            .client
+            .get(url)
+            .query(&[("assetId", asset_id), ("token", s.handle.token.as_str())])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(direct.headers()["cache-control"], "private, no-store");
+        assert_eq!(direct.headers()["content-type"], "image/png");
+        assert_eq!(direct.bytes().await.unwrap().as_ref(), b"\x89PNG\r\n\x1a\n");
+    }
     assert_eq!(
         s.post("folder/inspect", json!({"rootId":rid,"folderPath":"a"}))
             .await,
@@ -648,6 +714,7 @@ async fn http_folders_roots_images_trash() {
             .unwrap();
         if status == 200 {
             assert_eq!(preview.status(), 200);
+            assert_eq!(preview.headers()["cache-control"], "private, no-store");
             assert_eq!(
                 preview.bytes().await.unwrap().as_ref(),
                 b"\x89PNG\r\n\x1a\n"
@@ -688,6 +755,7 @@ async fn sse_external_write_and_delete() {
         .await
         .unwrap();
     assert_eq!(stream.status().as_u16(), 200);
+    assert_eq!(stream.headers()["cache-control"], "no-store");
     assert!(
         stream.headers()["content-type"]
             .to_str()

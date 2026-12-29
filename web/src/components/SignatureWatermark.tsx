@@ -7,6 +7,7 @@ export function SignatureWatermark() {
         alt=""
         width={924}
         height={288}
+        loading="eager"
         decoding="async"
         draggable={false}
       />
@@ -16,6 +17,7 @@ export function SignatureWatermark() {
         alt=""
         width={924}
         height={288}
+        loading="eager"
         decoding="async"
         draggable={false}
       />

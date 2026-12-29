@@ -15,7 +15,7 @@ interface Drag {
 }
 interface Insertion { row: number; below: boolean; to: number }
 
-export function OutlinePanel({ tab, sections, current }: { tab: Tab; sections: Section[]; current: boolean }) {
+export function OutlinePanel({ tab, sections, current }: { tab: Pick<Tab, 'id' | 'document' | 'text' | 'saving' | 'externalChanged' | 'inline' | 'pendingOrder'>; sections: Section[]; current: boolean }) {
   const store = useWorkbenchStore()
   const line = useWorkbench(state => state.visibleLine)
   const changing = useWorkbench(state => state.changingTree)

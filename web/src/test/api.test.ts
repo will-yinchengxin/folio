@@ -77,7 +77,7 @@ describe('Rust transport', () => {
     await expect(resolveRuntime(host)).resolves.toEqual({
       mode: 'tauri', baseUrl: 'http://127.0.0.1:19000', token: 'desktop',
       pickSaveBundleFile: expect.any(Function), pickOpenBundleFile: expect.any(Function),
-      native: { pickFolder: expect.any(Function), revealInFinder: expect.any(Function) },
+      native: { showMainWindow: expect.any(Function), pickFolder: expect.any(Function), revealInFinder: expect.any(Function) },
     })
     expect(invoke).toHaveBeenCalledWith('get_server_info')
   })

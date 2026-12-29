@@ -331,7 +331,7 @@ it('copies a tab path and wiki link, and focuses its file tree row without chang
     tabAction(/Alpha/, '复制双链')
     expect(writeText.mock.calls).toEqual([['folder/Alpha.md'], ['[[folder/Alpha.md]]']])
     tabAction(/Alpha/, '在文件树中定位')
-    const row = document.querySelector('[data-file-key="default:folder/Alpha.md"] button')
+    const row = screen.getByRole('treeitem', { name: 'Alpha.md' })
     await waitFor(() => expect(row).toHaveFocus())
     expect(store.getState().activeDocId).toBe(beta)
   } finally { Reflect.deleteProperty(navigator, 'clipboard') }
@@ -390,7 +390,7 @@ it('highlights literal terms, shows counts and sections, and jumps to an expande
   expect([...hit.querySelectorAll('mark')].map(mark => mark.textContent)).toEqual(['[a](b)', '[a](b)', 'TEST'])
   expect(hit).toHaveTextContent('<img src=x>')
   expect(hit.querySelector('img')).toBeNull()
-  fireEvent.click(screen.getByRole('button', { name: /展开其他命中/ }))
+  fireEvent.click(hit.querySelector('[data-tooltip=展开其他命中]')!)
   expect(screen.getByRole('option', { name: /第二节/ })).toHaveTextContent('L8')
   fireEvent.keyDown(search, { key: 'ArrowDown' })
   fireEvent.keyDown(search, { key: 'Enter' })

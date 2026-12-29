@@ -11,6 +11,9 @@
   --accent: #526E9B;
   --border-subtle: #E4E6EA;
   --bg-selected: #E7EBEF;
+  --text-selected: #37547E;
+  --border-interactive: #868D97;
+  --border-strong: #929CA9;
   --bg-hover: #ECEEF1;
   --accent-hover: #486389;
   --button-tint-hover: #E8EEF0;
@@ -36,6 +39,9 @@
   --accent: #65785E;
   --border-subtle: #E3E0D7;
   --bg-selected: #E5E2D9;
+  --text-selected: #4C5E45;
+  --border-interactive: #858276;
+  --border-strong: #989387;
   --bg-hover: #E8E5DC;
   --accent-hover: #586D52;
   --button-tint-hover: #E9E9DF;
@@ -55,6 +61,9 @@
   --accent: #716799;
   --border-subtle: #E6E6EB;
   --bg-selected: #EAE8F2;
+  --text-selected: #554775;
+  --border-interactive: #878391;
+  --border-strong: #9994A6;
   --bg-hover: #ECECF0;
   --accent-hover: #665B8E;
   --button-tint-hover: #EBE9F0;
@@ -74,6 +83,9 @@
   --accent: #91AFD8;
   --border-subtle: #303238;
   --bg-selected: #2E323A;
+  --text-selected: #BAD0ED;
+  --border-interactive: #737B89;
+  --border-strong: #5D6471;
   --bg-hover: #2B2E34;
   --accent-hover: #A0BCE1;
   --button-tint-hover: #30343B;
@@ -88,9 +100,9 @@
 }
 
 :root {
- --canvas: var(--bg-app); --rail: var(--bg-rail); --panel: var(--bg-sidebar); --surface: var(--bg-app);
+ --canvas: var(--bg-app); --rail: var(--bg-rail); --panel: var(--bg-sidebar); --bg-surface: var(--bg-app); --surface: var(--bg-surface);
  --ink: var(--text-primary); --secondary: var(--text-secondary); --muted: var(--text-muted);
- --border: var(--border-subtle); --border-strong: var(--text-muted); --selected: var(--bg-selected); --hover: var(--bg-hover);
+ --border: var(--border-subtle); --selected: var(--bg-selected); --hover: var(--bg-hover);
  --ink-on-button: var(--bg-app); --positive: light-dark(#426751, #A7C8AE);
  --danger: light-dark(#903E42, #EEA2A5); --shadow: 0 8px 28px rgba(0,0,0,.16); --scrim: rgba(0,0,0,.3);
 }
@@ -106,7 +118,7 @@
     --secondary: #4B5563;
     --accent: #2563EB;
   }
-  html body, body #root, body .workbench, body .work-area, body .stage-canvas, body .canvas-reader {
+  html body, body #root, body .workbench, body .work-area, body .stage, body .stage-canvas, body .canvas-reader {
     display: block;
     width: auto;
     height: auto;
@@ -117,9 +129,10 @@
     background: #FFFFFF;
     border: 0;
   }
-  body :is(.rail, .sidebar, .inspector, .status-bar, .tab-bar, .breadcrumb-bar, .external-banner,
-    .dialog-backdrop, .toast, .canvas-editor, .stage-empty, .window-overlay) { display: none; }
+  body :is(.rail, .sidebar, .inspector, .tab-bar, .breadcrumb-bar, .external-banner,
+    .dialog-backdrop, .drawer-scrim, .toast, .canvas-editor, .stage-empty, .window-overlay) { display: none; }
   body .print-only { display: block; }
+  body .workbench > .print-only ~ .work-area { display: none; }
   body .document-body { width: auto; max-width: none; margin: 0; padding: 0; color: #111318; }
   .document-body :is(h1, h2, h3, h4, h5, h6) { break-after: avoid; }
   .document-body :is(blockquote, table, img, pre) { break-inside: avoid; }

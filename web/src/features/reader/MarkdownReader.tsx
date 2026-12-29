@@ -1,4 +1,4 @@
-import { memo, useLayoutEffect, useMemo, useState, type KeyboardEvent, type MouseEvent } from 'react'
+import { memo, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { useWorkbenchStore } from '../../store/workbenchStore'
 import type { ContentTarget } from '../../types/ui'
@@ -15,11 +15,33 @@ export const MarkdownReader = memo(function MarkdownReader({ content, text, docI
   content: RenderedDocument; text: string; docId: string; jump: ContentTarget | null; onReader(el: HTMLDivElement | null): void
 }) {
   const { html } = content
+  const jumpSequence = useRef<number>(undefined)
   const store = useWorkbenchStore()
+  const [enhancement, setEnhancement] = useState(0)
   const [article, setArticle] = useState<HTMLElement | null>(null)
   const [charts, setCharts] = useState<{ node: HTMLElement; code: string }[]>([])
   const [lightbox, setLightbox] = useState<{ images: LightboxImage[]; initialIndex: number } | null>(null)
   const markup = useMemo(() => ({ __html: html }), [html])
+  useLayoutEffect(() => {
+    if (!article || !content.enhanced) return
+    let active = true
+    void content.enhanced.then(result => {
+      if (!active || !article.isConnected || result === content) return
+      const rendered = document.createElement('template')
+      rendered.innerHTML = result.html
+      // Keep code controls, reader actions, focus and scrolling in the existing DOM.
+      const targets = new Map(Array.from(article.querySelectorAll<HTMLElement>('[data-reader-id]'),
+        node => [node.dataset.readerId, node]))
+      for (const node of rendered.content.querySelectorAll<HTMLElement>('[data-reader-id]')) {
+        const target = targets.get(node.dataset.readerId)
+        if (!target || target.tagName !== node.tagName) continue
+        target.className = node.className
+        if (target.innerHTML !== node.innerHTML) target.replaceChildren(...node.childNodes)
+      }
+      setEnhancement(version => version + 1)
+    })
+    return () => { active = false }
+  }, [article, content])
   useLayoutEffect(() => {
     const targets = article?.querySelectorAll<HTMLElement>('.mermaid-block') ?? []
     setCharts(Array.from(targets, node => {
@@ -29,8 +51,51 @@ export const MarkdownReader = memo(function MarkdownReader({ content, text, docI
     }))
   }, [article, html])
   useLayoutEffect(() => {
+    if (!article) return
+    const frames = Array.from(article.querySelectorAll<HTMLElement>('.table-scroll, .katex-display'))
+    const update = () => {
+      for (const frame of frames) {
+        const overflow = frame.scrollWidth > frame.clientWidth
+        frame.toggleAttribute('data-overflow', overflow)
+        if (overflow) {
+          frame.tabIndex = 0
+          frame.setAttribute('role', 'region')
+          frame.setAttribute('aria-label', frame.classList.contains('table-scroll') ? '表格，可横向滚动' : '公式，可横向滚动')
+        } else {
+          frame.removeAttribute('tabindex')
+          frame.removeAttribute('role')
+          frame.removeAttribute('aria-label')
+        }
+      }
+    }
+    update()
+    if (!frames.length || typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(update)
+    frames.forEach(frame => {
+      observer.observe(frame)
+      if (frame.firstElementChild) observer.observe(frame.firstElementChild)
+    })
+    return () => observer.disconnect()
+  }, [article, html, enhancement])
+  useLayoutEffect(() => {
     const reader = article?.parentElement
-    if (jump && reader) reader.scrollTop = interpolate(previewAnchors(reader), jump.line, 'line')
+    if (!reader) return
+    const reading = store.documentMemory.reading
+    const saved = reading.get(docId)
+    jumpSequence.current = saved?.jumpSequence
+    reader.scrollTop = saved?.top ?? 0
+    const epoch = store.getState().bootstrapEpoch
+    return () => {
+      if (store.getState().bootstrapEpoch === epoch && store.getState().tabs.some(tab => tab.id === docId)) {
+        reading.set(docId, { top: reader.scrollTop, jumpSequence: jumpSequence.current })
+      }
+    }
+  }, [article, docId, store])
+  useLayoutEffect(() => {
+    const reader = article?.parentElement
+    if (!reader || !jump || jumpSequence.current === jump.sequence) return
+    jumpSequence.current = jump.sequence
+    reader.scrollTop = interpolate(previewAnchors(reader), jump.line, 'line')
   }, [article, jump])
   function openImage(trigger: HTMLImageElement) {
     const candidates = Array.from(article?.querySelectorAll<HTMLImageElement>('img[src]') ?? [])
@@ -111,7 +176,7 @@ export const MarkdownReader = memo(function MarkdownReader({ content, text, docI
     void state.commitText(docId, text, next, '已保存任务')
   }
   return <div className="reader-pane">
-    <ReaderFind article={article} html={html} />
+    <ReaderFind article={article} html={html} enhancement={enhancement} />
     <div className="canvas-reader" ref={onReader}>
       <article className="document-body" ref={setArticle} onClick={click} onKeyDown={keyDown} dangerouslySetInnerHTML={markup} />
       {article && <ReaderActions article={article} content={content} docId={docId} text={text} />}

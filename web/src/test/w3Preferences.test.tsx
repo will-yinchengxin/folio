@@ -52,9 +52,9 @@ it('persists font and displays, opens, and explicitly discards local drafts', as
     return within(screen.getByRole('dialog', { name: '偏好设置' }))
   }
   let settings = prefs()
-  expect(container.querySelector('.workbench')).toHaveAttribute('data-font', 'sans')
+  expect(container.querySelector('.workbench')).toHaveAttribute('data-font', 'auto')
   expect(settings.getByRole('checkbox', { name: /自动保存/ })).not.toBeChecked()
-  for (const font of ['serif', 'mono']) {
+  for (const font of ['sans', 'serif', 'mono']) {
     fireEvent.change(settings.getByLabelText('正文字体'), { target: { value: font } })
     expect(container.querySelector('.workbench')).toHaveAttribute('data-font', font)
   }

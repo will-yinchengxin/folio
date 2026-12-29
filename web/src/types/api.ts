@@ -214,7 +214,7 @@ export interface Backlink extends LinkCandidate { lineNumber: number; line: stri
 export interface DocumentResult { doc: DocumentDto; docPrefs: Fields; metadata: Metadata; backlinks: Backlink[] }
 export interface Snapshot { snapshotId: string; name: string; original: boolean; size: number; mtimeMs: number }
 export interface DiffLine { type: 'context' | 'del' | 'add'; oldLine: number | null; newLine: number | null; text: string }
-export interface Diff { raw: string; hasChanges: boolean; added: number; removed: number; hunks: { header: string; lines: DiffLine[] }[] }
+export interface Diff { raw?: string; hasChanges: boolean; added: number; removed: number; hunks: { header: string; lines: DiffLine[] }[] }
 export interface TrashItem {
   id: string
   kind: 'file' | 'folder'
@@ -246,6 +246,7 @@ export interface TrashRestore { id: string; targetRootId?: string | null; target
 export interface Health { ok: true; version: string }
 export type WorkspaceEvent =
   | { type: 'heartbeat' }
+  | { type: 'resync'; reason: 'lagged'; skipped: number }
   | { type: 'tree_changed'; rootId?: string }
   | { type: 'doc_changed'; rootId: string; docId: string; version: string; mtimeMs: number }
   | { type: 'doc_deleted'; rootId: string; docId: string }
@@ -401,15 +402,16 @@ export interface PostRoutes {
   'folder/move': [FolderLocation & { targetFolder: string }, FolderRelocation]
   'folder/delete': [FolderLocation, WithTree & { deletedFolderPath: string; deletedDocIds: string[]; trashItem: TrashItem; removedCount: RemovedCount }]
   'doc/history': [DocId, DocId & { snapshots: Snapshot[] }]
-  'doc/preview': [DocId & { snapshotId: string }, { snapshotId: string; version: string; text: string; diff: Diff }]
+  'doc/preview': [DocId & { snapshotId: string; includeUnified?: boolean },
+    { snapshotId: string; version: string; currentVersion: string; readonly: boolean; text: string; diff: Diff }]
   'doc/diff': [DocId & { draftText: string }, DocId & { version: string; diff: Diff }]
   'doc/restore': [DocId & { version: string; snapshotId: string; confirmEmpty?: boolean }, DocumentResult]
   'doc/backlinks': [DocId, DocId & { backlinks: Backlink[] }]
   'doc/resolve-link': [{ target: string; fromDocId?: string | null }, { resolvedDocId: string | null; candidates: LinkCandidate[] }]
   'trash/list': [Empty, { items: TrashItem[] }]
   'trash/restore': [TrashRestore, WithTree & { restoredPath: string; restoredDocId: string | null; trashCount: number }]
-  'trash/delete': [{ id: string }, { deletedId: string; trashCount: number; recycledAssets?: number }]
-  'trash/empty': [Empty, { removedCount: number; trashCount: number; recycledAssets?: number }]
+  'trash/delete': [{ id: string }, { deletedId: string; trashCount: number; recycledAssets?: number; recycleWarning?: string }]
+  'trash/empty': [Empty, { removedCount: number; trashCount: number; recycledAssets?: number; recycleWarning?: string }]
   'dialog/pick-folder': [Empty, { path: string | null }]
   'system/reveal': [{ docId?: string | null; rootId?: string | null; folderPath?: string | null }, { ok: true }]
 }

@@ -154,6 +154,7 @@ pub enum Command {
     Preview {
         doc_id: String,
         snapshot_id: String,
+        include_unified: Option<bool>,
     },
     Diff {
         doc_id: String,
@@ -197,9 +198,16 @@ impl Shared {
             .map(|r| r.path.clone())
             .collect()
     }
+    pub fn initialize_index(&self) {
+        // The watcher is subscribed, but open() has not returned to any event consumers yet.
+        let State { cfg, index } = &mut *self.state.write();
+        for root in &cfg.roots {
+            index.scan(root, "", None);
+        }
+    }
     pub fn changed(&self, paths: BTreeSet<PathBuf>) {
-        let mut state = self.state.write();
-        for r in state.cfg.roots.clone() {
+        let State { cfg, index } = &mut *self.state.write();
+        for r in &cfg.roots {
             let mut seen = Vec::<PathBuf>::new();
             for path in &paths {
                 let Ok(rel) = path.strip_prefix(&r.path) else {
@@ -218,7 +226,7 @@ impl Shared {
                     continue;
                 }
                 seen.push(rel.to_owned());
-                for e in state.index.refresh(&r, name) {
+                for e in index.refresh(r, name) {
                     let _ = self.events.send(e);
                 }
             }
@@ -302,7 +310,10 @@ impl FolioService {
     fn document(&self, s: &State, id: &str, doc: Value) -> Result<Value> {
         let meta = metadata::document_metadata(doc["text"].as_str().unwrap());
         let prefs = s.cfg.doc_prefs.get(id).cloned().unwrap_or_default();
-        Ok(json!({"doc":doc,"docPrefs":prefs,"metadata":meta,"backlinks":s.index.backlinks(id)}))
+        let mut result =
+            json!({"docPrefs":prefs,"metadata":meta,"backlinks":s.index.backlinks(id)});
+        result["doc"] = doc;
+        Ok(result)
     }
     pub fn execute(&self, cmd: Command) -> Result<Value> {
         use Command::*;
@@ -346,8 +357,8 @@ impl FolioService {
                     &cfg.roots,
                     cfg.preferences.get("lastDocId").and_then(Value::as_str),
                 );
-                let trash_count = match self.trash.list() {
-                    Ok(items) => items.len(),
+                let trash_count = match self.trash.count() {
+                    Ok(count) => count,
                     Err(e) => {
                         eprintln!("无法统计回收站条目：{e}");
                         0
@@ -359,9 +370,14 @@ impl FolioService {
                     "trashCount": trash_count
                 });
                 // The optional badge must not prevent opening an otherwise usable workspace.
+                // Leave reference counts unclassified until AssetsList reads history and trash.
                 result["assetSummary"] = self
-                    .asset_references(&s)
-                    .and_then(|refs| self.assets.summary(&refs))
+                    .assets
+                    .summary(None)
+                    .map(|mut summary| {
+                        summary["offlineRoots"] = json!(idx.has_offline_roots(&cfg.roots));
+                        summary
+                    })
                     .unwrap_or_else(|e| {
                         eprintln!("无法统计图片摘要：{e}");
                         assets::empty_summary()
@@ -385,10 +401,8 @@ impl FolioService {
                 }
             }
             Read { doc_id, .. } => self.document(&s, &doc_id, storage::read(cfg, &doc_id)?),
-            Check { doc_id } => match storage::read(cfg, &doc_id) {
-                Ok(doc) => Ok(
-                    json!({"docId":doc_id,"version":doc["version"],"mtimeMs":doc["mtimeMs"],"exists":true}),
-                ),
+            Check { doc_id } => match storage::check(cfg, &doc_id) {
+                Ok(check) => Ok(check),
                 Err(e) if e.status() == 404 => {
                     Ok(json!({"docId":doc_id,"version":null,"mtimeMs":null,"exists":false}))
                 }
@@ -401,29 +415,35 @@ impl FolioService {
             Preview {
                 doc_id,
                 snapshot_id,
+                include_unified,
             } => {
-                let doc = storage::read(cfg, &doc_id)?;
+                let current = storage::current(cfg, &doc_id)?;
                 let raw = self.history.read(&doc_id, &snapshot_id)?;
                 let text = fileio::decode(&raw)?;
-                let diff = history::diff(
-                    doc["text"].as_str().unwrap(),
+                let diff = history::preview_diff(
+                    &current.text,
                     &text,
-                    storage::parts(&doc_id)?.1,
+                    current.rel,
                     &snapshot_id,
+                    include_unified.unwrap_or(true),
                 );
-                Ok(
-                    json!({"snapshotId":snapshot_id,"version":fileio::digest(&raw),"text":text,"diff":diff}),
-                )
+                let mut result = json!({"snapshotId":snapshot_id,"version":fileio::digest(&raw),
+                    "currentVersion":current.version,"readonly":current.root.read_only});
+                result["text"] = Value::String(text);
+                result["diff"] = diff;
+                Ok(result)
             }
             Diff { doc_id, draft_text } => {
-                let doc = storage::read(cfg, &doc_id)?;
+                let current = storage::current(cfg, &doc_id)?;
                 let diff = history::diff(
-                    doc["text"].as_str().unwrap(),
+                    &current.text,
                     &fileio::normalize(&draft_text)?,
-                    storage::parts(&doc_id)?.1,
+                    current.rel,
                     "草稿",
                 );
-                Ok(json!({"docId":doc_id,"version":doc["version"],"diff":diff}))
+                let mut result = json!({"docId":doc_id,"version":current.version});
+                result["diff"] = diff;
+                Ok(result)
             }
             Inspect {
                 root_id,
@@ -557,26 +577,26 @@ impl FolioService {
             AssetsTrash { ids, force } => {
                 let refs = self.cleanup_references(s)?;
                 let (count, bytes) = self.assets.trash(&ids, &refs, force)?;
-                let summary = self.assets.summary(&refs)?;
+                let summary = self.assets.summary(Some(&refs))?;
                 Ok(json!({"affectedCount":count,"affectedBytes":bytes,"summary":summary}))
             }
             AssetsRestore { ids } => {
                 let refs = self.asset_references(s)?;
                 let count = self.assets.restore(&ids)?;
-                let summary = self.assets.summary(&refs)?;
+                let summary = self.assets.summary(Some(&refs))?;
                 Ok(json!({"affectedCount":count,"summary":summary}))
             }
             AssetsDelete { ids } => {
                 let refs = self.cleanup_references(s)?;
                 let (count, freed) = self.assets.delete(&ids, &refs)?;
-                let summary = self.assets.summary(&refs)?;
+                let summary = self.assets.summary(Some(&refs))?;
                 Ok(json!({"affectedCount":count,"freedBytes":freed,"summary":summary}))
             }
             AssetsCleanup { mode, exclude_ids } => {
                 let refs = self.cleanup_references(s)?;
                 let exclude = exclude_ids.into_iter().collect();
                 let (count, bytes) = self.assets.cleanup(&mode, &exclude, &refs)?;
-                let summary = self.assets.summary(&refs)?;
+                let summary = self.assets.summary(Some(&refs))?;
                 Ok(json!({"affectedCount":count,"freedBytes":bytes,"summary":summary}))
             }
             Save {
@@ -752,10 +772,25 @@ impl FolioService {
         revision: Revision<'_>,
         confirm: bool,
     ) -> Result<Value> {
-        let receipt = storage::save(&s.cfg, &self.history, id, version, revision, confirm)?;
-        let (root, rel) = storage::parts(id)?;
-        self.refresh(s, root, rel);
-        self.document(s, id, receipt)
+        let receipt =
+            storage::save_document(&s.cfg, &self.history, id, version, revision, confirm)?;
+        // Index the published bytes, even if an external writer immediately replaces the file.
+        let mut events = Vec::new();
+        let added = s.index.index_document(
+            receipt.root,
+            receipt.rel,
+            id.to_owned(),
+            receipt.version.clone(),
+            || (receipt.text.clone(), receipt.mtime),
+            Some(&mut events),
+        );
+        if added {
+            events.push(WorkspaceEvent::tree(Some(&receipt.root.id)));
+        }
+        for event in events {
+            let _ = self.shared.events.send(event);
+        }
+        self.document(s, id, receipt.into_json())
     }
     fn relocate(
         &self,

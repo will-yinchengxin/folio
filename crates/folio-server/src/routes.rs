@@ -24,6 +24,10 @@ use std::{
     path::{Path, PathBuf},
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{broadcast, watch};
+
+const ASSET_CACHE: &str = "private, no-store";
+const IMMUTABLE: &str = "private, max-age=31536000, immutable";
 
 pub(super) fn router(s: AppState) -> Router {
     if let Err(e) = staging_dir().and_then(|dir| clean_staging(&dir)) {
@@ -260,51 +264,69 @@ async fn raw(State(s): State<AppState>, uri: Uri) -> ApiResult<Response> {
     if let Some(asset_id) = q.asset_id {
         let trashed = q.trashed;
         let (mime, bytes) = blocking(move || s.service.asset(&asset_id, trashed)).await?;
-        let cache = if trashed {
-            "private, no-store"
-        } else {
-            "private, max-age=31536000, immutable"
-        };
-        return Ok(([(CONTENT_TYPE, mime), (CACHE_CONTROL, cache)], bytes).into_response());
+        return Ok(([(CONTENT_TYPE, mime), (CACHE_CONTROL, ASSET_CACHE)], bytes).into_response());
     }
     let (Some(doc_id), Some(path)) = (q.doc_id, q.path) else {
         return Err(Error::invalid("缺少 docId 或 path").into());
     };
-    let immutable = path.starts_with("folio-asset://");
+    let centralized = path.starts_with("folio-asset://");
     let (mime, bytes) = blocking(move || s.service.image(&doc_id, &path)).await?;
-    if immutable {
-        Ok((
-            [
-                (CONTENT_TYPE, mime),
-                (CACHE_CONTROL, "private, max-age=31536000, immutable"),
-            ],
-            bytes,
-        )
-            .into_response())
+    if centralized {
+        Ok(([(CONTENT_TYPE, mime), (CACHE_CONTROL, ASSET_CACHE)], bytes).into_response())
     } else {
         Ok(([(CONTENT_TYPE, mime)], bytes).into_response())
     }
 }
 
-async fn events(State(mut s): State<AppState>) -> impl IntoResponse {
-    let mut rx = s.service.subscribe();
+async fn events(State(s): State<AppState>) -> Response {
+    workspace_events(s.service.subscribe(), s.stop)
+}
+
+fn workspace_events(
+    mut rx: broadcast::Receiver<WorkspaceEvent>,
+    mut stop: watch::Receiver<bool>,
+) -> Response {
     let stream = async_stream::stream! {
-        let mut heartbeat=tokio::time::interval(Duration::from_secs(15));
-        loop{
-            if *s.stop.borrow(){break}
-            let event=tokio::select!{
-                _=s.stop.changed()=>break,
-                _=heartbeat.tick()=>WorkspaceEvent::heartbeat(),
-                e=rx.recv()=>match e{
-                    Ok(e)=>e,
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_))=>WorkspaceEvent::tree(None),
-                    Err(_)=>break,
-                }
+        let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
+        while !*stop.borrow() {
+            let event = tokio::select! {
+                _ = stop.changed() => break,
+                _ = heartbeat.tick() => Ok(WorkspaceEvent::heartbeat()),
+                event = rx.recv() => event,
             };
-            yield Ok::<Event,Infallible>(Event::default().event("workspace").data(json!(event).to_string()));
+            let message = match event {
+                Ok(event) => event,
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    let data = json!({"type":"resync","reason":"lagged","skipped":skipped});
+                    yield Ok::<Event, Infallible>(Event::default().event("workspace").data(data.to_string()));
+                    // Older clients ignore unknown types but can still refresh the tree.
+                    WorkspaceEvent::tree(None)
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            };
+            yield Ok(Event::default().event("workspace").data(json!(message).to_string()));
         }
     };
-    Sse::new(stream)
+    ([(CACHE_CONTROL, "no-store")], Sse::new(stream)).into_response()
+}
+
+// Vite uses an eight-character URL-safe hash before the extension.
+fn hashed_asset(rel: &str) -> bool {
+    let Some((stem, ext)) = rel
+        .strip_prefix("assets/")
+        .and_then(|path| path.rsplit('/').next())
+        .and_then(|name| name.rsplit_once('.'))
+    else {
+        return false;
+    };
+    let name = stem.as_bytes();
+    !ext.is_empty()
+        && !ext.eq_ignore_ascii_case("html")
+        && name.len() > 9
+        && name[name.len() - 9] == b'-'
+        && name[name.len() - 8..]
+            .iter()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
 }
 
 async fn static_file(State(s): State<AppState>, method: Method, uri: Uri) -> ApiResult<Response> {
@@ -362,7 +384,14 @@ async fn static_file(State(s): State<AppState>, method: Method, uri: Uri) -> Api
             }
             .into_bytes();
         }
-        Ok(([(CONTENT_TYPE, mime.to_string())], raw).into_response())
+        let mut response = ([(CONTENT_TYPE, mime.to_string())], raw).into_response();
+        if hashed_asset(&rel) {
+            response.headers_mut().insert(
+                CACHE_CONTROL,
+                axum::http::HeaderValue::from_static(IMMUTABLE),
+            );
+        }
+        Ok(response)
     })
     .await;
     match result {
@@ -628,6 +657,39 @@ fn zip_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn lagged_sse_reports_gap_then_continues_with_retained_events() {
+        let (tx, rx) = broadcast::channel(1);
+        let (_signal, stop) = watch::channel(false);
+        for _ in 0..3 {
+            tx.send(WorkspaceEvent::doc("r", "r:m.md", None)).unwrap();
+        }
+        drop(tx);
+        let bytes = workspace_events(rx, stop)
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        let events: Vec<Value> = std::str::from_utf8(&bytes)
+            .unwrap()
+            .split_terminator("\n\n")
+            .map(|frame| {
+                serde_json::from_str(frame.strip_prefix("event: workspace\ndata: ").unwrap())
+                    .unwrap()
+            })
+            .filter(|event: &Value| event["type"] != "heartbeat")
+            .collect();
+        assert_eq!(
+            events,
+            [
+                json!({"type":"resync","reason":"lagged","skipped":2}),
+                json!({"type":"tree_changed"}),
+                json!({"type":"doc_deleted","docId":"r:m.md","rootId":"r"}),
+            ]
+        );
+    }
 
     #[test]
     fn expired_access_removes_the_staged_file() {

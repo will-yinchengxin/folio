@@ -6,6 +6,10 @@ export function parseWorkspaceEvent(raw: string): WorkspaceEvent | null {
   try {
     const message = JSON.parse(raw)
     if (message?.type === 'heartbeat') return { type: 'heartbeat' }
+    if (message?.type === 'resync' && message.reason === 'lagged' &&
+        Number.isSafeInteger(message.skipped) && message.skipped > 0) {
+      return { type: 'resync', reason: 'lagged', skipped: message.skipped }
+    }
     if (message?.type === 'tree_changed' && (message.rootId === undefined || typeof message.rootId === 'string')) return message
     if (typeof message?.docId !== 'string' || typeof message.rootId !== 'string') return null
     if (message.type === 'doc_deleted') return message

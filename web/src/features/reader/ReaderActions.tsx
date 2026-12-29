@@ -1,5 +1,6 @@
 import { Copy, ImagePlus, Pencil, Plus, Trash2 } from 'lucide-react'
 import { memo, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type KeyboardEvent } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import { createPortal } from 'react-dom'
 import { Dialog } from '../../components/Dialog'
 import { errorMessage, useWorkbench, useWorkbenchStore } from '../../store/workbenchStore'
@@ -67,7 +68,11 @@ export function ReaderActions({ article, content, docId, text }: {
   article: HTMLElement; content: RenderedDocument; docId: string; text: string
 }) {
   const store = useWorkbenchStore()
-  const tab = useWorkbench(state => state.tabs.find(t => t.id === docId))
+  const tab = useWorkbench(useShallow(state => {
+    const current = state.tabs.find(t => t.id === docId)
+    return current && { document: current.document, inline: current.inline, externalChanged: current.externalChanged,
+      saving: current.saving, matchesPreview: current.text === text }
+  }))
   const changing = useWorkbench(state => state.changingTree)
   const kind = tab?.document?.doc.kind
   const [slots, setSlots] = useState<ReturnType<typeof attach>>()
@@ -79,7 +84,7 @@ export function ReaderActions({ article, content, docId, text }: {
     return result.destroy
   }, [article, content, kind, text])
   const inline = tab?.inline
-  const locked = !tab?.document || tab.document.doc.readOnly || tab.externalChanged || tab.saving || changing || tab.text !== text
+  const locked = !tab?.document || tab.document.doc.readOnly || tab.externalChanged || tab.saving || changing || !tab.matchesPreview
   const { setInline, commitText, notify } = store.getState()
   const actions = useMemo(() => ({
     open(target: Target, append = false) {

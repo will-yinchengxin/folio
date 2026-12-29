@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import { App } from '../App'
+import { MermaidBlock } from '../features/reader/MermaidBlock'
 import { createWorkbenchStore, WorkbenchContext } from '../store/workbenchStore'
 import { readFileSync } from 'node:fs'
 import { buildExportHtml, downloadHtml } from '../utils/export'
@@ -39,6 +40,7 @@ const sample = [
   'invalid',
   '```',
   '',
+  '```js', 'const answer = 42', '```', '',
   '<img src="https://bad.example/html" onerror="bad()"><script>bad()</script>',
   '',
   '[Bad](javascript:bad%28%29)',
@@ -98,7 +100,11 @@ describe('W2 export and print', () => {
       expect(style).toContain('@supports (math-style: normal)')
       expect(style).not.toContain('@font-face')
       expect(doc.querySelector('figure.mermaid-diagram svg')?.textContent).toContain('From Mermaid')
-      expect(doc.querySelector('svg path[marker-end="url(#arrow)"]')).not.toBeNull()
+      const marker = doc.querySelector('svg defs marker')!
+      expect(marker.id).toMatch(/arrow$/)
+      expect(doc.querySelector(`svg path[marker-end="url(#${marker.id})"]`)).not.toBeNull()
+      expect(doc.querySelector('.hljs-keyword')?.textContent).toBe('const')
+      expect(style).toContain('.hljs-keyword')
       expect(doc.querySelector('.mermaid-block')?.textContent).toContain('invalid')
       expect(doc.querySelector('script, image, iframe, foreignObject, [onload], [onerror], use[href], a[href^="javascript:"]')).toBeNull()
       expect(html).not.toContain('https://bad.example')
@@ -138,7 +144,56 @@ describe('W2 export and print', () => {
       await waitFor(() => expect(print).toHaveBeenCalledOnce())
       expect(print.mock.results[0].type).toBe('return')
     } finally {
+      window.dispatchEvent(new Event('afterprint'))
       print.mockRestore()
     }
   })
+})
+
+it('uses the cached sanitized SVG immediately on a split preview refresh and separates themes', async () => {
+  const backend = fakeBackend()
+  const source = '# Chart\n\n```mermaid\nflowchart LR\nA --> Cache\n```'
+  backend.docs.set(alpha, docResponse(alpha, source))
+  const store = createWorkbenchStore(backend.client)
+  diagram.render.mockClear()
+  const { container, unmount } = render(<WorkbenchContext.Provider value={store}><App /></WorkbenchContext.Provider>)
+  try {
+    await act(() => store.getState().bootstrap())
+    fireEvent.click(screen.getByRole('button', { name: '分栏' }))
+    await screen.findByLabelText('文档编辑器')
+    await waitFor(() => expect(container.querySelector('.mermaid-block svg')).toBeInTheDocument())
+    expect(diagram.render).toHaveBeenCalledOnce()
+    act(() => store.getState().edit(alpha, source.replace('# Chart', '# Renamed')))
+    await screen.findByRole('heading', { name: 'Renamed' })
+    expect(container.querySelector('.mermaid-block svg')).toBeInTheDocument()
+    expect(container.querySelector('.mermaid-block code')).toBeNull()
+    expect(diagram.render).toHaveBeenCalledOnce()
+    act(() => store.getState().setPrefs({ theme: 'graphite' }))
+    await waitFor(() => expect(container.querySelector('.mermaid-block svg')).toBeInTheDocument())
+    expect(diagram.render).toHaveBeenCalledTimes(2)
+  } finally {
+    unmount()
+    store.dispose()
+  }
+})
+
+it('drops a Mermaid completion after its reader has switched to a newer diagram', async () => {
+  let finish!: (result: { svg: string }) => void
+  diagram.render.mockClear()
+  diagram.render.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+  diagram.render.mockResolvedValueOnce({ svg: '<svg xmlns="http://www.w3.org/2000/svg"><text>Current diagram</text></svg>' })
+  const store = createWorkbenchStore(fakeBackend().client)
+  const block = (code: string) => <WorkbenchContext.Provider value={store}><MermaidBlock code={code} /></WorkbenchContext.Provider>
+  const { rerender, unmount } = render(block('flowchart LR\nA --> Slow'))
+  try {
+    await waitFor(() => expect(diagram.render).toHaveBeenCalledOnce())
+    rerender(block('flowchart LR\nA --> Current'))
+    await act(() => finish({ svg: '<svg xmlns="http://www.w3.org/2000/svg"><text>Outdated diagram</text></svg>' }))
+    expect(screen.queryByText('Outdated diagram')).toBeNull()
+    expect(await screen.findByText('Current diagram')).toBeVisible()
+    expect(diagram.render).toHaveBeenCalledTimes(2)
+  } finally {
+    unmount()
+    store.dispose()
+  }
 })

@@ -96,9 +96,14 @@ describe('static export', () => {
     }
   })
 
-  it('opens the native browser print dialog', () => {
-    const print = vi.spyOn(window, 'print').mockImplementation(() => {})
-    printPdf()
+  it('opens the native browser print dialog', async () => {
+    const shell = document.createElement('div')
+    shell.className = 'workbench'
+    document.body.append(shell)
+    const print = vi.spyOn(window, 'print').mockImplementation(() => { window.dispatchEvent(new Event('afterprint')) })
+    await printPdf({ docId: 'a', title: 'A', text: 'body', kind: 'markdown', ext: '.md',
+      theme: 'native', bootstrapEpoch: 1, assetUrl: () => '' }, () => true)
+    shell.remove()
     expect(print).toHaveBeenCalledOnce()
     print.mockRestore()
   })

@@ -1,7 +1,7 @@
 import { AlignLeft, FileText, Link2, PanelRightClose } from 'lucide-react'
 import { documentName, useWorkbench } from '../store/workbenchStore'
-import type { Tab } from '../types/ui'
-import type { Section } from '../features/outline/outlineParser'
+import { useShallow } from 'zustand/react/shallow'
+import { useDocumentPreview } from './DocumentPreview'
 import { OutlinePanel } from '../features/outline/OutlinePanel'
 import { ResizeHandle } from './ResizeHandle'
 
@@ -10,13 +10,14 @@ const tabs = [
   { id: 'backlinks', label: '反向链接', Icon: Link2 },
   { id: 'info', label: '信息', Icon: FileText },
 ] as const
-export function InspectorPanel({ compact, tab, headings, stats, current }: {
-  compact: boolean
-  tab: Tab | undefined
-  headings: Section[]
-  current: boolean
-  stats: { words: number; minutes: number; lines: number }
-}) {
+export function InspectorPanel({ compact }: { compact: boolean }) {
+  const { headings, preview, stats } = useDocumentPreview()
+  const tab = useWorkbench(useShallow(state => {
+    const active = state.tabs.find(item => item.id === state.activeDocId)
+    return active && { id: active.id, document: active.document, text: preview.text, saving: active.saving,
+      externalChanged: active.externalChanged, inline: active.inline, pendingOrder: active.pendingOrder }
+  }))
+  const current = useWorkbench(state => state.tabs.find(item => item.id === state.activeDocId)?.text === preview.text)
   const prefs = useWorkbench(state => state.prefs)
   const zenMode = useWorkbench(state => state.zenMode)
   const compactPanel = useWorkbench(state => state.compactPanel)
@@ -24,11 +25,11 @@ export function InspectorPanel({ compact, tab, headings, stats, current }: {
   const setPrefs = useWorkbench(state => state.setPrefs)
   const openDoc = useWorkbench(state => state.openDoc)
   const docTypes = useWorkbench(state => state.docTypes)
-  if (!prefs.outlineOpen && (!compact || compactPanel !== 'inspector')) return null
+  if (!prefs.outlineOpen && (!compact || compactPanel !== 'inspector')) return <aside id="folio-inspector" hidden />
   const selected = prefs.inspectorTab
   const result = tab?.document
   const doc = result?.doc
-  return <aside className="inspector panel" hidden={compact && compactPanel !== 'inspector'} inert={zenMode} aria-hidden={zenMode || undefined} aria-label="检查器">
+  return <aside id="folio-inspector" className="inspector panel" hidden={compact && compactPanel !== 'inspector'} inert={zenMode} aria-hidden={zenMode || undefined} aria-label="检查器">
     <ResizeHandle panel="inspector" width={prefs.inspectorWidth} onCommit={inspectorWidth => setPrefs({ inspectorWidth })} />
     <div className="panel-heading">
       <h2>检查器</h2>

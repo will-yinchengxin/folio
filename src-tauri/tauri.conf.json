@@ -12,6 +12,7 @@
     "windows": [
       {
         "label": "main",
+        "visible": false,
         "dragDropEnabled": false,
         "title": "Folio",
         "width": 1280,

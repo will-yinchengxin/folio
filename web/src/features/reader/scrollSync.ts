@@ -46,20 +46,25 @@ function editorTop(view: ScrollEditor, line: number) {
   return block.top + (line - n) * block.height + view.documentPadding.top
 }
 
-export function connectScroll(view: ScrollEditor | null, reader: HTMLElement | null, report: (line: number) => void) {
+export function connectScroll(view: ScrollEditor | null, reader: HTMLElement | null, report: (line: number) => void,
+  version?: { preview: object | null; isCurrent(): boolean }) {
   const source = view?.scrollDOM
   let points: Anchor[] | undefined
   let owner: EventTarget | null = null
   let release = 0, frame = 0
-  let cache: { end: number; height: number; map: Anchor[] } | undefined
+  let cache: { doc: EditorState['doc']; preview: object | null | undefined; end: number; height: number; map: Anchor[] } | undefined
   const invalidate = () => { points = undefined; cache = undefined }
   const changes = new MutationObserver(invalidate)
   if (reader) changes.observe(reader, { childList: true, subtree: true })
   const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(invalidate) : null
   if (reader?.firstElementChild) observer?.observe(reader.firstElementChild)
   const sync = (origin: EventTarget) => {
-    if (reader && !points) points = previewAnchors(reader)
     const fromEditor = origin === source && view
+    if (view && reader && version && !version.isCurrent()) {
+      if (fromEditor) report(Math.floor(editorLine(view, source!.scrollTop) + 0.05))
+      return
+    }
+    if (reader && !points) points = previewAnchors(reader)
     const line = fromEditor ? editorLine(view, source!.scrollTop) : interpolate(points ?? [], reader!.scrollTop, 'top')
     report(Math.floor(line + 0.05))
     if (!view || !reader || !source || !points) return
@@ -67,14 +72,17 @@ export function connectScroll(view: ScrollEditor | null, reader: HTMLElement | n
     const maxReader = reader.scrollHeight - reader.clientHeight
     if (maxEditor <= 0 || maxReader <= 0) return
     const end = editorLine(view, maxEditor)
-    if (!cache || cache.end !== end || cache.height !== maxReader) {
-      cache = { end, height: maxReader, map: [{ line: 1, top: 0 },
+    if (!cache || cache.doc !== view.state.doc || cache.preview !== version?.preview ||
+        cache.end !== end || cache.height !== maxReader) {
+      cache = { doc: view.state.doc, preview: version?.preview, end, height: maxReader, map: [{ line: 1, top: 0 },
         ...points.filter(p => p.line > 1 && p.line < end && p.top > 0 && p.top < maxReader),
         { line: end, top: maxReader }] }
     }
     const { map } = cache
-    if (fromEditor) reader.scrollTop = interpolate(map, line, 'line')
-    else source.scrollTop = reader.scrollTop === 0 ? 0 : editorTop(view, interpolate(map, reader.scrollTop, 'top'))
+    const target = fromEditor ? reader : source
+    const top = fromEditor ? interpolate(map, line, 'line') :
+      reader.scrollTop === 0 ? 0 : editorTop(view, interpolate(map, reader.scrollTop, 'top'))
+    if (Math.abs(target.scrollTop - top) > 1) target.scrollTop = top
   }
   const scroll = (event: Event) => {
     const target = event.currentTarget!

@@ -8,7 +8,6 @@ import './styles/tokens.css'
 import './styles/themes.css'
 import './styles/layout.css'
 import './styles/components.css'
-import 'katex/dist/katex.min.css'
 import './styles/prose.css'
 
 const root = createRoot(document.getElementById('root')!)
@@ -20,15 +19,15 @@ async function start() {
   import.meta.hot?.dispose(() => {
     disposed = true
     disconnect?.()
-    store?.getState().dispose()
     root.unmount()
+    store?.getState().dispose()
   })
   try {
     const runtime = await resolveRuntime()
     if (disposed) return
     const api = createClient(runtime)
     store = createWorkbenchStore(api, undefined, runtime.mode === 'tauri')
-    root.render(<WorkbenchContext.Provider value={store}><App /></WorkbenchContext.Provider>)
+    root.render(<WorkbenchContext.Provider value={store}><App runtime={runtime} /></WorkbenchContext.Provider>)
     const { bootstrap, onEvent, setConnection } = store.getState()
     void bootstrap()
     disconnect = subscribeWorkspace(api.eventsUrl(), event => { void onEvent(event) }, setConnection)

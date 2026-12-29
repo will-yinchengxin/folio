@@ -52,19 +52,54 @@ pub fn locate<'a>(cfg: &'a WorkspaceConfig, id: &str, write: bool) -> Result<(&'
     }
     Ok((r, file))
 }
-pub fn read(cfg: &WorkspaceConfig, id: &str) -> Result<Value> {
-    let (r, path) = locate(cfg, id, false)?;
-    let raw = fileio::read(&path, MAX_BYTES)?;
-    document(r, id, &path, &raw, fileio::mtime(&path.symlink_metadata()?))
+fn read_bytes<'a>(cfg: &'a WorkspaceConfig, id: &str) -> Result<(&'a Root, Vec<u8>, u64)> {
+    let (root, path) = locate(cfg, id, false)?;
+    let file = fileio::regular(&path)?;
+    let mtime = fileio::mtime(&file.metadata()?);
+    Ok((root, fileio::read_file(file, MAX_BYTES)?, mtime))
 }
-fn document(r: &Root, id: &str, path: &Path, raw: &[u8], mtime: u64) -> Result<Value> {
-    let rel = parts(id)?.1;
-    let kind = registry::lookup(rel).unwrap().kind;
-    Ok(
-        json!({"docId":id,"rootId":r.id,"rootName":r.name,"relPath":rel,"name":path.file_name().and_then(|n|n.to_str()),
-        "ext":registry::extension(rel),"kind":kind,"readOnly":r.read_only,"version":fileio::digest(raw),"text":fileio::decode(raw)?,
-        "size":raw.len(),"mtimeMs":mtime}),
-    )
+pub(crate) struct Document<'a> {
+    pub root: &'a Root,
+    pub rel: &'a str,
+    pub text: String,
+    pub version: String,
+    pub mtime: u64,
+    size: usize,
+}
+impl<'a> Document<'a> {
+    fn from_bytes(root: &'a Root, id: &'a str, raw: &[u8], mtime: u64) -> Result<Self> {
+        Ok(Self {
+            root,
+            rel: parts(id)?.1,
+            text: fileio::decode(raw)?,
+            version: fileio::digest(raw),
+            mtime,
+            size: raw.len(),
+        })
+    }
+    pub(crate) fn into_json(self) -> Value {
+        let r = self.root;
+        let rel = self.rel;
+        let kind = registry::lookup(rel).unwrap().kind;
+        let mut doc = json!({"docId":format!("{}:{rel}",r.id),"rootId":r.id,"rootName":r.name,
+            "relPath":rel,"name":rel.rsplit('/').next(),"ext":registry::extension(rel),
+            "kind":kind,"readOnly":r.read_only,"version":self.version,"size":self.size,"mtimeMs":self.mtime});
+        doc["text"] = Value::String(self.text);
+        doc
+    }
+}
+
+pub(crate) fn current<'a>(cfg: &'a WorkspaceConfig, id: &'a str) -> Result<Document<'a>> {
+    let (root, raw, mtime) = read_bytes(cfg, id)?;
+    Document::from_bytes(root, id, &raw, mtime)
+}
+pub fn read(cfg: &WorkspaceConfig, id: &str) -> Result<Value> {
+    Ok(current(cfg, id)?.into_json())
+}
+pub(crate) fn check(cfg: &WorkspaceConfig, id: &str) -> Result<Value> {
+    let (_, raw, mtime) = read_bytes(cfg, id)?;
+    fileio::validated_text(&raw)?;
+    Ok(json!({"docId":id,"version":fileio::digest(&raw),"mtimeMs":mtime,"exists":true}))
 }
 pub fn create(r: &Root, parent: &str, name: &str, content: &str, folder: bool) -> Result<String> {
     if r.read_only {
@@ -91,6 +126,16 @@ pub fn save(
     revision: Revision<'_>,
     confirm: bool,
 ) -> Result<Value> {
+    Ok(save_document(cfg, history, id, version, revision, confirm)?.into_json())
+}
+pub(crate) fn save_document<'a>(
+    cfg: &'a WorkspaceConfig,
+    history: &SnapshotStore,
+    id: &'a str,
+    version: &str,
+    revision: Revision<'_>,
+    confirm: bool,
+) -> Result<Document<'a>> {
     let (r, path) = locate(cfg, id, true)?;
     let old = fileio::read(&path, MAX_BYTES)?;
     fileio::check(&old, version)?;
@@ -99,7 +144,7 @@ pub fn save(
         Revision::Snapshot(key) => history.read(id, key)?,
     };
     if new == old {
-        return document(r, id, &path, &new, fileio::mtime(&path.symlink_metadata()?));
+        return Document::from_bytes(r, id, &new, fileio::mtime(&path.symlink_metadata()?));
     }
     if !confirm
         && !fileio::decode(&old)?.trim().is_empty()
@@ -110,7 +155,7 @@ pub fn save(
     let tx = history.backup(id, &old)?;
     let mtime = fileio::publish(&path, &new, Publish::Compare(&old))?;
     tx.commit();
-    document(r, id, &path, &new, mtime)
+    Document::from_bytes(r, id, &new, mtime)
 }
 
 #[derive(Default)]
