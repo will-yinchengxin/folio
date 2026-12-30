@@ -8,6 +8,7 @@ import { languages } from '@codemirror/language-data'
 import { markdown, markdownLanguage } from '@codemirror/lang-markdown'
 import { useWorkbench, useWorkbenchStore } from '../../store/workbenchStore'
 import type { ContentTarget } from '../../types/ui'
+import { isExternalDoc } from '../../types/api'
 import type { DocumentDto } from '../../types/api'
 import { cmTheme } from './cmTheme'
 import { useDark } from '../../utils/useDark'
@@ -114,8 +115,9 @@ export function CodeMirrorEditor({ doc, value, revision, jump, view, onView, ini
   const store = useWorkbenchStore()
   const tree = useWorkbench(state => state.tree)
   const tags = useWorkbench(state => state.tags)
-  const completeLink = useMemo(() => wikilinkCompletion(tree), [tree])
-  const completeTag = useMemo(() => tagCompletion(tags), [tags])
+  const external = isExternalDoc(doc)
+  const completeLink = useMemo(() => external ? () => null : wikilinkCompletion(tree), [external, tree])
+  const completeTag = useMemo(() => external ? () => null : tagCompletion(tags), [external, tags])
   const completions = useRef({ link: completeLink, tag: completeTag })
   const completionData = useMemo(() => {
     // Autocomplete uses source identity to retain an active completion session.
@@ -231,6 +233,7 @@ export function CodeMirrorEditor({ doc, value, revision, jump, view, onView, ini
     function insertImages(files: File[], pos?: number) {
       if (!files.length) return
       if (editor.state.readOnly) return notify('当前挂载为只读，无法上传图片')
+      if (external) return notify('外部文件不支持上传图片')
       if (!supportsImages(kind)) return notify('仅 Markdown 和文本笔记支持图片')
       insertImageUploads(editor, files, pos ?? editor.state.selection.main.head, docId, {
         upload: api.uploadAsset, active: () => active, notify,
@@ -332,7 +335,7 @@ export function CodeMirrorEditor({ doc, value, revision, jump, view, onView, ini
         const { tabs, notify } = store.getState()
         void copyText(tabs.find(tab => tab.id === docId)?.text ?? value, notify)
       }}
-      onPickImages={files => insertImagesRef.current(files)} />}
+      onPickImages={external ? undefined : files => insertImagesRef.current(files)} />}
     {!readOnly && readyView && kind === 'markdown' && <SelectionToolbar view={readyView} />}
     <div className="cm-host" ref={host} />
   </div>

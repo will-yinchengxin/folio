@@ -1,5 +1,6 @@
 use crate::{
     FolioError as Error, Result,
+    external::{is_external_doc_id, require_workspace_doc},
     fileio::{self, MAX_BYTES, Publish},
     security,
 };
@@ -13,6 +14,7 @@ use std::{
 };
 
 pub const LEGACY: &str = "default:kiwear.txt";
+const EXTERNAL_PREFS_ERROR: &str = "外部文件不支持加入收藏或保存工作区偏好";
 
 const WELCOME_NOTES: [(&str, &str); 2] = [
     (
@@ -200,6 +202,10 @@ fn validate_sections(p: &Fields) -> Result<()> {
     Ok(())
 }
 
+fn is_external_value(value: &Value) -> bool {
+    value.as_str().is_some_and(is_external_doc_id)
+}
+
 impl WorkspaceConfig {
     pub fn load(paths: &WorkspacePaths) -> Result<Self> {
         let data = security::ensure_dir(&paths.base, "data")?;
@@ -256,6 +262,7 @@ impl WorkspaceConfig {
             }
             s
         };
+        let stripped = state.strip_external_docs();
         state.validate()?;
         for (k, v) in defaults(state.separate_notes) {
             state.preferences.entry(k).or_insert(v);
@@ -289,7 +296,18 @@ impl WorkspaceConfig {
             state.insert_root(r, &paths.base)?;
         }
         // Do not displace the original until the backup has passed all checks.
+        let recovered = recovery.is_some();
         if let Some(raw) = recovery {
+            let raw = if stripped {
+                let clean = serde_json::to_vec(&state)?;
+                if clean.len() > MAX_BYTES {
+                    return Err(Error::invalid("工作区配置过大"));
+                }
+                fileio::atomic(&backup, &clean, Publish::Compare(&raw))?;
+                clean
+            } else {
+                raw
+            };
             if exists {
                 let evidence = data.join(format!(
                     "workspace.json.corrupt.{}",
@@ -312,7 +330,7 @@ impl WorkspaceConfig {
                 fileio::atomic(&paths.notes.join(name), content.as_bytes(), Publish::Create)?;
             }
         }
-        if first || needs_id {
+        if first || needs_id || (stripped && !recovered) {
             state.persist(paths)?;
         }
         Ok(state)
@@ -321,6 +339,9 @@ impl WorkspaceConfig {
         if self.schema_version != 2 {
             return Err(Error::invalid("不支持该工作区版本"));
         }
+        for root in &self.roots {
+            require_workspace_doc(&root.id)?;
+        }
         for prefs in self.doc_prefs.values() {
             validate_sections(prefs)?;
         }
@@ -328,8 +349,13 @@ impl WorkspaceConfig {
     }
 
     pub fn persist(&self, paths: &WorkspacePaths) -> Result<()> {
+        let mut clean = self.clone();
+        clean.strip_external_docs();
+        for root in &clean.roots {
+            require_workspace_doc(&root.id)?;
+        }
         let path = security::resolve(&paths.base, "data/workspace.json", false)?;
-        let raw = serde_json::to_vec_pretty(self)?;
+        let raw = serde_json::to_vec_pretty(&clean)?;
         if raw.len() > MAX_BYTES {
             return Err(Error::invalid("工作区配置过大"));
         }
@@ -337,11 +363,15 @@ impl WorkspaceConfig {
         if path.try_exists()? {
             let previous = fileio::read(&path, MAX_BYTES)?;
             let mut old: Self = serde_json::from_slice(&previous)?;
+            let stripped = old.strip_external_docs();
             old.validate()?;
             // Include the new identity in the first backup of a legacy workspace.
-            // Subsequent backups retain the exact bytes of the previous revision.
-            if old.workspace_id.trim().is_empty() {
+            // Keep the exact bytes of a clean previous revision.
+            let needs_id = old.workspace_id.trim().is_empty();
+            if needs_id {
                 old.workspace_id.clone_from(&self.workspace_id);
+            }
+            if needs_id || stripped {
                 let migrated = serde_json::to_vec(&old)?;
                 if migrated.len() > MAX_BYTES {
                     return Err(Error::invalid("工作区备份过大"));
@@ -359,6 +389,7 @@ impl WorkspaceConfig {
         }
     }
     pub fn root(&self, id: &str, write: bool) -> Result<&Root> {
+        require_workspace_doc(id)?;
         let r = self
             .roots
             .iter()
@@ -441,6 +472,7 @@ impl WorkspaceConfig {
         name: Option<String>,
         read_only: Option<bool>,
     ) -> Result<Root> {
+        require_workspace_doc(id)?;
         let i = self
             .roots
             .iter()
@@ -474,6 +506,7 @@ impl WorkspaceConfig {
         Ok(root)
     }
     pub fn remove(&mut self, id: &str) -> Result<()> {
+        require_workspace_doc(id)?;
         let i = self
             .roots
             .iter()
@@ -486,6 +519,13 @@ impl WorkspaceConfig {
         Ok(())
     }
     pub fn patch(&mut self, patch: Fields) -> Result<()> {
+        let mut next = self.clone();
+        next.apply_patch(patch)?;
+        next.strip_external_docs();
+        *self = next;
+        Ok(())
+    }
+    fn apply_patch(&mut self, patch: Fields) -> Result<()> {
         for (k, v) in &patch {
             match k.as_str() {
                 "preferences" => {
@@ -500,7 +540,7 @@ impl WorkspaceConfig {
                             }
                             "outlineOpen" | "sidebarClosed" => value.is_boolean(),
                             "sidebarWidth" | "inspectorWidth" => value.is_number(),
-                            "openTabs" => value.is_array(),
+                            "openTabs" | "pinnedTabs" => value.is_array(),
                             _ => true,
                         };
                         if !valid {
@@ -509,7 +549,13 @@ impl WorkspaceConfig {
                     }
                     self.preferences.extend(prefs);
                 }
-                "starredDocs" => self.starred_docs = serde_json::from_value(v.clone())?,
+                "starredDocs" => {
+                    let ids: Vec<String> = serde_json::from_value(v.clone())?;
+                    if ids.iter().any(|id| is_external_doc_id(id)) {
+                        return Err(Error::invalid(EXTERNAL_PREFS_ERROR));
+                    }
+                    self.starred_docs = ids;
+                }
                 "recentDocs" => self.recent_docs = serde_json::from_value(v.clone())?,
                 "docId" => {}
                 "docPrefs" => {
@@ -518,6 +564,9 @@ impl WorkspaceConfig {
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
                         .ok_or_else(|| Error::invalid("缺少 docId"))?;
+                    if is_external_doc_id(id) {
+                        return Err(Error::invalid(EXTERNAL_PREFS_ERROR));
+                    }
                     let prefs: Fields = serde_json::from_value(v.clone())?;
                     validate_sections(&prefs)?;
                     self.doc_prefs.entry(id.into()).or_default().extend(prefs);
@@ -526,6 +575,38 @@ impl WorkspaceConfig {
             }
         }
         Ok(())
+    }
+    fn strip_external_docs(&mut self) -> bool {
+        let mut changed = false;
+        for ids in [&mut self.starred_docs, &mut self.recent_docs] {
+            let before = ids.len();
+            ids.retain(|id| !is_external_doc_id(id));
+            changed |= ids.len() != before;
+        }
+        let before = self.doc_prefs.len();
+        self.doc_prefs.retain(|id, _| !is_external_doc_id(id));
+        changed |= self.doc_prefs.len() != before;
+        for key in ["openTabs", "pinnedTabs"] {
+            let Some(value) = self.preferences.get_mut(key) else {
+                continue;
+            };
+            if !value.is_array() {
+                *value = json!([]);
+                changed = true;
+            } else if let Some(tabs) = value.as_array_mut() {
+                let before = tabs.len();
+                tabs.retain(|tab| tab.is_string() && !is_external_value(tab));
+                changed |= tabs.len() != before;
+            }
+        }
+        if let Some(last) = self.preferences.get_mut("lastDocId")
+            && !last.is_null()
+            && (!last.is_string() || is_external_value(last))
+        {
+            *last = Value::Null;
+            changed = true;
+        }
+        changed
     }
     pub fn references(&self, prefix: &str) -> BTreeSet<String> {
         let tabs = self
@@ -585,5 +666,6 @@ impl WorkspaceConfig {
                 true
             });
         }
+        self.strip_external_docs();
     }
 }

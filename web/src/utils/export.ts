@@ -140,7 +140,7 @@ interface PrintSnapshot {
   ext: string
   theme: string
   bootstrapEpoch: number
-  assetUrl(docId: string, path: string): string
+  assetUrl?(docId: string, path: string): string
 }
 
 let printRequest = 0
@@ -153,7 +153,7 @@ export async function printPdf(snapshot: PrintSnapshot, current: () => boolean) 
   const request = ++printRequest
   const stale = () => request !== printRequest || !shell.isConnected || !current()
   const { docId, title, text, kind, ext, theme, assetUrl } = snapshot
-  const content = renderDocument(text, kind, { ext, assetUrl: path => assetUrl(docId, path) })
+  const content = renderDocument(text, kind, { ext, assetUrl: assetUrl && (path => assetUrl(docId, path)) })
   const { html } = await (content.enhanced ?? content)
   if (stale()) return
   const article = document.createElement('article')

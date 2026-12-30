@@ -1,11 +1,18 @@
+mod desktop_prefs;
+mod file_associations;
+mod open_files;
+
 use folio_server::{ServerConfig, ServerHandle, start_server};
 use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
-use tauri::{Manager, RunEvent, State, WebviewWindow};
+use tauri::{Emitter, Manager, RunEvent, State, WebviewWindow, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
 
 #[derive(Clone, Serialize)]
@@ -117,6 +124,72 @@ struct RevealTarget {
 fn show_main_window(app: tauri::AppHandle) -> Result<(), String> {
     let window = app.get_webview_window("main").ok_or("找不到主窗口")?;
     window.show().map_err(|e| e.to_string())
+}
+
+#[derive(Default)]
+struct UnsavedExternalState {
+    dirty: AtomicBool,
+    closing_confirmed: AtomicBool,
+}
+
+impl UnsavedExternalState {
+    fn set_dirty(&self, dirty: bool) {
+        if dirty {
+            self.closing_confirmed.store(false, Ordering::SeqCst);
+        }
+        self.dirty.store(dirty, Ordering::SeqCst);
+    }
+
+    fn should_prevent(&self) -> bool {
+        self.dirty.load(Ordering::SeqCst) && !self.closing_confirmed.load(Ordering::SeqCst)
+    }
+
+    fn confirm(&self) {
+        self.closing_confirmed.store(true, Ordering::SeqCst);
+    }
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CloseRequest {
+    exit_app: bool,
+}
+
+fn wake_main(app: &tauri::AppHandle, event: &str, payload: impl Serialize + Clone) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+        if let Err(error) = window.emit_to("main", event, payload) {
+            eprintln!("无法通知主窗口 {event}：{error}");
+        }
+    }
+}
+
+#[tauri::command]
+fn set_unsaved_external_state(
+    dirty: bool,
+    state: State<'_, UnsavedExternalState>,
+) -> Result<(), String> {
+    state.set_dirty(dirty);
+    Ok(())
+}
+
+#[tauri::command]
+fn confirm_close_window(exit_app: bool, app: tauri::AppHandle) -> Result<(), String> {
+    let state = app.state::<UnsavedExternalState>();
+    if exit_app {
+        state.confirm();
+        app.exit(0);
+    } else {
+        let main = app.get_webview_window("main").ok_or("找不到主窗口")?;
+        state.confirm();
+        if let Err(e) = main.close() {
+            state.closing_confirmed.store(false, Ordering::SeqCst);
+            return Err(e.to_string());
+        }
+    }
+    Ok(())
 }
 
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_millis(1200);
@@ -285,14 +358,40 @@ fn mac_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wr
 
 pub fn run() {
     let builder = tauri::Builder::default()
+        .manage(open_files::OpenFilesState::from_cli())
+        .manage(UnsavedExternalState::default())
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event
+                && window.label() == "main"
+                && window.state::<UnsavedExternalState>().should_prevent()
+            {
+                api.prevent_close();
+                wake_main(
+                    window.app_handle(),
+                    "folio://window-close-requested",
+                    CloseRequest { exit_app: false },
+                );
+            }
+        })
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
+            set_unsaved_external_state,
+            confirm_close_window,
             get_server_info,
             show_main_window,
             pick_folder,
             pick_save_bundle_file,
             pick_open_bundle_file,
-            reveal_in_finder
+            reveal_in_finder,
+            open_files::take_pending_external_files,
+            open_files::get_pending_external_files,
+            open_files::ack_external_files,
+            file_associations::get_default_app_state,
+            file_associations::set_default_app_extensions,
+            file_associations::restore_default_app_extensions,
+            file_associations::query_custom_extension,
+            file_associations::remove_custom_extension,
+            file_associations::complete_default_app_onboarding
         ])
         .setup(|app| {
             let data_dir = desktop_data_dir(
@@ -300,8 +399,10 @@ pub fn run() {
                 &std::env::current_dir()?,
                 cfg!(debug_assertions),
             )?;
-            let server = tauri::async_runtime::block_on(DesktopServer::start(data_dir))?;
+            let server = tauri::async_runtime::block_on(DesktopServer::start(data_dir.clone()))?;
+            app.manage(desktop_prefs::PrefsStore::new(&data_dir.canonicalize()?));
             app.manage(server);
+            open_files::start(app.handle());
             let main = app.get_webview_window("main").ok_or("找不到主窗口")?;
             tauri::async_runtime::spawn(async move {
                 show_after_timeout(
@@ -349,10 +450,21 @@ pub fn run() {
     builder
         .build(tauri::generate_context!())
         .expect("无法启动 Folio 桌面应用")
-        .run(|app, event| {
-            if let RunEvent::Exit = event {
-                app.state::<DesktopServer>().shutdown();
+        .run(|app, event| match event {
+            #[cfg(target_os = "macos")]
+            RunEvent::Opened { urls } => open_files::opened(app, urls),
+            RunEvent::ExitRequested { api, .. }
+                if app.state::<UnsavedExternalState>().should_prevent() =>
+            {
+                api.prevent_exit();
+                wake_main(
+                    app,
+                    "folio://window-close-requested",
+                    CloseRequest { exit_app: true },
+                );
             }
+            RunEvent::Exit => app.state::<DesktopServer>().shutdown(),
+            _ => {}
         });
 }
 
@@ -487,4 +599,26 @@ mod tests {
         assert!(std::net::TcpStream::connect(("127.0.0.1", server.info.port)).is_err());
         second.shutdown();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn dirty_external_close_requires_confirmation_and_rearms() {
+    let state = UnsavedExternalState::default();
+    assert!(!state.should_prevent());
+    state.set_dirty(true);
+    assert!(state.should_prevent());
+    assert!(state.should_prevent());
+    state.confirm();
+    assert!(!state.should_prevent());
+    state.set_dirty(false);
+    assert!(!state.should_prevent());
+    state.set_dirty(true);
+    assert!(state.should_prevent());
+    state.set_dirty(false);
+    assert!(!state.should_prevent());
+    assert_eq!(
+        serde_json::to_value(CloseRequest { exit_app: true }).unwrap(),
+        serde_json::json!({"exitApp":true})
+    );
 }

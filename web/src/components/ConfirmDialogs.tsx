@@ -1,14 +1,15 @@
 import { X } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { formatBytes } from '../features/editor/imageUpload'
-import { errorMessage, parentPath, useWorkbench, useWorkbenchStore } from '../store/workbenchStore'
+import { documentName, errorMessage, isUnsavedExternal, parentPath, useWorkbench, useWorkbenchStore } from '../store/workbenchStore'
 import type { ModalState, Tab } from '../types/ui'
+import { isExternalDocId } from '../types/api'
 import type { PostRoutes } from '../types/api'
 import { isMarkdownName, templateContent, templates, type TemplateId } from '../utils/templates'
 import { Dialog } from './Dialog'
 import { folderOptions } from './FileTree'
 
-type ConfirmModal = Exclude<ModalState, { type: 'mount' | 'prefs' | 'palette' | 'disk-version' | 'history' | 'shortcuts' | 'bundle-export' | 'bundle-import' }>
+type ConfirmModal = Exclude<ModalState, { type: 'mount' | 'prefs' | 'palette' | 'disk-version' | 'history' | 'shortcuts' | 'bundle-export' | 'bundle-import' | 'defaultAppsOnboarding' }>
 const titles: Record<ConfirmModal['type'], string> = {
   'save-as': '另存为', create: '新建文档', 'create-folder': '新建文件夹', rename: '重命名', move: '移动到',
   delete: '移入回收站', unmount: '移除挂载', restore: '选择恢复位置',
@@ -47,7 +48,8 @@ export function ConfirmDialogs({ modal, close, onConfirmed }: { modal: ConfirmMo
   const savingAs = modal.type === 'save-as'
   const naming = savingAs || modal.type === 'rename' || modal.type === 'create' || modal.type === 'create-folder'
   const relocating = savingAs || modal.type === 'move' || modal.type === 'restore'
-  const dangerous = ['delete', 'trash-delete', 'empty-trash', 'discard', 'discard-orphan', 'asset-trash', 'asset-delete', 'empty-asset-trash'].includes(modal.type)
+  const externalClose = modal.type === 'close-tab' && isExternalDocId(modal.docId)
+  const dangerous = externalClose || ['delete', 'trash-delete', 'empty-trash', 'discard', 'discard-orphan', 'asset-trash', 'asset-delete', 'empty-asset-trash'].includes(modal.type)
   const locations = modal.type === 'move' ? folderOptions(tree, modal.target.rootId, modal.target.docId ? '' : modal.target.folderPath) : folderOptions(tree, rootId)
   const destination = manualPath ? folder.trim() : locations.some(entry => entry.value === folder) ? folder : locations[0]?.value ?? ''
   const explanation = (() => {
@@ -57,9 +59,11 @@ export function ConfirmDialogs({ modal, close, onConfirmed }: { modal: ConfirmMo
       case 'restore': return `为「${modal.item.name}」选择一个可写目录。恢复时保留原有名称。`
       case 'trash-delete': return `永久删除「${modal.item.name}」。该操作无法撤销。`
       case 'empty-trash': return '永久删除回收站内的所有项目。该操作无法撤销。'
-      case 'discard': return '删除未保存的草稿，并重新读取磁盘版本。'
+      case 'discard': return isExternalDocId(modal.docId)
+        ? '放弃当前窗口中未保存的改动，并重新读取磁盘版本。' : '删除未保存的草稿，并重新读取磁盘版本。'
       case 'discard-orphan': return '关闭标签页并永久删除当前窗口的未保存草稿。'
-      case 'close-tab': return '此文档有未保存的改动。关闭标签页后可从本地草稿继续编辑。'
+      case 'close-tab': return externalClose ? '关闭此外部标签页将丢弃未保存的改动。' :
+        '此文档有未保存的改动。关闭标签页后可从本地草稿继续编辑。'
       case 'save-empty': return '将磁盘中的正文替换为空白。'
       case 'asset-trash': {
         const refNames = modal.item.references.map(r => r.name).slice(0, 3).join('、')
@@ -169,6 +173,26 @@ export function ConfirmDialogs({ modal, close, onConfirmed }: { modal: ConfirmMo
         </button>
       </footer>
     </form>
+  </Dialog>
+}
+
+export function ExternalCloseDialog({ exitApp, busy, close, finish }: {
+  exitApp: boolean
+  busy: boolean
+  close(): void
+  finish(save: boolean): void
+}) {
+  const tabs = useWorkbench(state => state.tabs)
+  return <Dialog title={exitApp ? '退出 Folio' : '关闭窗口'} close={close} dismissDisabled={busy} className="external-close-dialog">
+    <div className="dialog-body">
+      <p>以下外部文件有未保存的改动。未保存的改动仅保留在当前窗口。</p>
+      <ul>{tabs.filter(isUnsavedExternal).map(tab => <li key={tab.id}>{documentName(tab)}</li>)}</ul>
+    </div>
+    <footer className="dialog-actions">
+      <button className="button" data-initial-focus disabled={busy} onClick={close}>取消</button>
+      <button className="button danger" disabled={busy} onClick={() => finish(false)}>不保存直接关闭</button>
+      <button className="button primary" disabled={busy} onClick={() => finish(true)}>{busy ? '处理中…' : '保存并关闭'}</button>
+    </footer>
   </Dialog>
 }
 

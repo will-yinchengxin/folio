@@ -1,3 +1,4 @@
+import { isExternalDocId } from '../types/api'
 import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import { useWorkbench, useWorkbenchStore } from '../store/workbenchStore'
@@ -25,7 +26,7 @@ function usePreview(outlineVisible: boolean) {
   const preview = sameDocument && defer ? deferred : source
   const content = useMemo(() => view === 'edit' || !preview.kind ? null : renderDocument(preview.text, preview.kind, {
     interactive: true, ext: preview.ext, readOnly: preview.readOnly,
-    assetUrl: preview.id ? path => store.getState().assetUrl(preview.id!, path) : undefined,
+    assetUrl: preview.id && !isExternalDocId(preview.id) ? path => store.getState().assetUrl(preview.id!, path) : undefined,
   }), [preview, store, view])
   const headings = useMemo(() => content?.headings ?? (outlineVisible && preview.kind
     ? parseOutline(preview.text, preview.kind, preview.ext) : []), [content, outlineVisible, preview])

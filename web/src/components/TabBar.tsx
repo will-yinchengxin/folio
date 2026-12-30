@@ -1,11 +1,12 @@
 import { ArrowLeft, ArrowRight, BookOpen, Columns2, FileText, PanelRight, Pencil, X, Star, MoreHorizontal, Focus, ChevronDown, Pin } from 'lucide-react'
 import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
-import { documentName, errorMessage, idPath, parentPath, useWorkbench, useWorkbenchStore } from '../store/workbenchStore'
+import { displayExternalPath, documentName, errorMessage, idPath, parentPath, useWorkbench, useWorkbenchStore } from '../store/workbenchStore'
 import { exportTab, printTab, shareActions } from '../utils/exportActions'
 import { shallow } from 'zustand/shallow'
 import { useShallow } from 'zustand/react/shallow'
 import type { Tab } from '../types/ui'
+import { isExternalDoc, isExternalDocId } from '../types/api'
 import { copyText } from '../utils/clipboard'
 import { TabPopup, type TabPopupAnchor } from './TabPopup'
 
@@ -21,8 +22,12 @@ type TabBarMenu =
   | (TabPopupAnchor & { kind: 'more'; docId: string })
 
 function tabMetadata(tab: Tab) {
+  const doc = tab.document?.doc
+  const external = isExternalDocId(tab.id) || isExternalDoc(doc)
+  const externalPath = doc?.externalPath ?? tab.externalFile?.path
   return { id: tab.id, name: documentName(tab), doc: tab.document?.doc, pinned: tab.pinned, dirty: tab.dirty,
-    saving: tab.saving, orphaned: tab.orphaned }
+    saving: tab.saving, orphaned: tab.orphaned, external,
+    path: externalPath ? displayExternalPath(externalPath) : doc?.relPath ?? idPath(tab.id) }
 }
 
 export const TabBar = memo(function TabBar({ inspectorOpen = false }: { inspectorOpen?: boolean }) {
@@ -123,7 +128,8 @@ export const TabBar = memo(function TabBar({ inspectorOpen = false }: { inspecto
           }}>
           <button
             type="button" role="tab" id={`folio-tab-${index}`} aria-selected={selected} aria-controls="folio-canvas"
-            tabIndex={selected ? 0 : -1} className="tab-label" title={tab.doc?.relPath ?? name}
+            aria-label={tab.external ? `${name} · 外部` : undefined}
+            tabIndex={selected ? 0 : -1} className="tab-label" title={tab.path}
             onClick={() => void openDoc(tab.id)}
             onKeyDown={event => {
               if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
@@ -139,12 +145,13 @@ export const TabBar = memo(function TabBar({ inspectorOpen = false }: { inspecto
               document.getElementById(`folio-tab-${next}`)?.focus()
             }}>
             {tab.pinned ? <Pin aria-label="已固定" /> : <FileText />}<span className="truncate">{name}</span>
+            {tab.external && <span className="external-file-label">外部</span>}
           </button>
           <button type="button" className="icon-button tab-menu-trigger" tabIndex={-1}
             data-tooltip="标签页操作" aria-label={`标签页操作 ${name}`} aria-haspopup="menu" aria-expanded={menu?.kind === 'tab' && menu.id === tab.id}
             onClick={event => setMenu(menu?.kind === 'tab' && menu.id === tab.id ? null : { kind: 'tab', id: tab.id, trigger: event.currentTarget })}><MoreHorizontal /></button>
           <button type="button" className={`icon-button tab-close ${tab.dirty ? 'dirty' : ''}`}
-            data-tooltip={tab.dirty ? '关闭标签页，保留草稿' : '关闭标签页'} data-tooltip-shortcut={selected ? '⌘W' : undefined} aria-label={`关闭 ${name}`} tabIndex={-1}
+            data-tooltip={tab.dirty && !tab.external ? '关闭标签页，保留草稿' : '关闭标签页'} data-tooltip-shortcut={selected ? '⌘W' : undefined} aria-label={`关闭 ${name}`} tabIndex={-1}
             onClick={() => closeOne(tab.id)}><X />{tab.dirty && <span className="dirty-dot" />}</button>
         </div>
       })}
@@ -159,7 +166,7 @@ export const TabBar = memo(function TabBar({ inspectorOpen = false }: { inspecto
       </div>
       <button className="icon-button compact-view" type="button" disabled={!active}
         aria-label={`切换视图至${nextView.label}`} data-tooltip={`切换至${nextView.label}`} data-tooltip-shortcut={`⌘${nextView.key}`} onClick={() => setView(nextView.mode)}><CurrentView /></button>
-      {tab && doc && <button type="button" className="icon-button star-toggle" aria-label="收藏" data-tooltip={stars.includes(tab.id) ? '取消收藏' : '收藏'} aria-pressed={stars.includes(tab.id)} onClick={() => toggleStar(tab.id)}><Star /></button>}
+      {tab && doc && !tab.external && <button type="button" className="icon-button star-toggle" aria-label="收藏" data-tooltip={stars.includes(tab.id) ? '取消收藏' : '收藏'} aria-pressed={stars.includes(tab.id)} onClick={() => toggleStar(tab.id)}><Star /></button>}
       {!zenMode && <button type="button" className="icon-button inspector-toggle" data-drawer-trigger="inspector"
         aria-label="切换检查器" aria-pressed={inspectorOpen} aria-expanded={inspectorOpen} aria-controls="folio-inspector" data-tooltip="切换检查器" data-tooltip-shortcut="⌘\"
         onClick={() => togglePanel('inspector')}><PanelRight /></button>}
@@ -171,10 +178,10 @@ export const TabBar = memo(function TabBar({ inspectorOpen = false }: { inspecto
         onClick={event => setMenu(menu?.kind === 'more' ? null : { kind: 'more', docId: tab.id, trigger: event.currentTarget, align: 'right' })}><MoreHorizontal /></button>}
     </div>
     {menu?.kind === 'more' && !staleMoreMenu && tab && doc && menu.trigger.isConnected && <TabPopup anchor={menu} label="更多操作" close={closeMenu}>
-      <button type="button" role="menuitem" onClick={() => {
+      {!tab.external && <button type="button" role="menuitem" onClick={() => {
         closeMenu(false)
         setModal({ type: 'history', docId: tab.id })
-      }}>历史快照</button>
+      }}>历史快照</button>}
       {shareActions(tab.id, doc.kind, store.getState).map(action => <button key={action.label} type="button" role="menuitem" onClick={() => {
         closeMenu(true)
         void action.run().catch(error => notify(errorMessage(error)))
@@ -192,19 +199,19 @@ export const TabBar = memo(function TabBar({ inspectorOpen = false }: { inspecto
         closeMenu(true)
         void copyText(store.getState().tabs.find(item => item.id === tab.id)?.text ?? '', notify)
       }}>复制全文</button>
-      <button type="button" role="menuitem" disabled={!tab.dirty || tab.saving || doc.readOnly} onClick={() => {
+      <button type="button" role="menuitem" disabled={!tab.dirty || tab.saving || doc.readOnly || tab.orphaned} onClick={() => {
         closeMenu(true)
         void save(tab.id)
       }}>保存</button>
       <button type="button" role="menuitem" onClick={() => {
         closeMenu(true)
         void reveal({ rootId: doc.rootId, folderPath: parentPath(doc.relPath), docId: tab.id, name: tab.name }).catch(error => notify(errorMessage(error)))
-      }}>在文件管理器中显示</button>
+      }}>{tab.external ? '在 Finder 中显示' : '在文件管理器中显示'}</button>
     </TabPopup>}
     {menu?.trigger.isConnected && (menu.kind === 'overflow' || menuTab) && <TabPopup anchor={menu} label={menuTab ? '标签页操作' : '所有已打开标签'} close={closeMenu}>
       {menuTab ? (() => {
         const { id, pinned } = menuTab
-        const path = menuTab.doc?.relPath ?? idPath(id)
+        const path = menuTab.path
         const actions = store.getState()
         const closeMany = (scope: Parameters<typeof actions.closeTabs>[1]) => {
           actions.closeTabs(id, scope)
@@ -216,27 +223,33 @@ export const TabBar = memo(function TabBar({ inspectorOpen = false }: { inspecto
           run()
         }}>{label}</button>
         return <>
-          {item(pinned ? '取消固定' : '固定标签', () => actions.togglePin(id))}
+          {!menuTab.external && item(pinned ? '取消固定' : '固定标签', () => actions.togglePin(id))}
           {item('关闭当前标签', () => closeOne(id))}
           {item('关闭其他标签', () => closeMany('others'))}
           {item('关闭右侧标签', () => closeMany('right'))}
           {item('关闭全部已保存标签', () => closeMany('saved'))}
           <div role="separator" />
+          {menuTab.external ? item('在 Finder 中显示', () => {
+            void actions.reveal({ rootId: 'external', folderPath: '', docId: id, name: menuTab.name })
+              .catch(error => notify(errorMessage(error)))
+          }) : <>
           {item('在文件树中定位', () => {
             actions.setZenMode(false)
             actions.focusFolder({ rootId: menuTab.doc?.rootId ?? id.split(':')[0], folderPath: parentPath(path), docId: id })
           })}
           {item('复制相对路径', () => void copyText(path, notify))}
           {item('复制双链', () => void copyText(`[[${path}]]`, notify))}
+          </>}
         </>
       })() : tabs.map(item => <button key={item.id} type="button" role="menuitem" aria-current={item.id === active || undefined}
-        title={item.doc?.relPath ?? idPath(item.id)} onClick={() => {
+        title={item.path} onClick={() => {
           closeMenu(true)
           focusTab.current = item.id !== active
           void openDoc(item.id)
         }}>
         {item.pinned ? <Pin aria-label="已固定" /> : <FileText />}
         <span className="truncate">{item.name}</span>
+        {item.external && <span className="external-file-label">外部</span>}
         {item.dirty && <span className="overflow-dirty" aria-label="未保存" />}
       </button>)}
     </TabPopup>}

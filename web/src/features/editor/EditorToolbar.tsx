@@ -11,7 +11,7 @@ export function EditorToolbar({ view, mode, onMode, kind, onPickImages, wrap, on
   mode: 'writing' | 'source'
   onMode(mode: 'writing' | 'source'): void
   kind: DocKind
-  onPickImages(files: File[]): void
+  onPickImages?(files: File[]): void
   wrap: boolean
   onWrap(): void
   onCopy(): void
@@ -21,7 +21,7 @@ export function EditorToolbar({ view, mode, onMode, kind, onPickImages, wrap, on
     {kind === 'markdown' && markdownFormats.map(format => <button type="button" key={format.label} data-tooltip={format.label === '任务' ? '任务列表' : format.label}
       className="icon-button" aria-label={format.label} onMouseDown={e => e.preventDefault()}
       onClick={() => applyFormat(view, format)}><format.icon /></button>)}
-    {supportsImages(kind) && <>
+    {onPickImages && supportsImages(kind) && <>
       <input ref={fileInput} type="file" accept="image/*" multiple hidden
         aria-label="选择图片文件"
         onChange={e => {

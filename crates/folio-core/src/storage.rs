@@ -1,11 +1,13 @@
 use crate::{
     FolioError as Error, Result,
+    external::require_workspace_doc,
     fileio::{self, MAX_BYTES, Publish},
     history::{self, SnapshotStore},
     registry, security,
     workspace::{Changes, Root, WorkspaceConfig, WorkspacePaths},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
@@ -24,6 +26,7 @@ pub fn join(parent: &str, name: &str) -> String {
     }
 }
 pub fn parts(id: &str) -> Result<(&str, &str)> {
+    require_workspace_doc(id)?;
     id.split_once(':')
         .filter(|(r, p)| !r.is_empty() && !p.is_empty())
         .ok_or_else(|| Error::invalid("文档 ID 无效"))
@@ -54,9 +57,39 @@ pub fn locate<'a>(cfg: &'a WorkspaceConfig, id: &str, write: bool) -> Result<(&'
 }
 fn read_bytes<'a>(cfg: &'a WorkspaceConfig, id: &str) -> Result<(&'a Root, Vec<u8>, u64)> {
     let (root, path) = locate(cfg, id, false)?;
-    let file = fileio::regular(&path)?;
-    let mtime = fileio::mtime(&file.metadata()?);
-    Ok((root, fileio::read_file(file, MAX_BYTES)?, mtime))
+    let (raw, meta) = fileio::read_document(&path)?;
+    Ok((root, raw, fileio::mtime(&meta)))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum DocumentSource {
+    #[default]
+    Workspace,
+    External,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentDto {
+    pub doc_id: String,
+    pub root_id: String,
+    pub root_name: String,
+    pub rel_path: String,
+    pub name: String,
+    pub ext: String,
+    pub kind: String,
+    pub read_only: bool,
+    pub version: String,
+    pub size: usize,
+    pub mtime_ms: u64,
+    pub text: String,
+    #[serde(default)]
+    pub source: DocumentSource,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub external_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub external_generation: Option<u64>,
 }
 pub(crate) struct Document<'a> {
     pub root: &'a Root,
@@ -80,12 +113,23 @@ impl<'a> Document<'a> {
     pub(crate) fn into_json(self) -> Value {
         let r = self.root;
         let rel = self.rel;
-        let kind = registry::lookup(rel).unwrap().kind;
-        let mut doc = json!({"docId":format!("{}:{rel}",r.id),"rootId":r.id,"rootName":r.name,
-            "relPath":rel,"name":rel.rsplit('/').next(),"ext":registry::extension(rel),
-            "kind":kind,"readOnly":r.read_only,"version":self.version,"size":self.size,"mtimeMs":self.mtime});
-        doc["text"] = Value::String(self.text);
-        doc
+        json!(DocumentDto {
+            doc_id: format!("{}:{rel}", r.id),
+            root_id: r.id.clone(),
+            root_name: r.name.clone(),
+            rel_path: rel.to_owned(),
+            name: rel.rsplit('/').next().unwrap().to_owned(),
+            ext: registry::extension(rel),
+            kind: registry::lookup(rel).unwrap().kind.to_owned(),
+            read_only: r.read_only,
+            version: self.version,
+            size: self.size,
+            mtime_ms: self.mtime,
+            text: self.text,
+            source: DocumentSource::Workspace,
+            external_path: None,
+            external_generation: None,
+        })
     }
 }
 
@@ -96,10 +140,59 @@ pub(crate) fn current<'a>(cfg: &'a WorkspaceConfig, id: &'a str) -> Result<Docum
 pub fn read(cfg: &WorkspaceConfig, id: &str) -> Result<Value> {
     Ok(current(cfg, id)?.into_json())
 }
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DocCheck<'a> {
+    doc_id: &'a str,
+    exists: bool,
+    version: Option<String>,
+    mtime_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    read_only: Option<bool>,
+    // Only external checks include size. A missing external file has size: null.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    size: Option<Option<usize>>,
+}
+
+impl DocCheck<'_> {
+    pub(crate) fn response(
+        id: &str,
+        read: impl FnOnce() -> Result<(Vec<u8>, fs::Metadata, bool)>,
+    ) -> Result<Value> {
+        let external = crate::external::is_external_doc_id(id);
+        match read() {
+            Ok((raw, meta, read_only)) => {
+                fileio::validated_text(&raw)?;
+                Ok(json!(DocCheck {
+                    doc_id: id,
+                    exists: true,
+                    version: Some(fileio::digest(&raw)),
+                    mtime_ms: Some(fileio::mtime(&meta)),
+                    read_only: Some(read_only),
+                    size: external.then_some(Some(raw.len())),
+                }))
+            }
+            Err(e) if e.status() == 404 => Ok(json!(DocCheck {
+                doc_id: id,
+                exists: false,
+                version: None,
+                mtime_ms: None,
+                read_only: None,
+                size: external.then_some(None),
+            })),
+            Err(e) => Err(e),
+        }
+    }
+}
+
 pub(crate) fn check(cfg: &WorkspaceConfig, id: &str) -> Result<Value> {
-    let (_, raw, mtime) = read_bytes(cfg, id)?;
-    fileio::validated_text(&raw)?;
-    Ok(json!({"docId":id,"version":fileio::digest(&raw),"mtimeMs":mtime,"exists":true}))
+    DocCheck::response(id, || {
+        let (root, path) = locate(cfg, id, false)?;
+        let (raw, meta) = fileio::read_document(&path)?;
+        let read_only = root.read_only || crate::external::read_only(&path, &meta)?;
+        Ok((raw, meta, read_only))
+    })
 }
 pub fn create(r: &Root, parent: &str, name: &str, content: &str, folder: bool) -> Result<String> {
     if r.read_only {
@@ -146,12 +239,7 @@ pub(crate) fn save_document<'a>(
     if new == old {
         return Document::from_bytes(r, id, &new, fileio::mtime(&path.symlink_metadata()?));
     }
-    if !confirm
-        && !fileio::decode(&old)?.trim().is_empty()
-        && fileio::decode(&new)?.trim().is_empty()
-    {
-        return Err(Error::invalid("清空文档需要明确确认"));
-    }
+    fileio::confirm_empty(&old, &new, confirm)?;
     let tx = history.backup(id, &old)?;
     let mtime = fileio::publish(&path, &new, Publish::Compare(&old))?;
     tx.commit();

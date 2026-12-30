@@ -1,5 +1,5 @@
 import type { Theme } from '../types/ui'
-import type { PostRoutes } from '../types/api'
+import type { DefaultAppMutationResult, DefaultAppState, ExtensionHandlerStatus, PendingExternalFiles, PostRoutes } from '../types/api'
 
 interface RuntimeConnection {
   baseUrl: string
@@ -13,6 +13,7 @@ export type Runtime = RuntimeConnection & (
   | { mode: 'browser' }
   | {
       mode: 'tauri'
+      desktopFiles?: DesktopFiles
       native: {
         showMainWindow?(): Promise<void>
         pickFolder(): Promise<PostRoutes['dialog/pick-folder'][1]>
@@ -21,9 +22,28 @@ export type Runtime = RuntimeConnection & (
     }
 )
 
-type InvokeArgs = RevealTarget | { defaultName?: string }
-type Invoke = <T>(command: string, args?: InvokeArgs) => Promise<T>
+type Invoke = <T>(command: string, args?: Record<string, unknown>) => Promise<T>
 interface ServerInfo { port: number; token: string }
+type EventHandler<T = unknown> = (event: { payload: T }) => void
+type Unlisten = () => void | Promise<void>
+export interface WindowCloseRequest { exitApp: boolean }
+
+export interface DesktopFiles {
+  listenExternalFilesAvailable(receive: () => void): Promise<Unlisten>
+  getPendingExternalFiles(): Promise<PendingExternalFiles>
+  ackExternalFiles(upToSeq: number): Promise<void>
+  setUnsavedExternalState(dirty: boolean): Promise<void>
+  confirmCloseWindow(exitApp: boolean): Promise<void>
+  listenWindowCloseRequested(receive: (request: WindowCloseRequest) => void): Promise<Unlisten>
+  getDefaultAppState(): Promise<DefaultAppState>
+  setDefaultAppExtensions(extensions: string[]): Promise<DefaultAppMutationResult>
+  restoreDefaultAppExtensions(extensions: string[]): Promise<DefaultAppMutationResult>
+  queryCustomExtension(extension: string, remember: boolean): Promise<ExtensionHandlerStatus>
+  removeCustomExtension(extension: string): Promise<DefaultAppState>
+  completeDefaultAppOnboarding(): Promise<DefaultAppState>
+}
+
+export const isDesktop = (runtime?: Runtime): runtime is Extract<Runtime, { mode: 'tauri' }> => runtime?.mode === 'tauri'
 
 export function browserRuntime(baseUrl: string, token: string): Runtime {
   return {
@@ -35,13 +55,14 @@ export function browserRuntime(baseUrl: string, token: string): Runtime {
 
 export async function resolveRuntime(
   host = globalThis as typeof globalThis & {
-    __TAURI_INTERNALS__?: { invoke: Invoke }
-    __TAURI__?: { core: { invoke: Invoke } }
+    __TAURI_INTERNALS__?: { invoke: Invoke; transformCallback?: (callback: EventHandler) => number; unregisterCallback?: (id: number) => void }
+    __TAURI_EVENT_PLUGIN_INTERNALS__?: { unregisterListener(event: string, id: number): void }
+    __TAURI__?: { core: { invoke: Invoke }; event?: { listen(event: string, callback: EventHandler): Promise<Unlisten> } }
   },
 ): Promise<Runtime> {
   const bridge = host.__TAURI__?.core ?? host.__TAURI_INTERNALS__
   if (bridge) {
-    const invoke = async <T>(command: string, ...args: [] | [InvokeArgs]): Promise<T> => {
+    const invoke = async <T>(command: string, ...args: [] | [Record<string, unknown>]): Promise<T> => {
       try {
         return await bridge.invoke<T>(command, ...args)
       } catch (error) {
@@ -52,10 +73,43 @@ export async function resolveRuntime(
     if (!Number.isInteger(port) || port < 1 || port > 65535 || typeof token !== 'string' || !token) {
       throw new Error('桌面宿主返回了无效的服务信息')
     }
+    async function listen<T>(event: string, receive: (payload: T) => void): Promise<Unlisten> {
+      const callback: EventHandler = message => receive(message.payload as T)
+      if (host.__TAURI__?.event) return host.__TAURI__.event.listen(event, callback)
+      const internals = host.__TAURI_INTERNALS__
+      if (!internals?.transformCallback) throw new Error('桌面宿主不支持原生事件')
+      const handler = internals.transformCallback(callback)
+      let eventId: number
+      try {
+        eventId = await invoke('plugin:event|listen', { event, target: { kind: 'Any' }, handler })
+      } catch (error) {
+        internals.unregisterCallback?.(handler)
+        throw error
+      }
+      return async () => {
+        host.__TAURI_EVENT_PLUGIN_INTERNALS__?.unregisterListener(event, eventId)
+        try { await invoke('plugin:event|unlisten', { event, eventId }) }
+        finally { internals.unregisterCallback?.(handler) }
+      }
+    }
     return {
       mode: 'tauri', baseUrl: `http://127.0.0.1:${port}`, token,
       pickSaveBundleFile: defaultName => invoke('pick_save_bundle_file', { defaultName }),
       pickOpenBundleFile: () => invoke('pick_open_bundle_file'),
+      desktopFiles: host.__TAURI__?.event || host.__TAURI_INTERNALS__?.transformCallback ? {
+        listenExternalFilesAvailable: receive => listen('folio://external-files-available', () => receive()),
+        getPendingExternalFiles: () => invoke('get_pending_external_files'),
+        ackExternalFiles: upToSeq => invoke('ack_external_files', { upToSeq }),
+        setUnsavedExternalState: dirty => invoke('set_unsaved_external_state', { dirty }),
+        confirmCloseWindow: exitApp => invoke('confirm_close_window', { exitApp }),
+        listenWindowCloseRequested: receive => listen('folio://window-close-requested', receive),
+        getDefaultAppState: () => invoke('get_default_app_state'),
+        setDefaultAppExtensions: extensions => invoke('set_default_app_extensions', { extensions }),
+        restoreDefaultAppExtensions: extensions => invoke('restore_default_app_extensions', { extensions }),
+        queryCustomExtension: (extension, remember) => invoke('query_custom_extension', { extension, remember }),
+        removeCustomExtension: extension => invoke('remove_custom_extension', { extension }),
+        completeDefaultAppOnboarding: () => invoke('complete_default_app_onboarding'),
+      } : undefined,
       native: {
         showMainWindow: () => invoke('show_main_window'),
         async pickFolder() { return { path: await invoke<string | null>('pick_folder') } },

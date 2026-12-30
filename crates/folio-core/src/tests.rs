@@ -36,6 +36,277 @@ fn version(s: &FolioService, id: &str) -> Value {
 }
 
 #[test]
+fn external_registry_accepts_supported_and_unknown_text_types() {
+    let workspace = TempDir::new().unwrap();
+    let service = open(&workspace);
+    let files = TempDir::new().unwrap();
+    let cases = crate::registry::TYPES.iter().flat_map(|ty| {
+        ty.extensions
+            .iter()
+            .map(move |ext| (format!("note{ext}"), *ext, ty.kind))
+    });
+    assert_eq!(cases.clone().count(), 18);
+    for (name, ext, kind) in cases.chain([
+        ("index.HTML".into(), ".html", "code"),
+        (".env".into(), "", "code"),
+        ("Makefile".into(), "", "code"),
+        ("server.ts".into(), ".ts", "code"),
+    ]) {
+        let path = files.path().join(&name);
+        fs::write(&path, b"hello\r\n").unwrap();
+        let entry = service.register_external_file(path.clone()).unwrap();
+        let canonical = path.canonicalize().unwrap();
+        let digest = fileio::digest(canonical.as_os_str().as_encoded_bytes());
+        assert_eq!(entry.id, format!("ext:{}", &digest[..16]));
+        assert_eq!(entry.name, name);
+        assert_eq!(entry.ext, ext);
+        assert_eq!(entry.kind, kind);
+        assert_eq!(
+            service
+                .register_external_file(files.path().join(".").join(&name))
+                .unwrap()
+                .id,
+            entry.id
+        );
+        let result = run(&service, json!({"Read":{"docId":entry.id}}));
+        assert_eq!(result["doc"]["text"], "hello\n");
+        assert_eq!(result["doc"]["source"], "external");
+        assert_eq!(result["doc"]["externalPath"], entry.display_path);
+        assert_eq!(
+            service.reveal_path(Some(&entry.id), None, None).unwrap(),
+            canonical
+        );
+        assert!(service.unregister_external_file(&entry.id));
+        assert!(!service.unregister_external_file(&entry.id));
+        fail(&service, json!({"Read":{"docId":entry.id}}), 404);
+    }
+    let mut doc = create(&service, "workspace.md", "text");
+    assert_eq!(doc["source"], "workspace");
+    assert!(doc.get("externalPath").is_none());
+    doc.as_object_mut().unwrap().remove("source");
+    let old: crate::DocumentDto = serde_json::from_value(doc).unwrap();
+    assert_eq!(old.source, crate::DocumentSource::Workspace);
+}
+
+#[test]
+fn external_registry_rejects_invalid_and_protected_files() {
+    let workspace = TempDir::new().unwrap();
+    let service = open(&workspace);
+    let files = TempDir::new().unwrap();
+    for (name, bytes, error) in [
+        ("nul.log", b"text\x00".as_slice(), "NUL"),
+        ("binary", b"\xff".as_slice(), "不是 UTF-8"),
+    ] {
+        let path = files.path().join(name);
+        fs::write(&path, bytes).unwrap();
+        assert!(
+            service
+                .register_external_file(path)
+                .unwrap_err()
+                .error
+                .contains(error)
+        );
+    }
+    let large = files.path().join("large.txt");
+    let file = fs::File::create(&large).unwrap();
+    file.set_len(fileio::MAX_BYTES as u64 + 1).unwrap();
+    assert!(
+        service
+            .register_external_file(large)
+            .unwrap_err()
+            .error
+            .contains("过大")
+    );
+    assert!(
+        service
+            .register_external_file(files.path().into())
+            .unwrap_err()
+            .error
+            .contains("普通文件")
+    );
+    assert_eq!(
+        service
+            .register_external_file(files.path().join("missing"))
+            .unwrap_err()
+            .status(),
+        404
+    );
+    let snapshot = workspace.path().join("backups/snapshot.txt");
+    fs::write(&snapshot, b"snapshot").unwrap();
+    for path in [workspace.path().join("data/workspace.json"), snapshot] {
+        let error = service.register_external_file(path).unwrap_err();
+        assert_eq!(error.status(), 400);
+        assert!(error.error.contains("Folio 内部"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn external_registry_checks_special_files_aliases_and_parent_permissions() {
+    use std::os::unix::{
+        ffi::OsStrExt,
+        fs::{PermissionsExt, symlink},
+    };
+
+    let workspace = TempDir::new().unwrap();
+    let service = open(&workspace);
+    let files = TempDir::new().unwrap();
+    let folder = files.path().join("folder");
+    fs::create_dir(&folder).unwrap();
+    let path = folder.join("data.log");
+    fs::write(&path, "original").unwrap();
+    let alias = files.path().join("alias.log");
+    symlink(&path, &alias).unwrap();
+    let entry = service.register_external_file(alias.clone()).unwrap();
+    assert_eq!(
+        service.register_external_file(path.clone()).unwrap().id,
+        entry.id
+    );
+    fs::remove_file(&alias).unwrap();
+    let internal = workspace.path().join("data/workspace.json");
+    symlink(&internal, &alias).unwrap();
+    assert_eq!(
+        service.register_external_file(alias).unwrap_err().status(),
+        400
+    );
+
+    let fifo = files.path().join("pipe");
+    let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    // SAFETY: name points to a live, NUL-terminated path.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    assert!(
+        service
+            .register_external_file(fifo)
+            .unwrap_err()
+            .error
+            .contains("普通文件")
+    );
+
+    let writable = fs::metadata(&folder).unwrap().permissions();
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
+    let read = run(&service, json!({"Read":{"docId":entry.id}}));
+    assert_eq!(read["doc"]["readOnly"], true);
+    assert!(
+        service
+            .register_external_file(path.clone())
+            .unwrap()
+            .read_only
+    );
+    fail(
+        &service,
+        json!({"Save":{"docId":entry.id,"version":read["doc"]["version"],"text":"new"}}),
+        403,
+    );
+    fs::set_permissions(&folder, writable).unwrap();
+
+    fs::write(&path, b"updated\0").unwrap();
+    fail(&service, json!({"Read":{"docId":entry.id}}), 400);
+    fail(&service, json!({"Check":{"docId":entry.id}}), 400);
+    fs::remove_file(&path).unwrap();
+    symlink(&internal, &path).unwrap();
+    fail(&service, json!({"Read":{"docId":entry.id}}), 400);
+    assert_eq!(
+        service
+            .reveal_path(Some(&entry.id), None, None)
+            .unwrap_err()
+            .status(),
+        400
+    );
+}
+
+#[test]
+fn external_saves_compare_and_publish_one_version_at_a_time() {
+    let workspace = TempDir::new().unwrap();
+    let service = Arc::new(open(&workspace));
+    let files = TempDir::new().unwrap();
+    let path = files.path().join("concurrent.log");
+    fs::write(&path, "first").unwrap();
+    let entry = service.register_external_file(path.clone()).unwrap();
+    let version = version(&service, &entry.id);
+    let ready = Arc::new(Barrier::new(2));
+    let writers = ["writer one", "writer two"].map(|text| {
+        let (service, ready) = (service.clone(), ready.clone());
+        let cmd = Command::Save {
+            doc_id: entry.id.clone(),
+            version: version.as_str().unwrap().into(),
+            text: text.into(),
+            confirm_empty: false,
+        };
+        thread::spawn(move || {
+            ready.wait();
+            service.execute(cmd)
+        })
+    });
+    let results = writers.map(|writer| writer.join().unwrap());
+    let saved = results
+        .iter()
+        .find_map(|result| result.as_ref().ok())
+        .unwrap();
+    let error = results
+        .iter()
+        .find_map(|result| result.as_ref().err())
+        .unwrap();
+    assert_eq!(error.status(), 409);
+    assert_eq!(error.details["currentVersion"], saved["doc"]["version"]);
+    assert_eq!(fs::read_to_string(path).unwrap(), saved["doc"]["text"]);
+    let history = SnapshotStore(workspace.path().canonicalize().unwrap());
+    assert_eq!(
+        history.backup(&entry.id, b"first").err().unwrap().status(),
+        400
+    );
+    assert!(!workspace.path().join("backups/docs").exists());
+}
+
+#[test]
+fn workspace_persist_load_and_recovery_strip_external_references() {
+    let workspace = TempDir::new().unwrap();
+    let paths = WorkspacePaths::resolve(Some(workspace.path()), None).unwrap();
+    let mut cfg = WorkspaceConfig::load(&paths).unwrap();
+    let id = "ext:deadbeef12345678";
+    let local = "default:keep.md";
+    cfg.starred_docs = vec![id.into(), local.into()];
+    cfg.recent_docs = cfg.starred_docs.clone();
+    cfg.doc_prefs.insert(
+        id.into(),
+        serde_json::from_value(json!({"stars":["x"]})).unwrap(),
+    );
+    cfg.preferences
+        .insert("openTabs".into(), json!([id, local]));
+    cfg.preferences
+        .insert("pinnedTabs".into(), json!([id, local]));
+    cfg.preferences.insert("lastDocId".into(), json!(id));
+    cfg.preferences
+        .insert("future".into(), json!({"keep":true}));
+    let primary = paths.data.join("workspace.json");
+    let backup = paths.data.join("workspace.json.bak");
+    let dirty = serde_json::to_vec(&cfg).unwrap();
+    let verify = |raw: &[u8]| {
+        let result: Value = serde_json::from_slice(raw).unwrap();
+        assert_eq!(result["schemaVersion"], 2);
+        assert_eq!(result["starredDocs"], json!([local]));
+        assert_eq!(result["recentDocs"], json!([local]));
+        assert_eq!(result["preferences"]["openTabs"], json!([local]));
+        assert_eq!(result["preferences"]["pinnedTabs"], json!([local]));
+        assert_eq!(result["preferences"]["lastDocId"], Value::Null);
+        assert_eq!(result["preferences"]["future"], json!({"keep":true}));
+        assert!(result["docPrefs"].get(id).is_none());
+        assert!(!String::from_utf8_lossy(raw).contains(id));
+    };
+
+    cfg.persist(&paths).unwrap();
+    verify(&fs::read(&primary).unwrap());
+    fs::write(&primary, &dirty).unwrap();
+    verify(&serde_json::to_vec(&WorkspaceConfig::load(&paths).unwrap()).unwrap());
+    verify(&fs::read(&primary).unwrap());
+    verify(&fs::read(&backup).unwrap());
+    fs::write(&backup, &dirty).unwrap();
+    fs::write(&primary, b"{broken").unwrap();
+    verify(&serde_json::to_vec(&WorkspaceConfig::load(&paths).unwrap()).unwrap());
+    verify(&fs::read(&primary).unwrap());
+    verify(&fs::read(&backup).unwrap());
+}
+
+#[test]
 fn portable_and_legacy_initialization() {
     let t = TempDir::new().unwrap();
     let s = open(&t);
@@ -241,7 +512,7 @@ fn bytes_versions_empty_and_restore() {
     assert_eq!(
         run(&s, json!({"Check":{"docId":id}})),
         json!({
-            "docId":id,"exists":true,"version":new["doc"]["version"],"mtimeMs":new["doc"]["mtimeMs"]
+            "docId":id,"exists":true,"readOnly":false,"version":new["doc"]["version"],"mtimeMs":new["doc"]["mtimeMs"]
         })
     );
     assert_eq!(fs::read(&p).unwrap(), b"\xef\xbb\xbfchanged\r\n");
@@ -2256,4 +2527,267 @@ fn watcher_catches_a_burst_and_the_next_edit() {
     fs::write(notes.join("burst-549.md"), "later").unwrap();
     fs::remove_file(notes.join("burst-0.md")).unwrap();
     wait_for(548);
+}
+
+#[test]
+fn external_live_mount_policy_applies_to_both_ids_without_content_changes() {
+    let workspace = TempDir::new().unwrap();
+    let service = open(&workspace);
+    let mount = TempDir::new().unwrap();
+    let path = mount.path().join("note.md");
+    fs::write(&path, "original").unwrap();
+    let root = run(
+        &service,
+        json!({"AddRoot":{"path":mount.path(),"readOnly":true}}),
+    )["root"]["id"]
+        .take();
+    let mounted = format!("{}:note.md", root.as_str().unwrap());
+    let entry = service.register_external_file(path.clone()).unwrap();
+    assert!(entry.read_only);
+    let version = fileio::digest(b"original");
+    let save = json!({"Save":{"docId":entry.id,"version":version,"text":"changed"}});
+    for read_only in [true, false, true] {
+        run(
+            &service,
+            json!({"UpdateRoot":{"rootId":root,"readOnly":read_only}}),
+        );
+        for id in [&mounted, &entry.id] {
+            let check = run(&service, json!({"Check":{"docId":id}}));
+            assert_eq!(check["version"], version);
+            assert_eq!(check["readOnly"], read_only);
+            assert_eq!(
+                run(&service, json!({"Read":{"docId":id}}))["doc"]["readOnly"],
+                read_only
+            );
+        }
+        if read_only {
+            fail(&service, save.clone(), 403);
+        }
+    }
+    assert_eq!(fs::read(&path).unwrap(), b"original");
+    run(&service, json!({"RemoveRoot":{"rootId":root}}));
+    assert_eq!(run(&service, save)["doc"]["text"], "changed");
+}
+
+#[test]
+fn external_and_workspace_saves_share_a_single_version_check() {
+    let workspace = TempDir::new().unwrap();
+    let service = Arc::new(open(&workspace));
+    let doc = create(&service, "race.md", "original");
+    let path = workspace.path().join("notes/race.md");
+    let entry = service.register_external_file(path.clone()).unwrap();
+    let ready = Arc::new(Barrier::new(2));
+    let writers = [doc["docId"].as_str().unwrap().to_owned(), entry.id].map(|doc_id| {
+        let (service, ready) = (service.clone(), ready.clone());
+        let cmd = Command::Save {
+            text: doc_id.clone(),
+            doc_id,
+            version: fileio::digest(b"original"),
+            confirm_empty: false,
+        };
+        thread::spawn(move || {
+            ready.wait();
+            service.execute(cmd)
+        })
+    });
+    let results = writers.map(|writer| writer.join().unwrap());
+    let saved = results.iter().find_map(|r| r.as_ref().ok()).unwrap();
+    let error = results.iter().find_map(|r| r.as_ref().err()).unwrap();
+    assert_eq!(error.status(), 409);
+    assert_eq!(error.details["currentVersion"], saved["doc"]["version"]);
+    assert_eq!(fs::read_to_string(path).unwrap(), saved["doc"]["text"]);
+}
+
+#[test]
+fn external_assets_are_protected_even_when_created_after_startup() {
+    let workspace = TempDir::new().unwrap();
+    let service = open(&workspace);
+    let assets = workspace.path().join("assets");
+    let files = TempDir::new().unwrap();
+    let path = files.path().join("ordinary.txt");
+    fs::write(&path, "ok").unwrap();
+    service.register_external_file(path).unwrap();
+    fs::create_dir_all(&assets).unwrap();
+    let index = assets.join("index.json");
+    fs::write(&index, "{}").unwrap();
+    assert_eq!(
+        service.register_external_file(index).unwrap_err().status(),
+        400
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn external_revalidates_file_permissions_links_and_ancestors() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let workspace = TempDir::new().unwrap();
+    let service = open(&workspace);
+    let files = TempDir::new().unwrap();
+    let folder = files.path().join("folder");
+    fs::create_dir(&folder).unwrap();
+    let path = folder.join("workspace.json");
+    fs::write(&path, "ok").unwrap();
+    let entry = service.register_external_file(path.clone()).unwrap();
+    let id = entry.id;
+    let save = json!({"Save":{"docId":id,"version":fileio::digest(b"ok"),"text":"no"}});
+    for (mode, expected) in [(0o444, true), (0o644, false)] {
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        let check = run(&service, json!({"Check":{"docId":id}}));
+        assert_eq!(check["version"], fileio::digest(b"ok"));
+        assert_eq!(check["readOnly"], expected);
+        if expected {
+            fail(&service, save.clone(), 403);
+            assert!(
+                service
+                    .register_external_file(path.clone())
+                    .unwrap()
+                    .read_only
+            );
+        }
+    }
+    let data = workspace.path().join("data");
+    let internal = data.join("workspace.json");
+    let before = fs::read(&internal).unwrap();
+    fs::remove_file(&path).unwrap();
+    fs::hard_link(&internal, &path).unwrap();
+    assert_eq!(
+        service
+            .register_external_file(path.clone())
+            .unwrap_err()
+            .error,
+        "不支持直接打开多重硬链接文件"
+    );
+    for linked in [true, false] {
+        if !linked {
+            fs::remove_file(&path).unwrap();
+            fs::remove_dir(&folder).unwrap();
+            symlink(&data, &folder).unwrap();
+        }
+        fail(&service, json!({"Read":{"docId":id}}), 400);
+        fail(&service, json!({"Check":{"docId":id}}), 400);
+        fail(&service, save.clone(), 400);
+        assert_eq!(
+            service
+                .reveal_path(Some(&id), None, None)
+                .unwrap_err()
+                .status(),
+            400
+        );
+        assert_eq!(fs::read(&internal).unwrap(), before);
+    }
+}
+
+#[test]
+fn navigation_cleans_invalid_elements_on_load_and_update() {
+    let workspace = TempDir::new().unwrap();
+    let paths = WorkspacePaths::resolve(Some(workspace.path()), None).unwrap();
+    let mut cfg = WorkspaceConfig::load(&paths).unwrap();
+    let mixed = json!([false,null,"default:a.md",123,{"id":"ext:x"},["ext:x"],"ext:x"]);
+    cfg.preferences.insert("openTabs".into(), mixed.clone());
+    cfg.preferences
+        .insert("pinnedTabs".into(), json!({"id":"ext:x"}));
+    cfg.preferences.insert("lastDocId".into(), json!(["ext:x"]));
+    let path = paths.data.join("workspace.json");
+    fs::write(&path, serde_json::to_vec(&cfg).unwrap()).unwrap();
+    let mut cfg = WorkspaceConfig::load(&paths).unwrap();
+    assert_eq!(cfg.preferences["openTabs"], json!(["default:a.md"]));
+    assert_eq!(cfg.preferences["pinnedTabs"], json!([]));
+    assert_eq!(cfg.preferences["lastDocId"], Value::Null);
+    assert!(!fs::read_to_string(path).unwrap().contains("ext:"));
+    let patch = |prefs: Value| serde_json::from_value(json!({"preferences":prefs})).unwrap();
+    cfg.patch(patch(json!({"pinnedTabs":mixed,"openTabs":mixed})))
+        .unwrap();
+    for key in ["openTabs", "pinnedTabs"] {
+        assert_eq!(cfg.preferences[key], json!(["default:a.md"]));
+        assert_eq!(cfg.patch(patch(json!({key:42}))).unwrap_err().status(), 400);
+    }
+    assert_eq!(
+        cfg.patch(patch(json!({"lastDocId":{}})))
+            .unwrap_err()
+            .status(),
+        400
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn external_publication_and_cleanup_stay_in_the_pinned_parent() {
+    use std::os::unix::fs::symlink;
+    let temp = TempDir::new().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let parent = base.join("parent");
+    let moved = base.join("moved");
+    let other = base.join("other");
+    for dir in [&parent, &other] {
+        fs::create_dir(dir).unwrap();
+        fs::write(dir.join("a.txt"), "old").unwrap();
+    }
+    let dir = fileio::Directory::open(&parent).unwrap();
+    let mode = fs::metadata(parent.join("a.txt")).unwrap().permissions();
+    let publish = |reject: bool| {
+        dir.replace("a.txt".as_ref(), b"new", mode.clone(), || {
+            fs::rename(&parent, &moved).unwrap();
+            symlink(&other, &parent).unwrap();
+            if reject {
+                return Err(crate::FolioError::stale(None));
+            }
+            Ok(())
+        })
+    };
+    assert_eq!(publish(true).unwrap_err().status(), 409);
+    assert_eq!(fs::read_dir(&moved).unwrap().count(), 1);
+    assert_eq!(fs::read(moved.join("a.txt")).unwrap(), b"old");
+    fs::remove_file(&parent).unwrap();
+    fs::rename(&moved, &parent).unwrap();
+    publish(false).unwrap();
+    assert_eq!(fs::read(moved.join("a.txt")).unwrap(), b"new");
+    assert_eq!(fs::read(other.join("a.txt")).unwrap(), b"old");
+    assert_eq!(fs::read_dir(&other).unwrap().count(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn external_write_access_checks_the_callers_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let workspace = TempDir::new().unwrap();
+    let files = TempDir::new().unwrap();
+    let service = open(&workspace);
+    let path = files.path().join("mode.md");
+    fs::write(&path, "ok").unwrap();
+    // Owner can only read, group can write. A privileged test runner may still write.
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o464)).unwrap();
+    assert!(!path.metadata().unwrap().permissions().readonly());
+    let denied = fs::OpenOptions::new().write(true).open(&path).is_err();
+    let entry = service.register_external_file(path).unwrap();
+    assert_eq!(entry.read_only, denied);
+    let check = run(&service, json!({"Check":{"docId":entry.id}}));
+    assert_eq!(check["readOnly"], denied);
+}
+
+#[cfg(unix)]
+#[test]
+fn external_publish_rejects_substituted_staging_entry() {
+    let temp = TempDir::new().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let path = base.join("a.txt");
+    fs::write(&path, "old").unwrap();
+    let dir = fileio::Directory::open(&base).unwrap();
+    let result = dir.replace(
+        "a.txt".as_ref(),
+        b"new",
+        path.metadata().unwrap().permissions(),
+        || {
+            let staged = fs::read_dir(&base)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .find(|p| p != &path)
+                .unwrap();
+            fs::remove_file(&staged).unwrap();
+            fs::write(staged, "other").unwrap();
+            Ok(())
+        },
+    );
+    assert_eq!(result.unwrap_err().status(), 409);
+    assert_eq!(fs::read(path).unwrap(), b"old");
+    assert_eq!(fs::read_dir(&base).unwrap().count(), 2);
 }

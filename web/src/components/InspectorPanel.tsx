@@ -1,5 +1,6 @@
 import { AlignLeft, FileText, Link2, PanelRightClose } from 'lucide-react'
-import { documentName, useWorkbench } from '../store/workbenchStore'
+import { displayExternalPath, documentName, useWorkbench } from '../store/workbenchStore'
+import { isExternalDocId } from '../types/api'
 import { useShallow } from 'zustand/react/shallow'
 import { useDocumentPreview } from './DocumentPreview'
 import { OutlinePanel } from '../features/outline/OutlinePanel'
@@ -26,7 +27,8 @@ export function InspectorPanel({ compact }: { compact: boolean }) {
   const openDoc = useWorkbench(state => state.openDoc)
   const docTypes = useWorkbench(state => state.docTypes)
   if (!prefs.outlineOpen && (!compact || compactPanel !== 'inspector')) return <aside id="folio-inspector" hidden />
-  const selected = prefs.inspectorTab
+  const external = isExternalDocId(tab?.id)
+  const selected = external && prefs.inspectorTab === 'backlinks' ? 'outline' : prefs.inspectorTab
   const result = tab?.document
   const doc = result?.doc
   return <aside id="folio-inspector" className="inspector panel" hidden={compact && compactPanel !== 'inspector'} inert={zenMode} aria-hidden={zenMode || undefined} aria-label="检查器">
@@ -36,7 +38,7 @@ export function InspectorPanel({ compact }: { compact: boolean }) {
       <button type="button" className="icon-button" data-drawer-close data-tooltip="隐藏检查器" data-tooltip-shortcut="⌘\" aria-label="隐藏检查器" onClick={() => togglePanel('inspector')}><PanelRightClose /></button>
     </div>
     <div className="inspector-tabs" aria-label="检查器视图">
-      {tabs.map(({ id, label, Icon }) => <button key={id} type="button" aria-pressed={selected === id}
+      {tabs.filter(({ id }) => !external || id !== 'backlinks').map(({ id, label, Icon }) => <button key={id} type="button" aria-pressed={selected === id}
         onClick={() => setPrefs({ inspectorTab: id })}><Icon />{label}
         {id === 'backlinks' && !!result?.backlinks.length && <span className="row-count">{result.backlinks.length}</span>}</button>)}
     </div>
@@ -54,6 +56,7 @@ export function InspectorPanel({ compact }: { compact: boolean }) {
         {selected === 'info' && <>
           <dl className="document-info">
             <dt>名称</dt><dd>{documentName(tab)}</dd>
+            {external && doc.externalPath && <><dt>路径</dt><dd className="external-document-info-path">{displayExternalPath(doc.externalPath)}</dd></>}
             <dt>类型</dt><dd>{docTypes.find(type => type.kind === doc.kind)?.label ?? doc.kind}</dd>
             <dt>大小</dt><dd>{new Intl.NumberFormat('zh-CN').format(doc.size)} B</dd>
             <dt>行数</dt><dd>{stats.lines}</dd>

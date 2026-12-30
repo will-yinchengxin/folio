@@ -102,6 +102,9 @@ pub fn mount(path: &Path) -> Result<PathBuf> {
     }
     let p = path.canonicalize()?;
     safe_root(&p)?;
+    if !p.metadata()?.is_dir() {
+        return Err(Error::invalid("只能挂载目录"));
+    }
     fs::read_dir(&p)?;
     Ok(p)
 }

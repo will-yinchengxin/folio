@@ -1,9 +1,11 @@
 use crate::{
-    FolioError as Error, Result, WorkspaceConfig, WorkspaceEvent, WorkspacePaths,
+    DocumentDto, ExternalFileEntry, FolioError as Error, Result, WorkspaceConfig, WorkspaceEvent,
+    WorkspacePaths,
     assets::{self, AssetReferences, AssetStore},
     bundle::{
         self, Bundle, BundleEntryTargetRequest, BundleExportRequest, BundleSource, ConflictPolicy,
     },
+    external::{ExternalFileRegistry, is_external_doc_id, require_workspace_doc},
     fileio,
     history::{self, SnapshotStore},
     indexer::{Search, Tasks, WorkspaceIndex, collect_strict_asset_references},
@@ -89,6 +91,10 @@ pub enum Command {
     },
     Check {
         doc_id: String,
+    },
+    CloseExternal {
+        doc_id: String,
+        generation: Option<u64>,
     },
     Save {
         doc_id: String,
@@ -241,6 +247,7 @@ pub struct FolioService {
     history: SnapshotStore,
     trash: TrashStore,
     assets: AssetStore,
+    external: ExternalFileRegistry,
 }
 impl FolioService {
     pub fn open(paths: WorkspacePaths) -> Result<Self> {
@@ -259,11 +266,18 @@ impl FolioService {
             history: SnapshotStore(paths.base.clone()),
             trash: TrashStore(paths.base.clone()),
             assets: AssetStore::new(paths.base.clone()),
+            external: ExternalFileRegistry::new(&paths),
             paths,
         })
     }
     pub fn subscribe(&self) -> broadcast::Receiver<WorkspaceEvent> {
         self.shared.events.subscribe()
+    }
+    pub fn register_external_file(&self, path: PathBuf) -> Result<ExternalFileEntry> {
+        self.external.register(path, &self.shared.state.read().cfg)
+    }
+    pub fn unregister_external_file(&self, doc_id: &str) -> bool {
+        self.external.unregister(doc_id, None)
     }
     pub fn export_markdown(
         &self,
@@ -291,6 +305,9 @@ impl FolioService {
         root: Option<&str>,
         folder: Option<&str>,
     ) -> Result<PathBuf> {
+        if let Some(id) = doc.filter(|id| is_external_doc_id(id)) {
+            return self.external.reveal_path(id);
+        }
         let state = self.shared.state.read();
         if let Some(id) = doc {
             return Ok(storage::locate(&state.cfg, id, false)?.1);
@@ -315,8 +332,51 @@ impl FolioService {
         result["doc"] = doc;
         Ok(result)
     }
+    fn external_document(doc: DocumentDto) -> Value {
+        let metadata = if doc.kind == "code" {
+            json!({"frontmatter":{},"tags":[],"links":[],"tasks":[]})
+        } else {
+            json!(metadata::for_index(&doc.text, &doc.kind))
+        };
+        json!({"doc":doc,"docPrefs":{},"metadata":metadata,"backlinks":[]})
+    }
     pub fn execute(&self, cmd: Command) -> Result<Value> {
         use Command::*;
+        let cmd = match cmd {
+            Read {
+                doc_id,
+                image_path: None,
+            } if is_external_doc_id(&doc_id) => {
+                let doc = self.external.read(&doc_id, &self.shared.state.read().cfg)?;
+                return Ok(Self::external_document(doc));
+            }
+            Check { doc_id } if is_external_doc_id(&doc_id) => {
+                return self.external.check(&doc_id, &self.shared.state.read().cfg);
+            }
+            Save {
+                doc_id,
+                version,
+                text,
+                confirm_empty,
+            } if is_external_doc_id(&doc_id) => {
+                // The same path may also have a workspace ID. Serialize the whole
+                // compare/publish with workspace mutations, without updating workspace state.
+                let doc = self.external.save(
+                    &doc_id,
+                    &version,
+                    &text,
+                    confirm_empty,
+                    &self.shared.state.write().cfg,
+                )?;
+                return Ok(Self::external_document(doc));
+            }
+            CloseExternal { doc_id, generation } => {
+                return Ok(
+                    json!({"ok":true,"closed":self.external.unregister(&doc_id,generation)}),
+                );
+            }
+            cmd => cmd,
+        };
         let s = self.shared.state.read();
         let cfg = &s.cfg;
         let idx = &s.index;
@@ -401,13 +461,7 @@ impl FolioService {
                 }
             }
             Read { doc_id, .. } => self.document(&s, &doc_id, storage::read(cfg, &doc_id)?),
-            Check { doc_id } => match storage::check(cfg, &doc_id) {
-                Ok(check) => Ok(check),
-                Err(e) if e.status() == 404 => {
-                    Ok(json!({"docId":doc_id,"version":null,"mtimeMs":null,"exists":false}))
-                }
-                Err(e) => Err(e),
-            },
+            Check { doc_id } => storage::check(cfg, &doc_id),
             History { doc_id } => {
                 storage::locate(cfg, &doc_id, false)?;
                 Ok(json!({"docId":doc_id,"snapshots":self.history.list(&doc_id)?}))
@@ -460,7 +514,12 @@ impl FolioService {
             ResolveLink {
                 target,
                 from_doc_id,
-            } => Ok(idx.resolve(&target, from_doc_id.as_deref())),
+            } => {
+                if let Some(id) = &from_doc_id {
+                    require_workspace_doc(id)?;
+                }
+                Ok(idx.resolve(&target, from_doc_id.as_deref()))
+            }
             TrashList {} => Ok(json!({"items":self.trash.list()?})),
             cmd => {
                 drop(s);

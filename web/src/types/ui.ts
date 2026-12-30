@@ -1,6 +1,6 @@
 import type { ResolvedThemeId } from '../theme/catalog'
 import type { Draft } from '../store/drafts'
-import type { AssetItem, BundleExportItem, DocumentResult, Fields, FolderLocation, TrashItem } from './api'
+import type { AssetItem, BundleExportItem, DefaultAppState, DocumentResult, Fields, FolderLocation, TrashItem } from './api'
 
 export type RailView = 'files' | 'tags' | 'tasks' | 'assets' | 'trash'
 export type InspectorTab = 'outline' | 'backlinks' | 'info'
@@ -8,6 +8,7 @@ export type ViewMode = 'read' | 'edit' | 'split'
 export type Theme = 'auto' | ResolvedThemeId
 export type FontSize = 'sm' | 'md' | 'lg'
 export type ContentWidth = 'narrow' | 'comfortable' | 'wide'
+export type PreferencesTab = 'appearance' | 'defaultApps'
 export type TreeTarget = FolderLocation & { name: string; docId?: string; root?: boolean }
 export interface Cursor { line: number; column: number }
 export interface ContentTarget { docId: string; line: number; sequence: number }
@@ -23,6 +24,8 @@ export interface InlineEdit {
 export interface Tab {
   id: string
   pinned?: boolean
+  externalFile?: { path: string; name: string | null }
+  externalGeneration?: number
   editorRevision?: number
   document: DocumentResult | null
   text: string
@@ -53,7 +56,8 @@ export type ModalState =
   | { type: 'mount' }
   | { type: 'bundle-export'; selection?: BundleExportItem }
   | { type: 'bundle-import' }
-  | { type: 'prefs' }
+  | { type: 'prefs'; tab?: PreferencesTab }
+  | { type: 'defaultAppsOnboarding'; state: DefaultAppState }
   | { type: 'palette' }
   | { type: 'shortcuts' }
   | { type: 'empty-trash' }

@@ -40,6 +40,7 @@ pub struct ServerHandle {
     pub token: String,
     pub bootstrap_code: Option<String>,
     pub shutdown: watch::Sender<bool>,
+    pub service: Arc<FolioService>,
     task: JoinHandle<std::io::Result<()>>,
 }
 impl ServerHandle {
@@ -148,9 +149,10 @@ pub async fn start_server(config: ServerConfig) -> folio_core::Result<ServerHand
     })
     .await
     .map_err(|e| FolioError::io(e.to_string()))??;
+    let service = Arc::new(service);
     let (shutdown, mut stop) = watch::channel(false);
     let (app, bootstrap_code) = prepare_router(
-        Arc::new(service),
+        Arc::clone(&service),
         port,
         token.clone(),
         config.web_dir,
@@ -169,6 +171,7 @@ pub async fn start_server(config: ServerConfig) -> folio_core::Result<ServerHand
         token,
         bootstrap_code,
         shutdown,
+        service,
         task,
     })
 }
@@ -179,12 +182,15 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_bounds_stalled_connections() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = WorkspacePaths::resolve(Some(dir.path()), None).unwrap();
         let handle = ServerHandle {
             addr: "127.0.0.1:0".parse().unwrap(),
             port: 0,
             token: String::new(),
             bootstrap_code: None,
             shutdown: watch::channel(false).0,
+            service: Arc::new(FolioService::open(paths).unwrap()),
             task: tokio::spawn(std::future::pending()),
         };
         let result = tokio::time::timeout(std::time::Duration::from_secs(5), handle.shutdown())

@@ -4,6 +4,7 @@ import { TabPopup, type TabPopupAnchor } from './TabPopup'
 import { filterTree, matchesName, visibleRows, type Node, type TreeRow } from './fileTreeModel'
 import type { CSSProperties, DragEvent as ReactDragEvent, MouseEvent as ReactMouseEvent, KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { errorMessage, parentPath, useWorkbench, useWorkbenchStore } from '../store/workbenchStore'
+import { isExternalDocId } from '../types/api'
 import type { BundleExportItem, FileNode, FolderLocation, RootNode } from '../types/api'
 import type { ModalState, TreeTarget } from '../types/ui'
 
@@ -48,7 +49,7 @@ function bundleSelection(node: Node): BundleExportItem {
 interface Menu extends TabPopupAnchor { target: TreeTarget; selection: BundleExportItem; writable: boolean }
 export function FileTree() {
   const tree = useWorkbench(state => state.tree)
-  const active = useWorkbench(state => state.activeDocId)
+  const active = useWorkbench(state => isExternalDocId(state.activeDocId) ? null : state.activeDocId)
   const stars = useWorkbench(state => state.stars)
   const recent = useWorkbench(state => state.recent)
   const focusFolder = useWorkbench(state => state.treeFocus)

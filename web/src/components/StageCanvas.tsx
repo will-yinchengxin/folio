@@ -5,6 +5,7 @@ import { MarkdownReader } from '../features/reader/MarkdownReader'
 import { createScrollSync, type EditorActivity, type ScrollSyncController } from '../features/reader/scrollSync'
 import type { ViewportHandoff } from '../store/documentMemory'
 import { useWorkbench, useWorkbenchStore } from '../store/workbenchStore'
+import { isExternalDocId } from '../types/api'
 import type { ContentTarget, TreeTarget, ViewMode } from '../types/ui'
 import { renderDocument } from '../utils/document'
 import { useDocumentPreview } from './DocumentPreview'
@@ -155,7 +156,7 @@ function PrintDocument({ docId }: { docId: string }) {
       if (!tab || !doc) return
       const version = ++revision
       const content = renderDocument(tab.text, doc.kind, {
-        ext: doc.ext, assetUrl: path => assetUrl(docId, path),
+        ext: doc.ext, assetUrl: isExternalDocId(docId) ? undefined : path => assetUrl(docId, path),
       })
       element.innerHTML = content.html
       void content.enhanced?.then(result => {

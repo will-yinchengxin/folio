@@ -1,3 +1,4 @@
+import { isExternalDocId } from '../types/api'
 import type { DocKind } from '../types/api'
 import { copyRichText } from './clipboard'
 import { documentName, errorMessage, type Workbench } from '../store/workbenchStore'
@@ -13,11 +14,11 @@ export function shareActions(docId: string, kind: DocKind, getState: () => Expor
       const doc = tab?.document?.doc
       if (!tab || !doc) return
       const html = import('./export').then(({ buildRichTextHtml }) =>
-        buildRichTextHtml(tab.text, doc.kind, path => readImage(docId, path), doc.ext))
+        buildRichTextHtml(tab.text, doc.kind, isExternalDocId(docId) ? undefined : path => readImage(docId, path), doc.ext))
       await copyRichText(html, tab.text, notify)
     },
   }]
-  if (kind === 'markdown' || kind === 'structured-txt') actions.push({
+  if (!isExternalDocId(docId) && (kind === 'markdown' || kind === 'structured-txt')) actions.push({
     label: '导出标准 Markdown (.zip)', alias: 'export markdown zip portable assets', enabled: true,
     run: async () => {
       const { tabs, api, notify } = getState()
@@ -38,7 +39,7 @@ export async function exportTab(docId: string, getState: () => ExportStore) {
   if (!tab || !doc) return
   try {
     const { downloadHtml } = await import('./export')
-    await downloadHtml(documentName(tab), tab.text, doc.kind, path => readImage(docId, path), doc.ext)
+    await downloadHtml(documentName(tab), tab.text, doc.kind, isExternalDocId(docId) ? undefined : path => readImage(docId, path), doc.ext)
   } catch (error) { notify(errorMessage(error)) }
 }
 
@@ -48,7 +49,7 @@ export async function printTab(docId: string, getState: () => Workbench) {
   const doc = tab?.document?.doc
   if (!tab || !doc) return
   const snapshot = { docId, title: documentName(tab), text: tab.text, kind: doc.kind, ext: doc.ext,
-    theme: prefs.theme, bootstrapEpoch, assetUrl }
+    theme: prefs.theme, bootstrapEpoch, assetUrl: isExternalDocId(docId) ? undefined : assetUrl }
   try {
     const { printPdf } = await import('./export')
     await printPdf(snapshot, () => getState().bootstrapEpoch === snapshot.bootstrapEpoch)

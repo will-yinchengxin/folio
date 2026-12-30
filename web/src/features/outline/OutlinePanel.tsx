@@ -1,6 +1,7 @@
 import { ArrowDown, ArrowUp, ChevronRight, GripVertical, RotateCcw, Star } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState, type PointerEvent } from 'react'
 import { useWorkbench, useWorkbenchStore } from '../../store/workbenchStore'
+import { isExternalDoc } from '../../types/api'
 import type { Tab } from '../../types/ui'
 import type { Section } from './outlineParser'
 import { keys, moveSection, restoreOrder } from './sectionReorder'
@@ -40,9 +41,10 @@ export function OutlinePanel({ tab, sections, current }: { tab: Pick<Tab, 'id' |
   while (hidden.has(active)) active = sections[active].parent ?? -1
   useEffect(() => { activeRef.current?.scrollIntoView?.({ block: 'nearest' }) }, [active])
   const { doc, docPrefs } = tab.document!
+  const external = isExternalDoc(doc)
   const prefs = tab.pendingOrder ?? docPrefs
   const stars = keys(prefs.stars)
-  const canMove = !doc.readOnly && doc.kind !== 'code' && !starred && !tab.externalChanged
+  const canMove = !external && !doc.readOnly && doc.kind !== 'code' && !starred && !tab.externalChanged
   const locked = !current || changing || tab.saving || !!tab.inline
   const { notify, commitText, setDocPrefs, jumpTo } = store.getState()
   const groups = useMemo(() => {
@@ -114,9 +116,9 @@ export function OutlinePanel({ tab, sections, current }: { tab: Pick<Tab, 'id' |
 
   if (!sections.length) return <p className="panel-empty">此文档没有标题</p>
   return <>
-    <div className="outline-tools toolbar">
-      <button type="button" className="text-button" aria-pressed={starred} onClick={() => setStarred(!starred)}>
-        <Star /> 仅收藏 · {stars.length}</button>
+    {(!external || parents.size > 0) && <div className="outline-tools toolbar">
+      {!external && <button type="button" className="text-button" aria-pressed={starred} onClick={() => setStarred(!starred)}>
+        <Star /> 仅收藏 · {stars.length}</button>}
       {!starred && parents.size > 0 && <>
         <button type="button" className="text-button" disabled={[...parents].every(i => collapsed.has(sections[i].key))}
           onClick={() => setCollapsed(new Set([...parents].map(i => sections[i].key)))}>全部折叠</button>
@@ -125,7 +127,7 @@ export function OutlinePanel({ tab, sections, current }: { tab: Pick<Tab, 'id' |
       </>}
       {canMove && !!keys(prefs.originalOrder).length && <button type="button" disabled={locked} className="text-button"
         onClick={() => void reorder()}><RotateCcw /> 恢复原序</button>}
-    </div>
+    </div>}
     <ul className="outline-list">
       {sections.map((s, i) => {
         const marked = stars.includes(s.key)
@@ -166,9 +168,9 @@ export function OutlinePanel({ tab, sections, current }: { tab: Pick<Tab, 'id' |
             <button type="button" className="icon-button" data-tooltip="下移" data-tooltip-shortcut="⌥↓" aria-label={'下移 ' + s.text} disabled={locked || down === undefined}
               onClick={() => void reorder(i, down)}><ArrowDown /></button>
           </span>}
-          <button type="button" className="icon-button" data-tooltip={marked ? '取消收藏章节' : '收藏章节'}
+          {!external && <button type="button" className="icon-button" data-tooltip={marked ? '取消收藏章节' : '收藏章节'}
             aria-label={'收藏章节 ' + s.text} aria-pressed={marked}
-            disabled={tab.saving || !current || !!tab.pendingOrder} onClick={() => setDocPrefs(tab.id, { stars: marked ? stars.filter(k => k !== s.key) : [...stars, s.key] })}><Star /></button>
+            disabled={tab.saving || !current || !!tab.pendingOrder} onClick={() => setDocPrefs(tab.id, { stars: marked ? stars.filter(k => k !== s.key) : [...stars, s.key] })}><Star /></button>}
         </li>
       })}
     </ul>

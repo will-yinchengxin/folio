@@ -1,3 +1,4 @@
+import { isExternalDocId } from '../../types/api'
 import { Copy, ImagePlus, Pencil, Plus, Trash2 } from 'lucide-react'
 import { memo, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type KeyboardEvent } from 'react'
 import { useShallow } from 'zustand/react/shallow'
@@ -127,7 +128,8 @@ export function ReaderActions({ article, content, docId, text }: {
       change={edit => setInline(docId, edit)} save={() => submit(inline)} />, editorHost || slots.footer)}
     {deletion && <Dialog title={deletion.target.entry ? '删除该行' : '删除本段'} close={() => setDeletion(undefined)}>
       <div className="dialog-body"><p>确定从原文件删除「{deletion.target.label}」
-        {deletion.target.entry ? '' : '及其全部内容（包含子章节）'}？保存前将创建历史快照。</p></div>
+        {deletion.target.entry ? '' : '及其全部内容（包含子章节）'}？{isExternalDocId(docId)
+          ? '将直接修改原文件，不会创建历史快照。' : '保存前将创建历史快照。'}</p></div>
       <footer className="dialog-actions">
         <button className="button" data-initial-focus onClick={() => setDeletion(undefined)}>取消</button>
         <button className="button danger" disabled={locked || deletion.source !== text} onClick={() => remove(deletion.target)}>确认删除</button>
@@ -164,7 +166,7 @@ function InlineEditor({ docId, kind, edit, locked, change, save }: {
   const [uploading, setUploading] = useState(false)
   const { mode, value, title } = edit
   const single = mode === 'line' && edit.start === edit.end
-  const canImage = !locked && supportsImages(kind)
+  const canImage = !locked && !isExternalDocId(docId) && supportsImages(kind)
   const invalid = locked || uploading || (mode === 'new' && !title.trim()) || (mode === 'append' && !value.trim())
 
   async function attachImages(files: File[]) {
@@ -261,7 +263,9 @@ function InlineEditor({ docId, kind, edit, locked, change, save }: {
       onChange={e => change({ ...edit, value: e.target.value })} /> :
       <textarea ref={node => { fieldRef.current = node }} autoFocus={mode !== 'new'} aria-label={mode === 'append' ? '追加内容' : '段落原文'} value={value}
         rows={mode === 'append' ? 2 : Math.min(18, Math.max(5, edit.end - edit.start + 2))}
-        placeholder={mode === 'append' ? '输入内容或直接粘贴截图，回车保存，Shift + 回车换行' : '正文（支持直接粘贴或拖入截图）'}
+        placeholder={mode === 'append'
+          ? (canImage ? '输入内容或直接粘贴截图，回车保存，Shift + 回车换行' : '输入内容，回车保存，Shift + 回车换行')
+          : (canImage ? '正文（支持直接粘贴或拖入截图）' : '正文')}
         onChange={e => change({ ...edit, value: e.target.value })} />}
     <div className="toolbar">
       {canImage && <>

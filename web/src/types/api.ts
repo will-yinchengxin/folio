@@ -171,7 +171,15 @@ export interface SearchResult {
   results: SearchHit[]
 }
 export interface DocId { docId: string }
+export type DocumentSource = 'workspace' | 'external'
+export const isExternalDocId = (id?: string | null) => id?.startsWith('ext:') === true
+export const isExternalDoc = (doc?: Pick<DocumentDto, 'docId' | 'source'> | null) =>
+  doc?.source === 'external' || isExternalDocId(doc?.docId)
+
 export interface DocumentDto extends DocId {
+  source?: DocumentSource
+  externalPath?: string | null
+  externalGeneration?: number
   rootId: string
   rootName: string
   relPath: string
@@ -212,6 +220,72 @@ export interface Metadata { frontmatter: Fields; tags: string[]; links: Link[]; 
 export interface LinkCandidate extends DocId { name: string; rootName: string; relPath: string }
 export interface Backlink extends LinkCandidate { lineNumber: number; line: string }
 export interface DocumentResult { doc: DocumentDto; docPrefs: Fields; metadata: Metadata; backlinks: Backlink[] }
+export type DocCheck = DocId & { readOnly?: boolean } & (
+  | { exists: true; version: string; mtimeMs: number }
+  | { exists: false; version: null; mtimeMs: null }
+)
+export interface ExternalOpenPayload {
+  seq: number
+  generation: number | null
+  path: string
+  docId: string | null
+  name: string | null
+  error: string | null
+}
+export interface PendingExternalFiles {
+  files: ExternalOpenPayload[]
+  openedOnLaunch: boolean
+}
+export interface DefaultAppRuntimeStatus {
+  platform: string
+  supported: boolean
+  isAppBundle: boolean
+  canManageDefaults: boolean
+  appBundlePath: string | null
+  appBundleId: string | null
+  unsupportedReason: string | null
+}
+interface AppHandler {
+  appName: string
+  appPath: string
+  bundleId: string | null
+  uti: string | null
+}
+export interface AppHandlerInfo extends AppHandler { isFolio: boolean }
+export interface PreviousAppHandler extends AppHandler { existsOnDisk: boolean; savedAtMs: number }
+export interface ExtensionHandlerStatus {
+  ext: string
+  uti: string | null
+  current: AppHandlerInfo | null
+  isFolio: boolean
+  previous: PreviousAppHandler | null
+}
+export interface FileAssociationItem {
+  id: string
+  category: string
+  categoryLabel: string
+  label: string
+  extensions: string[]
+  recommended: boolean
+  isFolio: boolean
+  isPartialFolio: boolean
+  primaryHandler: AppHandlerInfo | null
+  previousHandler: PreviousAppHandler | null
+  details: ExtensionHandlerStatus[]
+}
+export interface DefaultAppState {
+  runtime: DefaultAppRuntimeStatus
+  onboardingCompleted: boolean
+  shouldShowOnboarding: boolean
+  items: FileAssociationItem[]
+  customItems: ExtensionHandlerStatus[]
+}
+export interface DefaultAppMutationResult {
+  ok: boolean
+  updated: string[]
+  failed: { ext: string; error: string }[]
+  state: DefaultAppState
+}
 export interface Snapshot { snapshotId: string; name: string; original: boolean; size: number; mtimeMs: number }
 export interface DiffLine { type: 'context' | 'del' | 'add'; oldLine: number | null; newLine: number | null; text: string }
 export interface Diff { raw?: string; hasChanges: boolean; added: number; removed: number; hunks: { header: string; lines: DiffLine[] }[] }
@@ -390,8 +464,9 @@ export interface PostRoutes {
   'assets/restore': [{ ids: string[] }, AssetMutationResult]
   'assets/delete': [{ ids: string[] }, AssetMutationResult]
   'assets/cleanup': [{ mode: 'trash_unreferenced' | 'empty_trash'; excludeIds?: string[] }, AssetMutationResult]
-  'doc/check': [DocId, DocId & ({ exists: true; version: string; mtimeMs: number } | { exists: false; version: null; mtimeMs: null })]
+  'doc/check': [DocId, DocCheck]
   'doc/save': [DocId & { version: string; text: string; confirmEmpty?: boolean }, DocumentResult]
+  'doc/external/close': [DocId & { generation?: number }, { ok: true; closed: boolean }]
   'doc/create': [{ rootId: string; name: string; folderPath?: string; content?: string }, WithTree & { doc: DocumentDto }]
   'doc/folder': [{ rootId: string; name: string; parentPath?: string }, WithTree & { folderPath: string }]
   'doc/rename': [DocId & { newName: string }, DocRelocation]

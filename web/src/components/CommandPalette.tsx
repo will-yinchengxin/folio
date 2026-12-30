@@ -24,7 +24,7 @@ export function searchHighlighter(query: string) {
     index % 2 ? <mark key={index}>{part}</mark> : part) : text
 }
 
-export function CommandPalette({ close, newTarget }: { close: () => void; newTarget: TreeTarget | null }) {
+export function CommandPalette({ close, newTarget, manageDefaults = false }: { close: () => void; newTarget: TreeTarget | null; manageDefaults?: boolean }) {
   const store = useWorkbenchStore()
   const roots = useWorkbench(state => state.roots)
   const tags = useWorkbench(state => state.tags)
@@ -75,9 +75,11 @@ export function CommandPalette({ close, newTarget }: { close: () => void; newTar
     { label: '新建文档', alias: 'new create', enabled: !!newTarget, run: () => { if (newTarget) state.setModal({ type: 'create', target: newTarget }) } },
     { label: '打开今日笔记', alias: 'daily note today journal', key: '⌘⇧D', enabled: ready, run: () => { void state.openDailyNote() } },
     { label: '挂载目录', alias: 'mount folder', enabled: true, run: () => state.setModal({ type: 'mount' }) },
+    { label: '管理默认打开方式…', alias: 'default apps file associations finder', enabled: manageDefaults,
+      run: () => state.setModal({ type: 'prefs', tab: 'defaultApps' }) },
     { label: '打包导出工作区 / 目录…', alias: 'bundle package zip export', enabled: ready, run: () => state.setModal({ type: 'bundle-export' }) },
     { label: '导入 Folio 分享包…', alias: 'bundle package zip import', enabled: ready, run: () => state.setModal({ type: 'bundle-import' }) },
-    { label: '保存文档', alias: 'save', key: '⌘S', enabled: !!tab?.dirty && !activeDoc?.readOnly, run: () => { if (tab) void state.save(tab.id) } },
+    { label: '保存文档', alias: 'save', key: '⌘S', enabled: !!tab?.dirty && !tab.orphaned && !activeDoc?.readOnly, run: () => { if (tab) void state.save(tab.id) } },
     ...(tab && activeDoc ? shareActions(tab.id, activeDoc.kind, store.getState) : []).map(action => ({
       ...action, run: () => { void action.run().catch(error => state.notify(errorMessage(error))) },
     })),

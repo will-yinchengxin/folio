@@ -159,6 +159,7 @@ async fn command(
         "assets/delete" => "AssetsDelete",
         "assets/cleanup" => "AssetsCleanup",
         "doc/check" => "Check",
+        "doc/external/close" => "CloseExternal",
         "doc/save" => "Save",
         "doc/create" => "Create",
         "doc/folder" => "CreateFolder",
@@ -193,7 +194,7 @@ async fn command(
             .map_err(|_| Error::io("无法打开文件选择器"))?;
             return Ok(Json(json!({"path":path})));
         }
-        "system/reveal" => {
+        "system/reveal" | "doc/reveal" => {
             let q: Reveal = serde_json::from_value(body).map_err(Error::from)?;
             return Ok(Json(
                 blocking(move || {

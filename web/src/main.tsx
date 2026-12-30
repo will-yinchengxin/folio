@@ -29,7 +29,7 @@ async function start() {
     store = createWorkbenchStore(api, undefined, runtime.mode === 'tauri')
     root.render(<WorkbenchContext.Provider value={store}><App runtime={runtime} /></WorkbenchContext.Provider>)
     const { bootstrap, onEvent, setConnection } = store.getState()
-    void bootstrap()
+    if (runtime.mode !== 'tauri' || !runtime.desktopFiles) void bootstrap()
     disconnect = subscribeWorkspace(api.eventsUrl(), event => { void onEvent(event) }, setConnection)
   } catch (error) {
     if (disposed) return

@@ -1,3 +1,5 @@
+import { isExternalDocId } from '../types/api'
+
 export const draftPrefix = 'kb.draft.v2.'
 const legacyPrefixes = [draftPrefix, 'folio:draft:v1:', 'folio:draft:']
 const namespace = 'folio:draft:v2:'
@@ -22,7 +24,7 @@ function parse(raw: string | null, workspaceId: string): Draft | null {
   if (!raw) return null
   try {
     const item = JSON.parse(raw) as Partial<Draft>
-    if (typeof item?.docId !== 'string' || typeof item.text !== 'string' || typeof item.baseVersion !== 'string' ||
+    if (typeof item?.docId !== 'string' || isExternalDocId(item.docId) || typeof item.text !== 'string' || typeof item.baseVersion !== 'string' ||
         (item.workspaceId && item.workspaceId !== workspaceId)) return null
     return { workspaceId: item.workspaceId, docId: item.docId, text: item.text, baseVersion: item.baseVersion, updatedAt: item.updatedAt ?? 0,
       label: item.label ?? '', ownerId: typeof item.ownerId === 'string' ? item.ownerId : undefined,
@@ -109,9 +111,11 @@ export function createDraftStore(storage?: Storage | null) {
     return draft
   }
   function set(id: string, content: DraftContent) {
+    if (isExternalDocId(id)) return 'stored'
     return write(slot(id), enqueue(id, content))
   }
   function scheduleWrite(id: string, content: DraftContent, report?: (result: DraftResult, ids: string[]) => void) {
+    if (isExternalDocId(id)) return 'stored'
     enqueue(id, content)
     clearTimeout(timer)
     onFlush = report
@@ -202,6 +206,7 @@ export function createDraftStore(storage?: Storage | null) {
     try { migrate(id, new Set(), version) } catch { /* Preserve the original on storage failure. */ }
   }
   function list(id?: string, skipOwner?: string): Draft[] {
+    if (isExternalDocId(id)) return []
     const keys = new Set<string>()
     const legacyIds = new Set<string>()
     const suffix = id && ':' + encodeURIComponent(id)
@@ -291,6 +296,7 @@ export function createDraftStore(storage?: Storage | null) {
     return 'stored'
   }
   function move(oldId: string, newId: string): DraftResult | { ok: false; reason: 'conflict' } {
+    if (isExternalDocId(oldId) || isExternalDocId(newId)) return 'stored'
     if (oldId === newId) return 'stored'
     flush()
     if (get(newId)) return { ok: false, reason: 'conflict' }

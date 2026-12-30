@@ -54,6 +54,12 @@ pub fn read(path: &Path, limit: usize) -> Result<Vec<u8>> {
     read_file(regular(path)?, limit)
 }
 
+pub(crate) fn read_document(path: &Path) -> Result<(Vec<u8>, fs::Metadata)> {
+    let file = regular(path)?;
+    let meta = file.metadata()?;
+    Ok((read_file(file, MAX_BYTES)?, meta))
+}
+
 pub(crate) fn read_file(f: fs::File, limit: usize) -> Result<Vec<u8>> {
     let size = f.metadata()?.len();
     if size > limit as u64 {
@@ -67,7 +73,10 @@ pub(crate) fn read_file(f: fs::File, limit: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 fn validate(s: &str) -> Result<&str> {
-    if s.contains('\0') || s.len() > MAX_BYTES {
+    if s.contains('\0') {
+        return Err(Error::invalid("文本包含 NUL 字节"));
+    }
+    if s.len() > MAX_BYTES {
         return Err(Error::invalid("仅支持 16 MiB 以内的 UTF-8 文本"));
     }
     Ok(s)
@@ -112,6 +121,13 @@ pub fn check(raw: &[u8], expected: &str) -> Result<()> {
     let now = digest(raw);
     if now != expected {
         return Err(Error::stale(Some(now)));
+    }
+    Ok(())
+}
+
+pub(crate) fn confirm_empty(old: &[u8], new: &[u8], confirmed: bool) -> Result<()> {
+    if !confirmed && !decode(old)?.trim().is_empty() && decode(new)?.trim().is_empty() {
+        return Err(Error::invalid("清空文档需要明确确认"));
     }
     Ok(())
 }
@@ -237,7 +253,7 @@ impl Directory {
             },
         };
         let std::path::Component::Normal(name) = part else {
-            return Err(Error::invalid("图片路径越界"));
+            return Err(Error::invalid("路径越界"));
         };
         let name = CString::new(name.as_bytes()).map_err(|_| Error::invalid("路径包含空字节"))?;
         let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK | flags;
@@ -245,7 +261,11 @@ impl Directory {
         // Neither caller passes O_CREAT or O_TMPFILE, so no mode argument is needed.
         let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) };
         if fd < 0 {
-            return Err(io::Error::last_os_error().into());
+            let error = io::Error::last_os_error();
+            if matches!(error.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
+                return Err(Error::invalid("路径含符号链接或非目录"));
+            }
+            return Err(error.into());
         }
         // SAFETY: successful openat returned a new descriptor owned solely by this File.
         Ok(unsafe { fs::File::from_raw_fd(fd) })
@@ -269,5 +289,88 @@ impl Directory {
             return Err(Error::invalid("需要普通文件"));
         }
         Ok(file)
+    }
+}
+
+#[cfg(unix)]
+impl Directory {
+    // Keep creation, final comparison, rename and error cleanup relative to the same fd.
+    pub(crate) fn replace(
+        &self,
+        leaf: &std::ffi::OsStr,
+        bytes: &[u8],
+        permissions: fs::Permissions,
+        verify: impl FnOnce() -> Result<()>,
+    ) -> Result<u64> {
+        use std::{
+            ffi::CString,
+            hash::{BuildHasher, RandomState},
+            os::{
+                fd::{AsRawFd, FromRawFd},
+                unix::ffi::OsStrExt,
+            },
+        };
+        let name = Path::new(leaf);
+        if name.file_name() != Some(leaf) {
+            return Err(Error::invalid("需要单个文件名"));
+        }
+        let target = CString::new(leaf.as_bytes()).map_err(|_| Error::invalid("路径包含空字节"))?;
+        let temp = CString::new(format!(
+            ".folio-{:016x}.tmp",
+            RandomState::new().hash_one(leaf)
+        ))
+        .unwrap();
+        let dir = self.0.as_raw_fd();
+        let flags =
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+        // SAFETY: both names are single NUL-terminated components, dir stays open throughout.
+        let fd = unsafe { libc::openat(dir, temp.as_ptr(), flags, 0o600 as libc::c_uint) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        // SAFETY: we own the newly created descriptor.
+        let mut file = unsafe { fs::File::from_raw_fd(fd) };
+        let still_ours = |file: &fs::File| -> Result<bool> {
+            use std::os::unix::fs::MetadataExt;
+            let meta = file.metadata()?;
+            let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+            // SAFETY: fstatat initializes stat on success and never follows a substituted link.
+            if unsafe {
+                libc::fstatat(
+                    dir,
+                    temp.as_ptr(),
+                    stat.as_mut_ptr(),
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            } != 0
+            {
+                return Ok(false);
+            }
+            // SAFETY: the successful fstatat initialized the structure.
+            let entry = unsafe { stat.assume_init() };
+            Ok(entry.st_dev == meta.dev() as libc::dev_t
+                && entry.st_ino == meta.ino() as libc::ino_t
+                && entry.st_nlink == 1)
+        };
+        let result = (|| {
+            file.write_all(bytes)?;
+            file.set_permissions(permissions)?;
+            file.sync_all()?;
+            let modified = mtime(&file.metadata()?);
+            verify()?;
+            if !still_ours(&file)? {
+                return Err(Error::conflict("写入临时文件已变化"));
+            }
+            // SAFETY: dir and both name buffers remain live.
+            if unsafe { libc::renameat(dir, temp.as_ptr(), dir, target.as_ptr()) } != 0 {
+                return Err(io::Error::last_os_error().into());
+            }
+            Ok(modified)
+        })();
+        if result.is_err() && still_ours(&file).unwrap_or(false) {
+            // SAFETY: remove only the temporary entry in the pinned directory.
+            unsafe { libc::unlinkat(dir, temp.as_ptr(), 0) };
+        }
+        result
     }
 }

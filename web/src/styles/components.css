@@ -458,6 +458,8 @@ kbd {
 .dialog-body input[type="checkbox"] { accent-color: var(--accent); }
 .dialog-body .form-error { color: var(--danger); }
 .dialog-actions { display: flex; align-items: center; justify-content: flex-end; gap: 7px; padding: 10px 14px; border-block-start: 1px solid var(--border); }
+.external-close-dialog .dialog-body ul { margin: 0; padding-inline-start: 1.5em; overflow-wrap: anywhere; }
+.external-close-dialog .dialog-actions { flex-wrap: wrap; }
 .pick-folder { justify-self: start; }
 .prefs-fields label:not(.checkbox-label) { grid-template-columns: minmax(80px, 1fr) minmax(110px, 1fr); align-items: center; }
 .toast {
@@ -760,4 +762,119 @@ kbd {
 .tree-truncated {
   margin: 6px 4px 10px; padding: 7px 9px; border-radius: var(--radius-control);
   background: var(--warning-bg); color: var(--warning); font-size: 12px; line-height: 1.5;
+}
+
+.external-file-label {
+  flex: none;
+  border-radius: var(--radius-control);
+  padding: 1px 4px;
+  background: var(--selected);
+  color: var(--text-selected);
+  font-size: var(--size-caption);
+  line-height: 1.4;
+  white-space: nowrap;
+}
+.external-document-path button { max-inline-size: 100%; }
+.external-document-info-path { overflow-wrap: anywhere; }
+.toast > span { white-space: pre-line; overflow-wrap: anywhere; min-width: 0; }
+
+.dialog-backdrop:has(.default-app-onboarding, .default-app-preferences) {
+  place-items: center;
+  padding-block: clamp(8px, 3vh, 24px);
+}
+.dialog:is(.default-app-onboarding, .default-app-preferences) {
+  display: flex;
+  flex-direction: column;
+  max-block-size: calc(100dvh - clamp(16px, 6vh, 48px));
+}
+.dialog.default-app-onboarding { width: min(100%, 580px); }
+.dialog.default-app-preferences { width: min(100%, 680px); }
+.default-app-preferences > [role="tabpanel"]:not([hidden]) {
+  min-block-size: 0;
+  display: flex;
+  flex-direction: column;
+}
+.prefs-tabs.segmented {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-self: flex-start;
+  margin: var(--space-3) var(--space-4) 0;
+  min-inline-size: 0;
+}
+.prefs-tabs button { min-block-size: 36px; flex: 1 0 auto; padding-inline: var(--space-3); }
+.prefs-tabs button[aria-selected="true"] {
+  background: var(--selected);
+  color: var(--text-selected);
+  font-weight: 600;
+}
+.default-app-content {
+  display: grid;
+  align-content: start;
+  overflow: auto;
+  min-block-size: 0;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  color: var(--ink);
+  font-size: var(--size-ui);
+  overflow-wrap: anywhere;
+}
+.default-app-content h3, .default-app-content p { margin: 0; }
+.default-app-content h3 { font-size: var(--size-ui); font-weight: 650; }
+.default-app-content ul { margin: 0; padding: 0; list-style: none; }
+.default-app-content .button, .default-app-actions .button {
+  min-block-size: 36px;
+  max-inline-size: 100%;
+  white-space: normal;
+}
+.default-app-content input:not([type="checkbox"]) { min-block-size: 36px; }
+.default-app-controls, .default-app-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+.default-app-summary > strong { flex: 1 0 max-content; max-inline-size: 100%; }
+.default-app-groups, .default-app-custom { display: grid; gap: var(--space-3); }
+.default-app-groups section h3 { padding-block-end: var(--space-1); }
+.default-app-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(104px, .8fr);
+  gap: var(--space-2);
+  align-items: center;
+  min-block-size: 44px;
+  padding-block: var(--space-1);
+  border-block-start: 1px solid var(--border);
+}
+.default-app-type, .default-app-status { display: grid; min-inline-size: 0; gap: 2px; }
+.default-app-status small, .default-app-already, .default-app-note, .default-app-lookup small { color: var(--secondary); }
+.default-app-extensions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 6px;
+  font-family: var(--font-code);
+  font-size: var(--size-caption);
+}
+.default-app-row-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: var(--space-1); }
+.default-app-row-actions .button { max-inline-size: 20ch; }
+.default-app-choice { grid-template-columns: auto minmax(0, 1fr) minmax(0, 1fr); padding-inline: var(--space-2); }
+.default-app-choice:has(:checked) { background: var(--selected); }
+.default-app-choice:has(:checked) small { color: var(--text-selected); }
+.default-app-choice input { min-block-size: 0; width: 16px; height: 16px; margin: 0; accent-color: var(--accent); }
+.default-app-notice, .default-app-feedback {
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--panel);
+  color: var(--ink);
+}
+.default-app-feedback { border-inline-start: 3px solid var(--danger); }
+.default-app-feedback ul { margin-block-start: var(--space-1); }
+.default-app-custom input { flex: 1 1 10ch; min-inline-size: 0; font-family: var(--font-code); }
+.default-app-lookup { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-2); }
+
+@media (max-width: 430px) {
+  .default-app-content { padding: var(--space-3); }
+  .default-app-row:not(.default-app-choice) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .default-app-row-actions { grid-column: 1 / -1; }
 }

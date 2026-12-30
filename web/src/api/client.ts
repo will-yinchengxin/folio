@@ -1,6 +1,12 @@
 import { downloadBundleFile } from '../features/bundle/bundleHelpers'
 import type { ApiProblem, BundleExportItem, BundleUploadResult, DocumentResult, Health, Json, PostRoutes } from '../types/api'
 import type { Runtime } from './runtime'
+import { isExternalDocId } from '../types/api'
+
+const workspaceDocumentRoutes = new Set<keyof PostRoutes>([
+  'assets/upload', 'doc/rename', 'doc/move', 'doc/delete', 'doc/history', 'doc/preview',
+  'doc/restore', 'doc/backlinks', 'doc/diff', 'prefs/update',
+])
 
 export class ApiError extends Error {
   constructor(
@@ -65,6 +71,10 @@ export function createClient(runtime: Runtime, request: typeof fetch = globalThi
     return data
   }
   async function post<K extends keyof PostRoutes>(route: K, body: PostRoutes[K][0], signal?: AbortSignal): Promise<PostRoutes[K][1]> {
+    if (workspaceDocumentRoutes.has(route) && 'docId' in body &&
+        typeof body.docId === 'string' && isExternalDocId(body.docId)) {
+      throw new Error('外部文件不支持此工作区操作')
+    }
     if (runtime.mode === 'tauri' && (route === 'dialog/pick-folder' || route === 'system/reveal')) {
       signal?.throwIfAborted()
       const result = route === 'dialog/pick-folder'
@@ -82,6 +92,8 @@ export function createClient(runtime: Runtime, request: typeof fetch = globalThi
   }
   return {
     post,
+    closeExternalDoc: (docId: string, generation?: number) =>
+      post('doc/external/close', { docId, ...(generation !== undefined ? { generation } : {}) }),
     pickSaveBundleFile: runtime.pickSaveBundleFile,
     pickOpenBundleFile: runtime.pickOpenBundleFile,
     async exportPortableMarkdown(docId: string, text?: string): Promise<{ fileName: string; assetCount: number; warningCount: number }> {

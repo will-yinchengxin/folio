@@ -1,5 +1,6 @@
 use crate::{
     FolioError as Error, Result, assets,
+    external::{is_external_doc_id, require_workspace_doc},
     fileio::{self, MAX_BYTES, Publish},
     security,
     workspace::{Changes, LEGACY},
@@ -186,6 +187,7 @@ impl SnapshotStore {
     }
 
     pub fn directory(&self, id: &str) -> Result<PathBuf> {
+        require_workspace_doc(id)?;
         security::resolve(&self.0, &bucket(id), false)
     }
     fn entries(&self, id: &str) -> Result<Vec<(String, PathBuf)>> {
@@ -312,6 +314,7 @@ impl SnapshotStore {
             }
             let info: Value = serde_json::from_slice(&fileio::read(&meta, MAX_BYTES)?)?;
             if let Some(id) = info["docId"].as_str()
+                && !is_external_doc_id(id)
                 && id.starts_with(prefix)
                 && self.directory(id)? == e.path()
             {

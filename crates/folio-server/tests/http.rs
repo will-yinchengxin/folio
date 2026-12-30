@@ -97,6 +97,299 @@ async fn checked(response: Response, status: u16) -> Value {
 }
 
 #[tokio::test]
+async fn external_documents_roundtrip_over_http_without_workspace_writes() {
+    let s = Server::new().await;
+    let files = TempDir::new().unwrap();
+    let initial = s.post("bootstrap", json!({})).await;
+    let tree = s.post("tree", json!({})).await;
+    let config_path = s.dir.path().join("data/workspace.json");
+    let config = fs::read(&config_path).unwrap();
+    let config_backup = config_path.with_file_name("workspace.json.bak");
+    let backup = fs::read(&config_backup).unwrap();
+    let mut events = s.handle.service.subscribe();
+    let native = initial["capabilities"]["revealInFinder"] == true;
+
+    for (name, kind, old, new) in [
+        ("external.log", "code", "start\r\n", "finish\r\n"),
+        (
+            "external.json",
+            "code",
+            "{\"start\":1}\r\n",
+            "{\"finish\":2}\r\n",
+        ),
+        (
+            "external.md",
+            "markdown",
+            "---\r\ntags: [outside]\r\n---\r\n# start\r\n",
+            "# finish\r\n",
+        ),
+        (
+            "external.html",
+            "code",
+            "<p>start</p>\r\n",
+            "<p>finish</p>\r\n",
+        ),
+    ] {
+        let path = files.path().join(name);
+        fs::write(&path, format!("\u{feff}{old}")).unwrap();
+        let entry = s
+            .handle
+            .service
+            .register_external_file(path.clone())
+            .unwrap();
+        let id = &entry.id;
+        assert_eq!(
+            s.handle
+                .service
+                .register_external_file(path.clone())
+                .unwrap()
+                .id,
+            *id
+        );
+        let target = json!({"docId":id});
+        let read = s.post("doc/read", target.clone()).await;
+        assert_eq!(read["doc"]["docId"], *id);
+        assert_eq!(read["doc"]["source"], "external");
+        assert_eq!(read["doc"]["externalPath"], entry.display_path);
+        assert_eq!(read["doc"]["rootId"], "external");
+        assert_eq!(read["doc"]["rootName"], "外部文件");
+        assert_eq!(read["doc"]["relPath"], name);
+        assert_eq!(read["doc"]["kind"], kind);
+        assert_eq!(read["doc"]["text"], old.replace("\r\n", "\n"));
+        assert_eq!(read["doc"]["readOnly"], false);
+        assert_eq!(read["docPrefs"], json!({}));
+        assert_eq!(read["backlinks"], json!([]));
+        if kind == "markdown" {
+            assert_eq!(read["metadata"]["tags"], json!(["outside"]));
+        }
+        let saved = s
+            .post(
+                "doc/save",
+                json!({"docId":id,"version":read["doc"]["version"],
+            "text":new.replace("\r\n", "\n")}),
+            )
+            .await;
+        let raw = fs::read(&path).unwrap();
+        assert_eq!(raw, format!("\u{feff}{new}").as_bytes());
+        assert_eq!(saved["doc"]["source"], "external");
+        assert_eq!(saved["doc"]["version"], folio_core::fileio::digest(&raw));
+        let check = s.post("doc/check", target.clone()).await;
+        assert_eq!(check["exists"], true);
+        for field in ["version", "size", "mtimeMs"] {
+            assert_eq!(check[field], saved["doc"][field]);
+        }
+        assert_eq!(
+            s.handle.service.reveal_path(Some(id), None, None).unwrap(),
+            path.canonicalize().unwrap()
+        );
+        let reveal = s
+            .send("doc/reveal", target.clone(), if native { 200 } else { 500 })
+            .await;
+        if native {
+            assert_eq!(reveal, json!({"ok":true}));
+        } else {
+            assert_eq!(reveal["error"], "Finder 不可用");
+        }
+        assert_eq!(
+            s.post("doc/external/close", target.clone()).await,
+            json!({"ok":true,"closed":true})
+        );
+        assert_eq!(
+            s.post("doc/external/close", target.clone()).await,
+            json!({"ok":true,"closed":false})
+        );
+        s.send("doc/read", target, 404).await;
+    }
+    let mounted = s
+        .post("doc/read", json!({"docId":initial["defaultDocId"]}))
+        .await;
+    assert_eq!(mounted["doc"]["source"], "workspace");
+    assert!(mounted["doc"].get("externalPath").is_none());
+    assert_eq!(s.post("tree", json!({})).await, tree);
+    assert_eq!(fs::read(config_path).unwrap(), config);
+    assert_eq!(fs::read(config_backup).unwrap(), backup);
+    assert!(!s.dir.path().join("backups/docs").exists());
+    assert!(matches!(
+        events.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
+    s.stop().await;
+}
+
+#[tokio::test]
+async fn external_http_errors_and_workspace_isolation() {
+    use folio_core::fileio::digest;
+
+    let s = Server::new().await;
+    let files = TempDir::new().unwrap();
+    let path = files.path().join("outside.log");
+    fs::write(&path, "original").unwrap();
+    let missing = "ext:deadbeef12345678";
+    for route in ["doc/read", "doc/check", "doc/reveal", "system/reveal"] {
+        s.send(route, json!({"docId":missing}), 404).await;
+    }
+    s.send(
+        "doc/save",
+        json!({"docId":missing,"version":"x","text":"x"}),
+        404,
+    )
+    .await;
+    s.send("doc/external/register", json!({"path":path}), 404)
+        .await;
+    checked(
+        s.client
+            .post(s.url("doc/external/close"))
+            .json(&json!({"docId":missing}))
+            .send()
+            .await
+            .unwrap(),
+        401,
+    )
+    .await;
+    assert_eq!(
+        s.post("doc/external/close", json!({"docId":missing})).await["closed"],
+        false
+    );
+
+    let entry = s
+        .handle
+        .service
+        .register_external_file(path.clone())
+        .unwrap();
+    let id = &entry.id;
+    let target = json!({"docId":id});
+    let original = digest(b"original");
+    s.send(
+        "doc/save",
+        json!({"docId":id,"version":original,"text":"  "}),
+        400,
+    )
+    .await;
+    assert_eq!(fs::read(&path).unwrap(), b"original");
+    fs::write(&path, "modified elsewhere").unwrap();
+    let latest = digest(b"modified elsewhere");
+    assert_eq!(s.post("doc/check", target.clone()).await["version"], latest);
+    let stale = s
+        .send(
+            "doc/save",
+            json!({"docId":id,"version":original,"text":"new"}),
+            409,
+        )
+        .await;
+    assert_eq!(stale["details"]["currentVersion"], latest);
+    let empty = s
+        .post(
+            "doc/save",
+            json!({"docId":id,"version":latest,"text":"","confirmEmpty":true}),
+        )
+        .await;
+    assert_eq!(empty["doc"]["text"], "");
+    assert!(fs::read(&path).unwrap().is_empty());
+    fs::remove_file(&path).unwrap();
+    assert_eq!(
+        s.post("doc/check", target.clone()).await,
+        json!({
+            "docId":id,"exists":false,"version":null,"size":null,"mtimeMs":null
+        })
+    );
+    s.send(
+        "doc/save",
+        json!({"docId":id,"version":empty["doc"]["version"],"text":"new"}),
+        409,
+    )
+    .await;
+    s.send("doc/reveal", target.clone(), 404).await;
+
+    fs::write(&path, "read-only").unwrap();
+    let writable = fs::metadata(&path).unwrap().permissions();
+    let mut read_only = writable.clone();
+    read_only.set_readonly(true);
+    fs::set_permissions(&path, read_only).unwrap();
+    let reopened = s
+        .handle
+        .service
+        .register_external_file(path.clone())
+        .unwrap();
+    assert_eq!(reopened.id, *id);
+    assert!(reopened.read_only);
+    let read = s.post("doc/read", target.clone()).await;
+    assert_eq!(read["doc"]["readOnly"], true);
+    assert_eq!(read["doc"]["text"], "read-only");
+    s.send(
+        "doc/save",
+        json!({"docId":id,"version":read["doc"]["version"],"text":"new"}),
+        403,
+    )
+    .await;
+    assert_eq!(fs::read(&path).unwrap(), b"read-only");
+    fs::set_permissions(&path, writable).unwrap();
+
+    for (route, request) in [
+        ("doc/rename", json!({"docId":id,"newName":"changed.md"})),
+        ("doc/move", json!({"docId":id,"targetFolder":""})),
+        (
+            "doc/delete",
+            json!({"docId":id,"version":read["doc"]["version"]}),
+        ),
+        ("doc/history", target.clone()),
+        (
+            "doc/preview",
+            json!({"docId":id,"snapshotId":"original.bak"}),
+        ),
+        ("doc/diff", json!({"docId":id,"draftText":"draft"})),
+        (
+            "doc/restore",
+            json!({"docId":id,"version":read["doc"]["version"],"snapshotId":"original.bak"}),
+        ),
+        (
+            "assets/upload",
+            json!({"docId":id,"filename":"a.gif","contentBase64":"R0lGODlh"}),
+        ),
+        ("roots/add", json!({"path":path})),
+        ("prefs/update", json!({"starredDocs":[id]})),
+        (
+            "prefs/update",
+            json!({"docId":id,"docPrefs":{"stars":["a"]}}),
+        ),
+    ] {
+        s.send(route, request, 400).await;
+    }
+
+    let mounted = "default:欢迎使用 Folio.md";
+    let result = s
+        .post(
+            "prefs/update",
+            json!({
+                "recentDocs":[id,mounted,missing],
+                "preferences":{"lastDocId":id,"openTabs":[mounted,id],"pinnedTabs":[id,mounted]}
+            }),
+        )
+        .await;
+    let raw = fs::read_to_string(s.dir.path().join("data/workspace.json")).unwrap();
+    for cfg in [
+        result["workspace"].clone(),
+        serde_json::from_str(&raw).unwrap(),
+    ] {
+        assert_eq!(cfg["recentDocs"], json!([mounted]));
+        assert_eq!(cfg["preferences"]["lastDocId"], Value::Null);
+        assert_eq!(cfg["preferences"]["openTabs"], json!([mounted]));
+        assert_eq!(cfg["preferences"]["pinnedTabs"], json!([mounted]));
+    }
+    assert!(!raw.contains("ext:"));
+    assert_eq!(
+        s.post("doc/external/close", target.clone()).await["closed"],
+        true
+    );
+    s.send("doc/check", target.clone(), 404).await;
+    assert_eq!(
+        s.handle.service.register_external_file(path).unwrap().id,
+        *id
+    );
+    assert_eq!(s.post("doc/read", target).await["doc"]["text"], "read-only");
+    s.stop().await;
+}
+
+#[tokio::test]
 async fn tasks_route_filters_markdown_and_tracks_versioned_writes() {
     let s = Server::new().await;
     checked(
@@ -1056,5 +1349,53 @@ async fn portable_markdown_guards_and_downloads_read_only_drafts() {
     assert_eq!(disk.status(), 200);
     assert_eq!(disk.headers()["x-folio-export-assets"], "0");
     assert_eq!(disk.headers()["x-folio-export-warnings"], "0");
+    s.stop().await;
+}
+
+#[tokio::test]
+async fn external_generation_guards_reopened_documents_and_link_resolution() {
+    let s = Server::new().await;
+    let files = TempDir::new().unwrap();
+    let path = files.path().join("a.md");
+    fs::write(&path, "abc").unwrap();
+    let open = || {
+        serde_json::to_value(
+            s.handle
+                .service
+                .register_external_file(path.clone())
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    let first = open();
+    let second = open();
+    assert_eq!(first["id"], second["id"]);
+    let id = &first["id"];
+    let generation = second["generation"].as_u64().unwrap();
+    assert!(generation > first["generation"].as_u64().unwrap());
+    let close = |g: Value| json!({"docId":id,"generation":g});
+    assert_eq!(
+        s.post("doc/external/close", close(first["generation"].clone()))
+            .await["closed"],
+        false
+    );
+    let read = s.post("doc/read", json!({"docId":id})).await;
+    assert_eq!(read["doc"]["externalGeneration"], generation);
+    assert_eq!(
+        s.post("doc/check", json!({"docId":id})).await["readOnly"],
+        false
+    );
+    s.send(
+        "doc/resolve-link",
+        json!({"fromDocId":id,"target":"a.md"}),
+        400,
+    )
+    .await;
+    assert_eq!(
+        s.post("doc/external/close", close(json!(generation))).await["closed"],
+        true
+    );
+    s.send("doc/read", json!({"docId":id}), 404).await;
+    assert!(open()["generation"].as_u64().unwrap() > generation);
     s.stop().await;
 }

@@ -1,19 +1,52 @@
-import { useMemo, useState } from 'react'
+import { useId, useMemo, useState } from 'react'
+import type { DesktopFiles } from '../api/runtime'
 import { errorMessage, idPath, treeDocIds, useWorkbench, useWorkbenchStore } from '../store/workbenchStore'
 import { sameDraft, type Draft } from '../store/drafts'
 import type { FontStyle } from '../store/uiPreferences'
 import { THEME_CATALOG } from '../theme/catalog'
-import type { Preferences } from '../types/ui'
+import type { Preferences, PreferencesTab } from '../types/ui'
 import { copyText } from '../utils/clipboard'
 import { Dialog } from './Dialog'
+import { DefaultAppsPanel } from './DefaultAppsPanel'
 
-export function PreferencesDialog({ close }: { close: () => void }) {
+const panels = [{ id: 'appearance', label: '外观与编辑' }, { id: 'defaultApps', label: '默认打开方式' }] as const
+
+export function PreferencesDialog({ close, desktop, initialTab = 'appearance' }: {
+  close: () => void; desktop?: DesktopFiles; initialTab?: PreferencesTab
+}) {
+  const [tab, setTab] = useState(initialTab)
+  const id = useId()
+  const selected = desktop ? tab : 'appearance'
+  return <Dialog title="偏好设置" close={close} className={selected === 'defaultApps' ? 'default-app-preferences' : undefined}>
+    {desktop && <div className="prefs-tabs segmented" role="tablist" aria-label="偏好设置分类">
+      {panels.map(({ id: key, label }, index) => <button key={key} id={`${id}-${key}`} type="button" role="tab"
+        aria-selected={selected === key} aria-controls={`${id}-panel-${key}`} tabIndex={selected === key ? 0 : -1}
+        data-initial-focus={initialTab === 'defaultApps' && key === initialTab || undefined}
+        onClick={() => setTab(key)} onKeyDown={event => {
+          const next = event.key === 'Home' ? panels[0] : event.key === 'End' ? panels.at(-1) :
+            ['ArrowLeft', 'ArrowRight'].includes(event.key) ? panels[(index + 1) % panels.length] : undefined
+          if (!next) return
+          event.preventDefault()
+          setTab(next.id)
+          document.getElementById(`${id}-${next.id}`)?.focus()
+        }}>{label}</button>)}
+    </div>}
+    {desktop ? panels.map(({ id: key }) => <div key={key} role="tabpanel" id={`${id}-panel-${key}`}
+      aria-labelledby={`${id}-${key}`} hidden={selected !== key}>
+      {selected === key && (key === 'defaultApps' ? <DefaultAppsPanel desktop={desktop} /> : <AppearanceFields close={close} />)}
+    </div>) : <AppearanceFields close={close} />}
+    <footer className={selected === 'defaultApps' ? 'dialog-actions default-app-actions' : 'dialog-actions'}>
+      <button type="button" className="button primary" onClick={close}>完成</button>
+    </footer>
+  </Dialog>
+}
+
+function AppearanceFields({ close }: { close: () => void }) {
   const prefs = useWorkbench(state => state.prefs)
   const setPrefs = useWorkbench(state => state.setPrefs)
   const uiPrefs = useWorkbench(state => state.uiPrefs)
   const setUiPrefs = useWorkbench(state => state.setUiPrefs)
-  return <Dialog title="偏好设置" close={close}>
-    <div className="dialog-body prefs-fields">
+  return <div className="dialog-body prefs-fields">
       <label>主题<select data-initial-focus value={prefs.theme} onChange={event => setPrefs({ theme: event.target.value as Preferences['theme'] })}>
         {THEME_CATALOG.map(({ id, label }) => <option key={id} value={id}>{label}</option>)}
         <option value="auto">跟随系统</option>
@@ -33,9 +66,7 @@ export function PreferencesDialog({ close }: { close: () => void }) {
         <small>停止编辑 2 秒后保存。冲突、写入失败或清空正文时暂停。</small>
       </label>
       <LocalDrafts close={close} />
-    </div>
-    <footer className="dialog-actions"><button type="button" className="button primary" onClick={close}>完成</button></footer>
-  </Dialog>
+  </div>
 }
 
 function LocalDrafts({ close }: { close: () => void }) {
