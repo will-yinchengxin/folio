@@ -18,6 +18,8 @@ import { SelectionToolbar, selectionToolbarListener } from './SelectionToolbar'
 import { tagCompletion, slashCompletion } from './writingCompletion'
 import { imagePlaceholders, insertImageUploads } from './imagePlaceholders'
 import { copyText } from '../../utils/clipboard'
+import type { ViewportHandoff } from '../../store/documentMemory'
+import type { EditorActivity } from '../reader/scrollSync'
 
 const theme = new Compartment(), language = new Compartment(), access = new Compartment(), wrapping = new Compartment()
 const emptyLanguage: Extension = []
@@ -35,9 +37,69 @@ function placeholderFor(kind: DocumentDto['kind'], readOnly: boolean) {
   }
 }
 
-export function CodeMirrorEditor({ doc, value, revision, jump, view, onView }: {
+function selectionFits(editor: EditorView, target: number) {
+  const { doc, selection } = editor.state
+  const first = doc.line(target)
+  const height = editor.scrollDOM.clientHeight
+  // Flush the initial estimate, without treating a tall heading as every row.
+  editor.lineBlockAtHeight(0)
+  return selection.ranges.every(range => {
+    const distance = doc.lineAt(range.to).number - target
+    return range.from >= first.from && distance <= 15 && (distance + 1) * editor.defaultLineHeight <= height
+  })
+}
+
+function afterScrollMeasure(editor: EditorView, check: () => void) {
+  editor.requestMeasure({
+    read: view => view.scrollDOM.clientHeight,
+    // CodeMirror applies scrollIntoView after its measure writes, in the same turn.
+    write: height => { if (height) queueMicrotask(check) },
+  })
+}
+
+function selectionVisible(editor: EditorView) {
+  const top = editor.scrollDOM.scrollTop - editor.documentPadding.top
+  const bottom = top + editor.scrollDOM.clientHeight
+  return editor.state.selection.ranges.every(range => {
+    const first = editor.lineBlockAt(range.from)
+    const last = editor.lineBlockAt(range.to)
+    return first.top >= top - 1 && last.top + last.height <= bottom + 1
+  })
+}
+
+function restoreViewport(editor: EditorView, scrollTop: number, onRestored: () => void) {
+  const pending = new AbortController()
+  const { signal } = pending
+  const cancel = () => pending.abort()
+  const doc = editor.state.doc
+  editor.scrollDOM.scrollTop = scrollTop
+  const pane = editor.dom.closest('.stage-canvas') ?? editor.dom
+  for (const event of ['wheel', 'pointerdown', 'touchstart', 'keydown']) {
+    pane.addEventListener(event, cancel, { capture: true, passive: true, signal })
+  }
+  editor.scrollDOM.addEventListener('scroll', () => {
+    if (editor.scrollDOM.scrollTop !== scrollTop) cancel()
+  }, { passive: true, signal })
+  editor.requestMeasure({
+    read: () => scrollTop,
+    write: top => queueMicrotask(() => {
+      // CodeMirror may adjust the scroll anchor at the end of its first measure.
+      if (signal.aborted) return
+      cancel()
+      if (editor.state.doc === doc && editor.scrollDOM.scrollTop !== top) {
+        editor.scrollDOM.scrollTop = top
+        onRestored()
+      }
+    }),
+  })
+  return pending
+}
+
+export function CodeMirrorEditor({ doc, value, revision, jump, view, onView, initialLine, onActivity, onJumpApplied }: {
   doc: DocumentDto; value: string; revision?: number; jump: ContentTarget | null
   view: EditorView | null; onView(view: EditorView | null): void
+  initialLine?: ViewportHandoff | null; onActivity?(kind: EditorActivity): void
+  onJumpApplied?(target: ContentTarget): void
 }) {
   const host = useRef<HTMLDivElement>(null)
   const syncedValue = useRef(value)
@@ -81,15 +143,24 @@ export function CodeMirrorEditor({ doc, value, revision, jump, view, onView }: {
   const buildExtensions = useRef(extensions)
   useLayoutEffect(() => { buildExtensions.current = extensions })
   const listenerRef = useRef<(update: ViewUpdate) => void>(() => {})
+  const activity = useRef(onActivity)
+  useLayoutEffect(() => { activity.current = onActivity }, [onActivity])
 
   useLayoutEffect(() => {
     const { edit, setCursor, notify, api } = store.getState()
     let active = true
+    let handoff: AbortController | undefined
+    let restore: AbortController | undefined
     syncedValue.current = value
     lineEnding.current = value.match(/\r\n?|\n/)?.[0] ?? '\n'
     const cached = store.documentMemory.takeEditor(docId)
     const reuse = cached?.value === value && cached.kind === kind && cached.path === relPath ? cached : undefined
     function onUpdate(update: ViewUpdate) {
+      if (update.docChanged || update.selectionSet) handoff?.abort()
+      if (restore?.signal.aborted) restore = undefined
+      if (restore && (update.docChanged || update.selectionSet || update.transactions.some(t => t.scrollIntoView))) {
+        restore.abort()
+      }
       if (searchPanelOpen(update.state) && !searchPanelOpen(update.startState)) {
         const close = update.view.dom.querySelector<HTMLButtonElement>('.cm-search button[name="close"]')
         if (close) {
@@ -101,6 +172,7 @@ export function CodeMirrorEditor({ doc, value, revision, jump, view, onView }: {
         const next = update.state.doc.sliceString(0, undefined, lineEnding.current)
         syncedValue.current = next
         edit(docId, next)
+        activity.current?.('edit')
       }
       if (update.docChanged || update.selectionSet) {
         const head = update.state.selection.main.head
@@ -115,15 +187,46 @@ export function CodeMirrorEditor({ doc, value, revision, jump, view, onView }: {
     ] }).state : EditorState.create({ doc: value, extensions: buildExtensions.current(undefined, onUpdate) })
     const editor = new EditorView({ parent: host.current!, state })
     const cursor = store.getState().cursorByDocId[docId]
+    appliedJump.current = reuse?.jumpSequence
     if (reuse) {
-      appliedJump.current = reuse.jumpSequence
       presentation.current = { wrap: reuse.wrap, mode: reuse.mode }
       setWrap(reuse.wrap)
       setMode(reuse.mode)
-      editor.dispatch({ effects: EditorView.scrollIntoView(editor.state.selection.main.head) })
-    } else if (cursor) {
-      const line = editor.state.doc.line(Math.min(cursor.line, editor.state.doc.lines))
-      editor.dispatch({ selection: { anchor: Math.min(line.to, line.from + cursor.column - 1) }, scrollIntoView: true })
+    }
+    if (!jump || jump.sequence === appliedJump.current) {
+      if (initialLine) {
+        const target = editor.state.doc.line(Math.max(1, Math.min(initialLine.line, editor.state.doc.lines)))
+        const keepCursor = reuse && selectionFits(editor, target.number)
+        editor.dispatch({
+          selection: keepCursor ? undefined : { anchor: target.from },
+          effects: EditorView.scrollIntoView(target.from, { y: 'start', yMargin: 0 }),
+        })
+        handoff = new AbortController()
+        const { signal } = handoff
+        const checkSelection = () => {
+          if (signal.aborted) return
+          handoff?.abort()
+          if (!keepCursor || editor.state.doc !== state.doc || selectionVisible(editor)) return
+          editor.dispatch({ selection: { anchor: target.from } })
+        }
+        const beforeInput = () => {
+          // A first keystroke can replace the pending start scroll with a nearest
+          // scroll. A measured layout read flushes that request before the keymap.
+          editor.lineBlockAtHeight(0)
+          checkSelection()
+        }
+        editor.dom.addEventListener('keydown', beforeInput, { capture: true, signal })
+        editor.dom.addEventListener('beforeinput', beforeInput, { capture: true, signal })
+        editor.dom.addEventListener('paste', beforeInput, { capture: true, signal })
+        afterScrollMeasure(editor, checkSelection)
+      } else if (reuse?.scrollTop !== undefined) {
+        restore = restoreViewport(editor, reuse.scrollTop, () => activity.current?.('layout'))
+      } else if (reuse) {
+        editor.dispatch({ effects: EditorView.scrollIntoView(editor.state.selection.main.head) })
+      } else if (cursor) {
+        const line = editor.state.doc.line(Math.min(cursor.line, editor.state.doc.lines))
+        editor.dispatch({ selection: { anchor: Math.min(line.to, line.from + cursor.column - 1) }, scrollIntoView: true })
+      }
     }
     function insertImages(files: File[], pos?: number) {
       if (!files.length) return
@@ -154,6 +257,8 @@ export function CodeMirrorEditor({ doc, value, revision, jump, view, onView }: {
     onView(editor)
     return () => {
       active = false
+      handoff?.abort()
+      restore?.abort()
       editor.dom.removeEventListener('dragover', allowDrop)
       editor.dom.removeEventListener('paste', receive, true)
       editor.dom.removeEventListener('drop', receive, true)
@@ -164,7 +269,7 @@ export function CodeMirrorEditor({ doc, value, revision, jump, view, onView }: {
           effects: [listener.reconfigure([]), completion.reconfigure([]), selectionToolbarListener.reconfigure([])],
         }).state
         store.documentMemory.saveEditor(docId, { state, value: syncedValue.current, kind, path: relPath,
-          ...presentation.current, jumpSequence: appliedJump.current })
+          ...presentation.current, jumpSequence: appliedJump.current, scrollTop: editor.scrollDOM.scrollTop })
       }
       editor.destroy()
       onView(null)
@@ -199,17 +304,29 @@ export function CodeMirrorEditor({ doc, value, revision, jump, view, onView }: {
       extensions: buildExtensions.current(view.state, listenerRef.current) }))
   }, [view, value])
   useLayoutEffect(() => {
-    if (!view || !jump || view.dom.parentNode !== host.current || appliedJump.current === jump.sequence) return
-    appliedJump.current = jump.sequence
+    if (!view || !jump || jump.docId !== docId || view.dom.parentNode !== host.current || appliedJump.current === jump.sequence) return
+    let active = true
     const anchor = view.state.doc.line(Math.max(1, Math.min(jump.line, view.state.doc.lines))).from
     view.dispatch({ selection: { anchor }, effects: EditorView.scrollIntoView(anchor, { y: 'start', yMargin: 0 }) })
-  }, [view, jump])
+    afterScrollMeasure(view, () => {
+      if (!active || view.dom.parentNode !== host.current) return
+      const { activeDocId, jump: current } = store.getState()
+      if (activeDocId !== docId || current?.docId !== docId || current.sequence !== jump.sequence) return
+      appliedJump.current = jump.sequence
+      onJumpApplied?.(jump)
+    })
+    return () => { active = false }
+  }, [view, jump, docId, store, onJumpApplied])
   const readyView = view?.dom.parentNode === host.current ? view : null
   return <div className={`canvas-editor editor-${mode}`}>
-    {!readOnly && readyView && <EditorToolbar view={readyView} mode={mode} onMode={setMode} kind={kind}
+    {!readOnly && readyView && <EditorToolbar view={readyView} mode={mode} onMode={next => {
+      setMode(next)
+      onActivity?.('layout')
+    }} kind={kind}
       wrap={wrap} onWrap={() => {
         readyView.dispatch({ effects: wrapping.reconfigure(wrap ? [] : EditorView.lineWrapping) })
         setWrap(!wrap)
+        onActivity?.('layout')
       }}
       onCopy={() => {
         const { tabs, notify } = store.getState()

@@ -214,6 +214,17 @@ export interface RenderOptions {
   ext?: string
 }
 
+const blockIcons = {
+  copy: '<rect x="8" y="8" width="13" height="13" rx="2"/><path d="M4 16a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2"/>',
+  check: '<path d="m20 6-11 11-5-5"/>',
+  expand: '<path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/>',
+}
+
+function blockIcon(icon: keyof typeof blockIcons) {
+  return '<svg class="block-icon-' + icon + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
+    'stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + blockIcons[icon] + '</svg>'
+}
+
 export function cleanHtml(raw: string, markdown: boolean, options: RenderOptions) {
   const fragment = DOMPurify.sanitize(raw, {
     RETURN_DOM_FRAGMENT: true, FORBID_TAGS: ['style', 'form', 'iframe', 'object', 'embed', 'foreignObject'],
@@ -289,13 +300,21 @@ export function cleanHtml(raw: string, markdown: boolean, options: RenderOptions
   }
   if (options.interactive) {
     for (const table of fragment.querySelectorAll('table')) {
+      const block = document.createElement('div')
+      block.className = 'table-block'
+      block.innerHTML = '<div class="table-actions reader-controls" role="toolbar" aria-label="表格操作">' +
+        '<button type="button" class="icon-button copy-table" aria-label="复制表格" data-tooltip="复制表格">' +
+        blockIcon('copy') + blockIcon('check') + '</button><span class="table-actions-sep" aria-hidden="true"></span>' +
+        '<button type="button" class="icon-button expand-table" aria-label="展开查看表格" aria-haspopup="dialog" data-tooltip="展开查看">' +
+        blockIcon('expand') + '</button></div>'
       const frame = document.createElement('div')
       frame.className = 'table-scroll'
       if (table.dataset.sourceLine) {
         frame.dataset.sourceLine = table.dataset.sourceLine
         delete table.dataset.sourceLine
       }
-      table.replaceWith(frame)
+      table.replaceWith(block)
+      block.append(frame)
       frame.append(table)
     }
   }
@@ -322,13 +341,14 @@ export function cleanHtml(raw: string, markdown: boolean, options: RenderOptions
     const bar = document.createElement('div')
     bar.className = 'code-bar'
     const language = document.createElement('span')
+    language.className = 'code-language truncate'
     language.textContent = lang
-    const copy = document.createElement('button')
-    copy.type = 'button'
-    copy.textContent = '复制'
-    copy.title = '复制完整代码'
-    copy.className = 'text-button copy-code'
-    bar.append(language, copy)
+    bar.innerHTML = '<div class="code-actions">' +
+      '<button type="button" class="text-button copy-code" data-tooltip="复制完整代码">' +
+      blockIcon('copy') + blockIcon('check') + '<span class="code-copy-label" aria-live="polite">复制</span></button>' +
+      '<button type="button" class="text-button expand-code" aria-label="宽屏查看代码" aria-haspopup="dialog" data-tooltip="宽屏展开查看">' +
+      blockIcon('expand') + '<span>宽屏</span></button></div>'
+    bar.prepend(language)
     pre.prepend(bar)
 
     const lines = (code.textContent ?? '').replace(/\n$/, '').split('\n').length

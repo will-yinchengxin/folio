@@ -44,7 +44,7 @@ export function ReaderFind({ article, html, enhancement }: { article: HTMLElemen
       const nodes: Text[] = []
       const walker = document.createTreeWalker(article, NodeFilter.SHOW_TEXT)
       for (let n = walker.nextNode(); n; n = walker.nextNode()) {
-        if (!n.parentElement?.closest('svg,button,.katex-mathml,.mermaid-block,.reader-controls')) nodes.push(n as Text)
+        if (!n.parentElement?.closest('svg,button,.katex-mathml,.mermaid-block,.reader-controls,.code-bar')) nodes.push(n as Text)
       }
       const pattern = new RegExp(term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'giu')
       for (const node of nodes) {
@@ -54,6 +54,7 @@ export function ReaderFind({ article, html, enhancement }: { article: HTMLElemen
         const fragment = document.createDocumentFragment()
         for (const m of matches) {
           const mark = document.createElement('mark')
+          mark.className = 'find-hit'
           mark.textContent = m[0]
           fragment.append(node.data.slice(start, m.index), mark)
           marks.push(mark)

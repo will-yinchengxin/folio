@@ -7,21 +7,61 @@ import { MermaidBlock } from './MermaidBlock'
 import { ReaderFind } from './ReaderFind'
 import { ReaderActions } from './ReaderActions'
 import type { RenderedDocument } from '../../utils/document'
-import { interpolate, previewAnchors } from './scrollSync'
+import { interpolate, previewAnchors, readerLine } from './scrollSync'
+import type { ViewportHandoff } from '../../store/documentMemory'
 import { ImageLightbox, type LightboxImage } from '../../components/ImageLightbox'
+import { BlockExpandModal, type CopyBlock, type ExpandedBlock } from '../../components/BlockExpandModal'
 import { copyText } from '../../utils/clipboard'
+import { cleanTable, copyTableContent, stripFindMarks, tableDimensions, tableToMarkdown } from './blockExtract'
 
-export const MarkdownReader = memo(function MarkdownReader({ content, text, docId, jump, onReader }: {
+function codeSource(pre: HTMLPreElement, code: HTMLElement, text: string) {
+  return pre.classList.contains('code-document') ? text : (code.textContent ?? '').replace(/\n$/, '')
+}
+
+function expandedTable(original: HTMLTableElement): ExpandedBlock {
+  const table = cleanTable(original)
+  return { kind: 'table', original, table, markdown: tableToMarkdown(table), ...tableDimensions(table) }
+}
+
+function setCopied(button: HTMLButtonElement, copied: boolean) {
+  if (copied) button.dataset.copied = 'true'
+  else delete button.dataset.copied
+  const label = button.querySelector('.code-copy-label')
+  if (label) label.textContent = copied ? '已复制' : '复制'
+}
+
+export const MarkdownReader = memo(function MarkdownReader({ content, text, docId, jump, onReader, initialLine,
+  totalLines, onJumpApplied }: {
   content: RenderedDocument; text: string; docId: string; jump: ContentTarget | null; onReader(el: HTMLDivElement | null): void
+  initialLine?: ViewportHandoff | null
+  totalLines?: number; onJumpApplied?(target: ContentTarget): void
 }) {
   const { html } = content
   const jumpSequence = useRef<number>(undefined)
+  const lineCount = useRef(totalLines)
+  useLayoutEffect(() => { lineCount.current = totalLines }, [totalLines])
+  const handoffSequence = useRef<number>(undefined)
   const store = useWorkbenchStore()
   const [enhancement, setEnhancement] = useState(0)
   const [article, setArticle] = useState<HTMLElement | null>(null)
   const [charts, setCharts] = useState<{ node: HTMLElement; code: string }[]>([])
   const [lightbox, setLightbox] = useState<{ images: LightboxImage[]; initialIndex: number } | null>(null)
+  const [expanded, setExpanded] = useState<ExpandedBlock | null>(null)
+  const copyTimers = useRef(new Map<HTMLButtonElement, number>())
+  const copyScope = useRef(0)
   const markup = useMemo(() => ({ __html: html }), [html])
+  useLayoutEffect(() => {
+    setExpanded(null)
+    const timers = copyTimers.current
+    return () => {
+      copyScope.current++
+      for (const [button, timer] of timers) {
+        window.clearTimeout(timer)
+        setCopied(button, false)
+      }
+      timers.clear()
+    }
+  }, [docId, html])
   useLayoutEffect(() => {
     if (!article || !content.enhanced) return
     let active = true
@@ -38,6 +78,13 @@ export const MarkdownReader = memo(function MarkdownReader({ content, text, docI
         target.className = node.className
         if (target.innerHTML !== node.innerHTML) target.replaceChildren(...node.childNodes)
       }
+      setExpanded(block => {
+        // Enhancements patch descendants in place, so the table itself stays stable.
+        if (block?.kind === 'table') return expandedTable(block.original)
+        if (block?.kind !== 'code' || !block.readerId) return block
+        const code = targets.get(block.readerId)
+        return code ? { ...block, className: code.className, html: stripFindMarks(code).innerHTML } : block
+      })
       setEnhancement(version => version + 1)
     })
     return () => { active = false }
@@ -83,20 +130,35 @@ export const MarkdownReader = memo(function MarkdownReader({ content, text, docI
     const reading = store.documentMemory.reading
     const saved = reading.get(docId)
     jumpSequence.current = saved?.jumpSequence
-    reader.scrollTop = saved?.top ?? 0
+    if ((!jump || jump.sequence === jumpSequence.current) && !initialLine) {
+      reader.scrollTop = saved?.top ?? 0
+    }
     const epoch = store.getState().bootstrapEpoch
     return () => {
       if (store.getState().bootstrapEpoch === epoch && store.getState().tabs.some(tab => tab.id === docId)) {
-        reading.set(docId, { top: reader.scrollTop, jumpSequence: jumpSequence.current })
+        reading.set(docId, { top: reader.scrollTop, line: readerLine(reader, lineCount.current), jumpSequence: jumpSequence.current })
       }
     }
   }, [article, docId, store])
   useLayoutEffect(() => {
     const reader = article?.parentElement
-    if (!reader || !jump || jumpSequence.current === jump.sequence) return
-    jumpSequence.current = jump.sequence
-    reader.scrollTop = interpolate(previewAnchors(reader), jump.line, 'line')
-  }, [article, jump])
+    if (!reader) return
+    const handoff = initialLine && initialLine.sequence !== handoffSequence.current ? initialLine : null
+    if (handoff) handoffSequence.current = handoff.sequence
+    const target = jump && jumpSequence.current !== jump.sequence ? jump : handoff
+    if (!target) return
+    const top = interpolate(previewAnchors(reader, totalLines), target.line, 'line')
+    if (Math.abs(reader.scrollTop - top) > 1) reader.scrollTop = top
+    if (jump && target === jump) {
+      jumpSequence.current = jump.sequence
+      onJumpApplied?.(jump)
+    }
+  }, [article, jump, initialLine, totalLines, onJumpApplied])
+  useLayoutEffect(() => {
+    if (!article?.parentElement) return
+    onReader(article.parentElement as HTMLDivElement)
+    return () => onReader(null)
+  }, [article, onReader])
   function openImage(trigger: HTMLImageElement) {
     const candidates = Array.from(article?.querySelectorAll<HTMLImageElement>('img[src]') ?? [])
     const initialIndex = candidates.indexOf(trigger)
@@ -124,6 +186,41 @@ export const MarkdownReader = memo(function MarkdownReader({ content, text, docI
     event.preventDefault()
     openImage(event.target)
   }
+  function closeBlock() {
+    copyScope.current++
+    setExpanded(null)
+  }
+  const copyBlock: CopyBlock = (source, feedback) => {
+    const request = ++copyScope.current
+    const isCurrent = () => copyScope.current === request
+    if (typeof source === 'string') {
+      void copyText(source, message => {
+        if (isCurrent()) feedback(message === '已复制' ? undefined : message)
+      })
+    } else {
+      void copyTableContent(source, feedback, isCurrent).then(success => {
+        if (success && isCurrent()) feedback()
+      })
+    }
+  }
+  function copyInline(button: HTMLButtonElement, source: string | HTMLTableElement) {
+    copyBlock(source, failure => {
+      if (!button.isConnected) return
+      const timers = copyTimers.current
+      window.clearTimeout(timers.get(button))
+      setCopied(button, !failure)
+      if (failure) {
+        timers.delete(button)
+        store.getState().notify(failure)
+        return
+      }
+      if (typeof source !== 'string') store.getState().notify('已复制表格')
+      timers.set(button, window.setTimeout(() => {
+        setCopied(button, false)
+        timers.delete(button)
+      }, 1800))
+    })
+  }
   function click(e: MouseEvent<HTMLElement>) {
     if (!(e.target instanceof Element)) return
     const state = store.getState()
@@ -136,13 +233,29 @@ export const MarkdownReader = memo(function MarkdownReader({ content, text, docI
     if (link) void state.resolveLink(docId, link)
     const button = e.target.closest<HTMLButtonElement>('button')
     const pre = button?.closest<HTMLPreElement>('pre.reader-code')
-    if (pre && button?.classList.contains('copy-code')) {
-      const source = pre.classList.contains('code-document') ? text :
-        (pre.querySelector('code')?.textContent ?? '').replace(/\n$/, '')
-      void copyText(source, message => {
-        if (message === '已复制') button.textContent = message
-        else state.notify(message)
-      })
+    if (pre && button?.matches('.copy-code, .expand-code')) {
+      const code = pre.querySelector('code')
+      if (!code) return
+      const source = codeSource(pre, code, text)
+      if (button.classList.contains('copy-code')) copyInline(button, source)
+      else {
+        button.focus({ preventScroll: true })
+        setExpanded({
+          kind: 'code', readerId: code.dataset.readerId, lang: pre.dataset.codeLang ?? 'text',
+          source, lines: source.split(/\r\n?|\n/).length, className: code.className, html: stripFindMarks(code).innerHTML,
+        })
+      }
+      return
+    }
+    if (button?.matches('.copy-table, .expand-table')) {
+      const table = button.closest('.table-block')?.querySelector<HTMLTableElement>(':scope > .table-scroll > table')
+      if (!table) return
+      if (button.classList.contains('copy-table')) copyInline(button, table)
+      else {
+        button.focus({ preventScroll: true })
+        setExpanded(expandedTable(table))
+      }
+      return
     }
     if (pre && button?.classList.contains('code-fold')) {
       const expanded = pre.dataset.collapsed === 'true'
@@ -177,11 +290,12 @@ export const MarkdownReader = memo(function MarkdownReader({ content, text, docI
   }
   return <div className="reader-pane">
     <ReaderFind article={article} html={html} enhancement={enhancement} />
-    <div className="canvas-reader" ref={onReader}>
+    <div className="canvas-reader">
       <article className="document-body" ref={setArticle} onClick={click} onKeyDown={keyDown} dangerouslySetInnerHTML={markup} />
       {article && <ReaderActions article={article} content={content} docId={docId} text={text} />}
       {charts.map(({ node, code }, i) => createPortal(<MermaidBlock code={code} />, node, String(i)))}
     </div>
     {lightbox && <ImageLightbox {...lightbox} close={() => setLightbox(null)} notify={store.getState().notify} />}
+    {expanded && <BlockExpandModal block={expanded} close={closeBlock} copy={copyBlock} />}
   </div>
 })

@@ -1,19 +1,24 @@
+.block-modal-backdrop[data-font="sans"],
 .workbench[data-font="sans"] {
   --font-reading: var(--font-ui);
   --read-leading: 1.75;
   --read-tracking: normal;
 }
+.block-modal-backdrop[data-font="serif"],
 .workbench[data-font="serif"] {
   --font-reading: var(--font-serif);
   --read-leading: 1.85;
   --read-tracking: 0.01em;
 }
+.block-modal-backdrop[data-font="mono"],
 .workbench[data-font="mono"] {
   --font-reading: var(--font-code);
   --read-leading: 1.68;
   --read-tracking: normal;
 }
+.block-modal-backdrop[data-font-size="sm"],
 .workbench[data-font-size="sm"] { --read-size: 14px; }
+.block-modal-backdrop[data-font-size="lg"],
 .workbench[data-font-size="lg"] { --read-size: 18px; }
 .workbench[data-content-width="narrow"] { --content-width: 590px; }
 .workbench[data-content-width="wide"] { --content-width: 920px; }
@@ -149,6 +154,23 @@
 }
 .document-body .table-scroll { margin-block: 1em; border-radius: var(--radius-table); }
 .document-body .table-scroll table { display: table; min-width: 100%; width: max-content; margin: 0; }
+.table-block { position: relative; margin-block: .65em 1em; padding-block-start: 36px; }
+.document-body .table-block > .table-scroll { margin: 0; }
+.document-body .table-actions {
+  position: absolute; inset-block-start: 0; inset-inline-end: 0; z-index: 1;
+  display: inline-flex; align-items: center; gap: 2px; padding: 1px 3px;
+  background: color-mix(in srgb, var(--surface) 88%, transparent); backdrop-filter: blur(8px);
+  border: 1px solid var(--border-strong); border-radius: var(--radius-pill);
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--scrim) 32%, transparent);
+}
+:root[data-theme="paper"] .table-actions { border-radius: calc(var(--radius-control) + 4px); }
+.table-actions .icon-button { width: 28px; height: 28px; border-radius: inherit; }
+.table-actions-sep { width: 1px; height: 13px; background: var(--border); }
+@media (hover: hover) and (pointer: fine) {
+  .table-actions { opacity: 0; pointer-events: none; transition: opacity 160ms ease-out; }
+  .table-block:hover > .table-actions, .table-actions:has([data-copied="true"]) { opacity: 1; pointer-events: auto; }
+  .table-block:focus-within > .table-actions { opacity: 1; pointer-events: auto; transition: none; }
+}
 .document-body .katex-display { overflow-y: hidden; padding: .3em .5em; }
 .document-body .katex-display > .katex { width: max-content; min-width: 100%; }
 .document-body :is(.mermaid-diagram, .mermaid-block) svg { max-width: 100%; height: auto; }
@@ -161,10 +183,20 @@
 .mermaid-block small { display: block; font: 12px var(--font-ui); color: var(--danger); }
 .mermaid-block code { display: block; text-align: start; white-space: pre-wrap; }
 .code-bar {
-  display: flex; align-items: center; justify-content: space-between; padding-block-end: 5px; margin-block-end: 8px;
+  display: flex; align-items: center; justify-content: space-between; gap: 6px; padding-block-end: 5px; margin-block-end: 8px;
   border-block-end: 1px solid var(--border); color: var(--secondary); font: 12px/24px var(--font-code);
 }
-.reader-code :is(.copy-code, .code-fold) { min-height: 24px; font-family: var(--font-ui); }
+.code-actions { display: inline-flex; align-items: center; gap: 4px; flex: none; }
+.code-actions .text-button {
+  display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+  min-height: 26px; font: 12px/1.25 var(--font-ui); white-space: nowrap;
+}
+.code-actions .copy-code { min-inline-size: calc(3em + 30px); }
+:is(.code-actions, .table-actions) svg { width: 14px; height: 14px; flex: none; }
+:is(.copy-code, .copy-table)[data-copied="true"] { color: var(--positive); background: var(--hover); }
+.block-icon-check, [data-copied="true"] > .block-icon-copy { display: none; }
+[data-copied="true"] > .block-icon-check { display: block; }
+.reader-code .code-fold { min-height: 24px; font-family: var(--font-ui); }
 .reader-code > code { display: block; line-height: 1.6; overflow: auto; white-space: pre; }
 @media screen {
   .reader-code[data-collapsed="true"] > code { max-block-size: 24lh; overflow-y: hidden; }
@@ -411,8 +443,37 @@
 .selection-toolbar[data-below="true"] { transform: translateX(-50%); }
 .selection-toolbar .icon-button { min-width: 0; width: auto; }
 
+.block-modal-body.document-body {
+  flex: 1 1 auto; min-height: 0; max-width: none; margin: 0; padding: 0;
+  overflow: auto; overscroll-behavior: contain;
+  scrollbar-width: thin; scrollbar-color: var(--border-interactive) transparent;
+}
+.block-modal-body:focus-visible { outline-offset: -2px; }
+.block-modal-body .block-modal-code {
+  min-width: 100%; width: max-content; margin: 0; padding: 16px;
+  border: 0; border-radius: 0; overflow: visible; white-space: pre;
+}
+.block-modal-code > code { display: block; white-space: inherit; overflow-wrap: inherit; }
+.block-modal-body[data-wrap="true"] .block-modal-code { width: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.block-modal-table { min-width: 100%; width: max-content; }
+.block-modal-table table { margin: 0; border-collapse: separate; border-spacing: 0; }
+.block-modal-table :is(th, td) { padding: .65em 1em; }
+.block-modal-table thead th {
+  position: sticky; top: 0; z-index: 1;
+  background: linear-gradient(var(--bg-table-head), var(--bg-table-head)), var(--table-head, var(--panel));
+  box-shadow: inset 0 -1px var(--border-interactive);
+}
+.block-modal-table tbody tr + tr > td { border-block-start: 1px solid var(--border); }
+:root[data-theme="paper"] .block-modal-table tbody tr + tr > td { border-block-start: 0; }
+.block-modal-table tbody tr:hover > td { background: var(--hover); }
+@media (prefers-reduced-motion: reduce) {
+  .table-actions { transition: none; }
+}
+
 @media print {
-  .reader-find, .code-bar, .code-fold, .diagram-zoom, .reader-controls, .tree-menu { display: none; }
+  .reader-find, .code-bar, .code-fold, .diagram-zoom, .reader-controls, .tree-menu,
+  .document-body .table-actions, .code-actions .expand-code { display: none; }
+  .table-block { padding-block-start: 0; }
   .document-body { --border-interactive: #808897; --text-secondary: #4B5563; --text-selected: #111318; }
   .document-body :is(.frontmatter, .table-scroll, .diagram-scroll, .katex-display, .document-tag, .wiki-link) {
     background: #FFFFFF; box-shadow: none;

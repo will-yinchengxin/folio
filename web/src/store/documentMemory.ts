@@ -10,11 +10,14 @@ export interface CachedEditor {
   wrap: boolean
   mode: 'writing' | 'source'
   jumpSequence?: number
+  scrollTop?: number
 }
+
+export interface ViewportHandoff { line: number; sequence: number }
 
 export function createDocumentMemory() {
   const editors = new Map<string, CachedEditor>()
-  const reading = new Map<string, { top: number; jumpSequence?: number }>()
+  const reading = new Map<string, { top: number; line?: number; jumpSequence?: number }>()
   return {
     takeEditor(id: string) {
       const editor = editors.get(id)
