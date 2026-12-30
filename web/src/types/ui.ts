@@ -1,10 +1,11 @@
+import type { ResolvedThemeId } from '../theme/catalog'
 import type { Draft } from '../store/drafts'
 import type { AssetItem, BundleExportItem, DocumentResult, Fields, FolderLocation, TrashItem } from './api'
 
 export type RailView = 'files' | 'tags' | 'tasks' | 'assets' | 'trash'
 export type InspectorTab = 'outline' | 'backlinks' | 'info'
 export type ViewMode = 'read' | 'edit' | 'split'
-export type Theme = 'auto' | 'native' | 'paper' | 'pro' | 'graphite'
+export type Theme = 'auto' | ResolvedThemeId
 export type FontSize = 'sm' | 'md' | 'lg'
 export type ContentWidth = 'narrow' | 'comfortable' | 'wide'
 export type TreeTarget = FolderLocation & { name: string; docId?: string; root?: boolean }

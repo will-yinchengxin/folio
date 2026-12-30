@@ -1,3 +1,4 @@
+import { THEME_CATALOG } from '../theme/catalog'
 import { ArrowDown, ArrowUp, ChevronRight, CornerDownLeft, FileText, Search, Terminal } from 'lucide-react'
 import { useEffect, useId, useMemo, useState } from 'react'
 import { errorMessage, useWorkbench, useWorkbenchStore } from '../store/workbenchStore'
@@ -91,7 +92,7 @@ export function CommandPalette({ close, newTarget }: { close: () => void; newTar
     { label: '打开待办面板', alias: 'tasks todo checklist', enabled: true, run: () => state.setRail('tasks') },
     { label: '清理未引用图片', alias: 'cleanup unused images assets', enabled: true, run: () => { void state.cleanupAssets('trash_unreferenced').catch(error => state.notify(errorMessage(error))) } },
     { label: '打开回收站', alias: 'trash', enabled: true, run: () => state.setRail('trash') },
-    ...([['native', '现代原生'], ['paper', '暖白纸张'], ['pro', '专业效率'], ['graphite', '石墨深色']] as const).map(([theme, name]) => ({ label: `切换主题：${name}`, alias: `theme ${theme}`, enabled: true, run: () => state.setPrefs({ theme }) })),
+    ...THEME_CATALOG.map(({ id, label }) => ({ label: `切换主题：${label}`, alias: `theme ${id}`, enabled: true, run: () => state.setPrefs({ theme: id }) })),
     { label: '快捷键速查', alias: 'shortcuts keyboard help', key: '⌘/', enabled: true, run: () => state.setModal({ type: 'shortcuts' }) },
     { label: '偏好设置', alias: 'preferences settings', enabled: true, run: () => state.setModal({ type: 'prefs' }) },
     { label: '切换阅读视图', alias: 'read', key: '⌘1', enabled: !!tab, run: () => state.setView('read') },

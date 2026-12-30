@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 900" preserveAspectRatio="xMidYMid slice">
+  <defs>
+    <pattern id="grid" width="96" height="96" patternUnits="userSpaceOnUse">
+      <path d="M12 12h72M12 36h72M12 60h72M12 84h72" fill="none" stroke="#3A6B8C" stroke-width="1.8" stroke-linecap="round" stroke-dasharray="0 24"/>
+      <path d="M79 84h10m-5-5v10" stroke="#5B52A3"/>
+    </pattern>
+    <radialGradient id="falloff">
+      <stop offset=".62" stop-color="black"/>
+      <stop offset="1" stop-color="white"/>
+    </radialGradient>
+    <mask id="margin">
+      <rect width="1440" height="900" fill="url(#falloff)"/>
+    </mask>
+  </defs>
+  <rect width="1440" height="900" fill="url(#grid)" mask="url(#margin)" opacity=".115"/>
+  <g stroke-width=".85" fill="none" opacity=".81">
+    <g stroke="#5B52A3" stroke-opacity=".16">
+      <circle cx="1332" cy="84" r="240"/>
+      <circle cx="1332" cy="84" r="148.33"/>
+      <path d="M1092-8V324H1448M1184 84V-8M1332 232H1448M1086 78l12 12m-12 228l12 12m80-12l12 12m136-12l12 12"/>
+      <path d="M-8 612H276V908M-8 704H184V908M270 606l12 12m-12 80l12 12m-12 138l12 12"/>
+    </g>
+    <g stroke="#3A6B8C" stroke-opacity=".14">
+      <path d="M1036 380L1424-8M1020 84H1448M1332-8V374M1324 84h16m-8-8v16"/>
+      <path d="M1184 32V358M1052 232H1448M36 570V908M-8 852H334" stroke-dasharray="5 5"/>
+      <circle cx="36" cy="852" r="240"/>
+      <circle cx="36" cy="852" r="148.33"/>
+      <path d="M-8 808L92 908M-8 896L300 588"/>
+    </g>
+  </g>
+</svg>

@@ -6,6 +6,8 @@ import { FileTree } from '../components/FileTree'
 import { TagExplorer } from '../components/TagExplorer'
 import { createWorkbenchStore, WorkbenchContext, type WorkbenchStore } from '../store/workbenchStore'
 import { alpha, beta, fakeBackend, file, rootNode, trashItem } from './fixtures'
+import { THEME_CATALOG } from '../theme/catalog'
+import { themeContrast, themeVariables } from './themeStyles'
 import type { TreeNode } from '../types/api'
 
 const stores: WorkbenchStore[] = []
@@ -24,32 +26,17 @@ async function start(backend = fakeBackend(), component = <App />) {
   return { store, backend, ...render(<WorkbenchContext.Provider value={store}>{component}</WorkbenchContext.Provider>) }
 }
 
-function luminance(hex: string) {
-  const channels = hex.match(/[\da-f]{2}/gi)!.map(pair => parseInt(pair, 16) / 255)
-    .map(value => value <= .04045 ? value / 12.92 : ((value + .055) / 1.055) ** 2.4)
-  return .2126 * channels[0] + .7152 * channels[1] + .0722 * channels[2]
-}
-
-const themeCss = readFileSync('src/styles/themes.css', 'utf8')
-it.each(['native', 'paper', 'pro', 'graphite'])('meets WCAG AA text contrast in %s', theme => {
-  const block = themeCss.match(new RegExp(`:root\\[data-theme="${theme}"\\]\\s*\\{([^}]+)`))![1]
-  const token = (name: string): string => {
-    const value = block.match(new RegExp(`--${name}:\\s*(#[\\da-f]{6});`, 'i'))?.[1] ??
-      themeCss.match(new RegExp(`--${name}:\\s*var\\(--([a-z-]+)\\);`))?.[1]
-    if (!value) throw new Error(`Missing token --${name} in ${theme}`)
-    return value.startsWith('#') ? value : token(value)
+it.each(THEME_CATALOG.map(({ id }) => id))('meets WCAG AA text contrast in %s', theme => {
+  const { paint, ratio } = themeContrast(theme)
+  expect(ratio('--text-selected', '--bg-selected')).toBeGreaterThanOrEqual(4.5)
+  for (const bg of ['--bg-surface', '--bg-sidebar']) {
+    for (const tone of ['--muted', '--warning']) {
+      expect(ratio(tone, bg), `${tone} on ${bg}`).toBeGreaterThanOrEqual(4.5)
+    }
   }
-  const contrast = (fg: string, bg: string) => {
-    const values = [luminance(token(fg)), luminance(token(bg))]
-    expect((Math.max(...values) + .05) / (Math.min(...values) + .05), `${fg} on ${bg}`).toBeGreaterThanOrEqual(4.5)
-  }
-  contrast('text-selected', 'bg-selected')
-  for (const bg of ['bg-surface', 'bg-sidebar']) {
-    contrast('text-muted', bg)
-    contrast('warning', bg)
-  }
-  contrast('warning', 'warning-bg')
-  expect(new Set(['border', 'border-interactive', 'border-strong', 'text-muted'].map(token)).size).toBe(4)
+  expect(ratio('--warning', '--warning-bg')).toBeGreaterThanOrEqual(4.5)
+  expect(new Set(['--border', '--border-interactive', '--border-strong', '--muted']
+    .map(token => JSON.stringify(paint(token)))).size).toBe(4)
 })
 
 it('uses named containers for stage, TXT and Diff and reserves space for the short-window rail controls', () => {
@@ -63,7 +50,8 @@ it('uses named containers for stage, TXT and Diff and reserves space for the sho
   expect(prose).toMatch(/\.diff-view\s*\{[^}]*container: diff \/ inline-size/)
   expect(prose).toMatch(/@container diff \(width < 640px\)\s*\{[^}]*\.diff-pair\s*\{[^}]*grid-template-columns: minmax\(0, 1fr\)/)
   expect(prose).toMatch(/\.diff-cell code\s*\{[^}]*overflow: auto hidden; white-space: pre/)
-  expect(prose).toMatch(/data-theme="paper"\] \.workbench\[data-font="auto"\].*font-family:/)
+  expect(themeVariables('paper')['--font-reading-default']).toBe('var(--font-serif)')
+  expect(prose).toMatch(/\.document-body\s*\{[^}]*font:[^;]*var\(--font-reading\)/)
   expect(components).toMatch(/\.rail-main\s*\{[^}]*min-height: 0; overflow: auto/)
   expect(components).toMatch(/\.dialog-backdrop\s*\{[^}]*grid-template-columns: minmax\(0, 1fr\)/)
   expect(components).toMatch(/\.rail-bottom\s*\{[^}]*flex: none/)

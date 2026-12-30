@@ -216,19 +216,58 @@ describe('appearance and compact workspace', () => {
     const { backend, store } = await start()
     const trigger = screen.getByRole('button', { name: '外观主题' })
     expect(document.documentElement.dataset.theme).toBe('native')
-    for (const [name, theme] of [['暖白纸张', 'paper'], ['专业效率', 'pro'], ['石墨深色', 'graphite'], ['现代原生', 'native'], ['跟随系统', 'auto']] as const) {
+    for (const [name, theme] of [['宣纸书卷', 'paper'], ['建筑手稿', 'pro'], ['墨韵夜读', 'graphite'], ['晴岚画廊', 'native'], ['跟随系统', 'auto']] as const) {
       fireEvent.click(trigger)
       fireEvent.click(screen.getByRole('menuitemradio', { name: new RegExp(name) }))
       expect(screen.queryByRole('menu', { name: '外观主题' })).not.toBeInTheDocument()
       expect(trigger).toHaveFocus()
       expect(store.getState().prefs.theme).toBe(theme)
+      expect(localStorage.getItem('folio.theme')).toBe(theme)
       expect(document.documentElement.dataset.theme).toBe(theme === 'auto' ? 'native' : theme)
       await waitFor(() => expect(backend.requests('prefs/update').some((request: any) => request.preferences?.theme === theme)).toBe(true))
     }
     fireEvent.keyDown(window, { key: 'k', metaKey: true })
-    fireEvent.change(screen.getByRole('combobox', { name: '搜索文档或命令' }), { target: { value: '> 石墨深色' } })
-    fireEvent.click(screen.getByRole('option', { name: /石墨深色/ }))
+    fireEvent.change(screen.getByRole('combobox', { name: '搜索文档或命令' }), { target: { value: '> 墨韵夜读' } })
+    fireEvent.click(screen.getByRole('option', { name: /墨韵夜读/ }))
     expect(store.getState().prefs.theme).toBe('graphite')
+  })
+
+  it('updates the applied theme on system changes and offers the same themes in preferences', async () => {
+    const scheme = Object.assign(new EventTarget(), { matches: false })
+    const original = Object.getOwnPropertyDescriptor(window, 'matchMedia')
+    Object.defineProperty(window, 'matchMedia', { configurable: true, value: (query: string) =>
+      query === '(prefers-color-scheme: dark)' ? scheme : { matches: false } })
+    try {
+      const { store } = await start(fakeBackend({ theme: 'auto' }))
+      expect(document.documentElement.dataset.theme).toBe('native')
+      act(() => {
+        scheme.matches = true
+        scheme.dispatchEvent(new Event('change'))
+      })
+      expect(document.documentElement.dataset.theme).toBe('graphite')
+      expect(store.getState().prefs.theme).toBe('auto')
+      expect(localStorage.getItem('folio.theme')).toBe('auto')
+      act(() => {
+        scheme.matches = false
+        scheme.dispatchEvent(new Event('change'))
+      })
+      expect(document.documentElement.dataset.theme).toBe('native')
+
+      fireEvent.click(screen.getByRole('button', { name: '偏好设置' }))
+      const select = screen.getByRole('combobox', { name: '主题' })
+      expect(within(select).getAllByRole('option').map(option => option.textContent))
+        .toEqual(['晴岚画廊', '宣纸书卷', '建筑手稿', '墨韵夜读', '跟随系统'])
+      fireEvent.change(select, { target: { value: 'paper' } })
+      act(() => {
+        scheme.matches = true
+        scheme.dispatchEvent(new Event('change'))
+      })
+      expect(document.documentElement.dataset.theme).toBe('paper')
+      expect(store.getState().prefs.theme).toBe('paper')
+    } finally {
+      if (original) Object.defineProperty(window, 'matchMedia', original)
+      else Reflect.deleteProperty(window, 'matchMedia')
+    }
   })
 
   it('focuses the selected theme and toggles the menu from the trigger and its SVG', async () => {
@@ -242,8 +281,16 @@ describe('appearance and compact workspace', () => {
       fireEvent.click(trigger)
       const menu = screen.getByRole('menu', { name: '外观主题' })
       expect(trigger).toHaveAttribute('aria-expanded', 'true')
-      expect(within(menu).getAllByRole('menuitemradio')).toHaveLength(5)
-      expect(within(menu).getByRole('menuitemradio', { name: /暖白纸张/, checked: true })).toHaveFocus()
+      const options = within(menu).getAllByRole('menuitemradio')
+      expect(options).toHaveLength(5)
+      expect(options.slice(0, 4).map(option => option.querySelector('.theme-preview-canvas')?.textContent)).toEqual(['Aa', 'Aa', 'Aa', 'Aa'])
+      expect(options[4]).toHaveAccessibleName('跟随系统')
+      const selected = within(menu).getByRole('menuitemradio', { name: /宣纸书卷 人文典籍/, checked: true })
+      expect(selected).toHaveFocus()
+      fireEvent.keyDown(selected, { key: 'ArrowDown' })
+      expect(within(menu).getByRole('menuitemradio', { name: /建筑手稿 瑞士精密/ })).toHaveFocus()
+      fireEvent.keyDown(document.activeElement!, { key: 'End' })
+      expect(options[4]).toHaveFocus()
 
       fireEvent.pointerDown(target)
       act(() => trigger.focus())

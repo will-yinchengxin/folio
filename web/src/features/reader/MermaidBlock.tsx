@@ -1,35 +1,42 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Dialog } from '../../components/Dialog'
 import { useWorkbench } from '../../store/workbenchStore'
-import { useDark } from '../../utils/useDark'
-import { getMermaidSvg, mermaidInstance, renderMermaidSvg } from './mermaid'
+import { useResolvedTheme } from '../../utils/useDark'
+import { getMermaidSvg, mermaidInstance, readMermaidTheme, renderMermaidSvg } from './mermaid'
 
 export function MermaidBlock({ code }: { code: string }) {
-  const dark = useDark()
-  const theme = useWorkbench(state => state.prefs.theme)
-  const appearance = useMemo(() => ({ dark, theme }), [dark, theme])
+  const theme = useResolvedTheme()
+  const font = useWorkbench(state => state.uiPrefs.font)
+  const appearance = useMemo(() => readMermaidTheme(theme, font), [theme, font])
   const diagram = useMemo(() => ({ code, appearance, cached: getMermaidSvg(code, appearance) }), [code, appearance])
   const revision = useRef(0)
   const [expanded, setExpanded] = useState(false)
   const [result, setResult] = useState<{ diagram: typeof diagram; svg?: string; failed?: boolean }>()
   useEffect(() => {
     const version = ++revision.current
-    if (diagram.cached) return
+    // A cache hit can also be the last visible palette before an uncached switch.
+    if (diagram.cached) {
+      setResult({ diagram, svg: diagram.cached })
+      return
+    }
     void renderMermaidSvg(diagram.code, diagram.appearance).then(
       svg => { if (revision.current === version) setResult({ diagram, svg }) },
-      () => { if (revision.current === version) setResult({ diagram, failed: true }) },
+      () => {
+        if (revision.current === version) {
+          setResult(previous => previous?.diagram.code === diagram.code && previous.svg ? previous : { diagram, failed: true })
+        }
+      },
     )
     return () => { revision.current++ }
   }, [diagram])
-  const current = result?.diagram === diagram ? result : undefined
-  const svg = diagram.cached ?? current?.svg
+  const svg = diagram.cached ?? (result?.diagram.code === code ? result.svg : undefined)
   const markup = useMemo(() => svg && mermaidInstance(svg), [svg])
   const original = useMemo(() => {
     if (!expanded || !svg) return
     const width = Number(svg.match(/\bviewBox="\S+\s+\S+\s+([\d.]+)/)?.[1])
     return { width: width > 0 ? width : undefined, html: mermaidInstance(svg) }
   }, [expanded, svg])
-  if (current?.failed) return <><small>图表无法渲染，请检查 Mermaid 语法</small><code>{code}</code></>
+  if (result?.diagram === diagram && result.failed) return <><small>图表无法渲染，请检查 Mermaid 语法</small><code>{code}</code></>
   if (!markup) return <code>{code}</code>
   return <>
     <div className="diagram-scroll" dangerouslySetInnerHTML={{ __html: markup }} />

@@ -121,9 +121,12 @@ export function markdownHtml(tree: MarkdownTree, features = markdownFeatures(tre
       const fields = load(yaml.value, { schema: JSON_SCHEMA })
       if (fields && typeof fields === 'object' && !Array.isArray(fields)) {
         const properties = Object.entries(fields).map(([key, value]) => {
-          const display = Array.isArray(value) ? value.map(v => typeof v === 'object' ? '…' : v).join(', ') :
-            value && typeof value === 'object' ? Object.keys(value).join(', ') : String(value ?? '')
-          return '<div><dt>' + escapeHtml(key) + '</dt> <dd>' + escapeHtml(display) + '</dd></div>'
+          const display = Array.isArray(value) ? value.map(v => typeof v === 'object' ? '…' : String(v)) :
+            [value && typeof value === 'object' ? Object.keys(value).join(', ') : String(value ?? '')]
+          const markup = display.map(item => key === 'tags' && item
+            ? '<span class="document-tag">' + escapeHtml(item) + '</span>'
+            : escapeHtml(item)).join(', ')
+          return '<div><dt>' + escapeHtml(key) + '</dt> <dd>' + markup + '</dd></div>'
         })
         if (properties.length) front = '<section class="frontmatter" data-source-line="1" aria-label="文档属性">' +
           '<p>文档属性</p><dl>' + properties.join('') + '</dl></section>'

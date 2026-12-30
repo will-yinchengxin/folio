@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 900" preserveAspectRatio="xMidYMid slice">
+  <defs>
+    <pattern id="cotton" width="271" height="193" patternUnits="userSpaceOnUse" patternTransform="rotate(17)">
+      <path d="M19 57q4 2 8 1m64 68q-4-2-6-6m122-89q2-1 5-1m21 141q-3 0-9 4M130 8l3 7M16 159l-4 1M146 87q5-3 12-3m84 24l3 2M64 24l3-5m91 144l5 1" stroke="#787366" stroke-width=".8" stroke-opacity=".065" fill="none"/>
+    </pattern>
+    <linearGradient id="mist" x2="0" y2="1">
+      <stop stop-color="#4F6D57" stop-opacity=".075"/>
+      <stop offset="1" stop-color="#4F6D57" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#cotton)" d="M0 0h1440v900H0z"/>
+  <g transform="translate(317 0) scale(.78)" fill="#4F6D57" opacity=".12">
+    <path d="M1450 18Q1336 106 1233 127Q1164 143 1101 196M1320 98Q1257 98 1213 74M1234 127Q1206 155 1181 225M1357 77Q1313 132 1295 167" stroke="#4F6D57" stroke-width="1.6" fill="none"/>
+    <path d="M1296 97Q1241 96 1207 44Q1227 61 1247 68T1296 97M1251 89Q1216 75 1154 88Q1204 91 1251 89M1216 132Q1160 155 1101 147Q1157 132 1216 132M1178 151Q1147 198 1080 214Q1107 181 1178 151"/>
+    <path d="M1209 160Q1179 191 1166 266Q1194 240 1209 160M1205 165Q1227 198 1219 236Q1199 209 1205 165M1335 106Q1324 164 1263 207Q1280 170 1335 106M1324 123Q1324 181 1353 222Q1350 154 1324 123"/>
+  </g>
+  <path fill="url(#mist)" d="M790 862Q894 847 941 808T1012 776C1057 785 1104 684 1148 698S1211 754 1244 740S1377 649 1440 646V900H790Z"/>
+  <path fill="#787366" fill-opacity=".045" d="M938 900C999 848 1084 871 1158 802Q1191 775 1213 783C1262 798 1319 712 1355 715Q1398 721 1440 694V900Z"/>
+  <path fill="url(#mist)" d="M1096 900Q1143 836 1199 848C1271 859 1306 781 1361 809Q1404 812 1440 766V900Z"/>
+  <g transform="translate(1306 643) rotate(-4)" fill="none" stroke="#A6543D" stroke-width="2" opacity=".09">
+    <rect width="23" height="25" rx="2"/>
+    <path d="M5 5v15h4V4m5 0v16h5V9h-5m0-4h6"/>
+  </g>
+</svg>

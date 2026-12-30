@@ -20,6 +20,7 @@ import { loadUiPreferences, saveUiPreferences, type UiPreferences } from './uiPr
 import { installAutoSave } from './autoSave'
 import { createDocumentMemory } from './documentMemory'
 import { dailyNote } from '../utils/dailyNote'
+import { normalizeTheme } from '../theme/catalog'
 import { clampWidth, isCompactWorkspace } from '../utils/panelLayout'
 
 const defaults: Preferences = {
@@ -33,7 +34,7 @@ function oneOf<T extends string>(value: unknown, options: T[], fallback: T): T {
 }
 function preferenceValues(fields: Fields): Preferences {
   return {
-    theme: fields.theme === 'dark' ? 'graphite' : fields.theme === 'light' ? 'native' : oneOf(fields.theme, ['auto', 'native', 'paper', 'pro', 'graphite'], defaults.theme),
+    theme: normalizeTheme(fields.theme),
     fontSize: oneOf(fields.fontSize, ['sm', 'md', 'lg'], defaults.fontSize),
     contentWidth: oneOf(fields.contentWidth, ['narrow', 'comfortable', 'wide'], defaults.contentWidth),
     sidebarWidth: typeof fields.sidebarWidth === 'number' ? clampWidth('sidebar', fields.sidebarWidth) : defaults.sidebarWidth,

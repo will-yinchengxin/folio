@@ -3,7 +3,8 @@ import { describe, expect, it, vi } from 'vitest'
 import { App } from '../App'
 import { MermaidBlock } from '../features/reader/MermaidBlock'
 import { createWorkbenchStore, WorkbenchContext } from '../store/workbenchStore'
-import { readFileSync } from 'node:fs'
+import { THEME_CATALOG } from '../theme/catalog'
+import { themeContrast } from './themeStyles'
 import { buildExportHtml, downloadHtml } from '../utils/export'
 import { alpha, docResponse, fakeBackend } from './fixtures'
 
@@ -22,7 +23,6 @@ const diagram = vi.hoisted(() => ({
 }))
 vi.mock('mermaid', () => ({ default: diagram }))
 
-const themes = readFileSync('src/styles/themes.css', 'utf8')
 
 const sample = [
   '# 导出校对',
@@ -46,29 +46,13 @@ const sample = [
   '[Bad](javascript:bad%28%29)',
 ].join('\n')
 
-function luminance(hex: string) {
-  const rgb = hex.match(/\w{2}/g)!.map(channel => {
-    const srgb = parseInt(channel, 16) / 255
-    return srgb <= .04045 ? srgb / 12.92 : ((srgb + .055) / 1.055) ** 2.4
-  })
-  return rgb[0] * .2126 + rgb[1] * .7152 + rgb[2] * .0722
-}
-
-function contrast(first: string, second: string) {
-  const a = luminance(first)
-  const b = luminance(second)
-  return (Math.max(a, b) + .05) / (Math.min(a, b) + .05)
-}
-
 describe('W2 Swiss Ink themes', () => {
-  it.each(['native', 'paper', 'pro', 'graphite'])('%s muted and warning text meet 4.5:1', theme => {
-    const body = themes.match(new RegExp(`data-theme="${theme}"\\]\\s*\\{([^}]+)`))?.[1] ?? ''
-    const tokens = new Map(Array.from(body.matchAll(/--([a-z-]+):\s*(#[0-9A-F]{6});/gi), match => [match[1], match[2]]))
-    const value = (name: string) => tokens.get(name)!
-    for (const background of ['bg-app', 'bg-sidebar', 'bg-rail', 'bg-selected', 'bg-hover']) {
-      expect(contrast(value('text-muted'), value(background)), background).toBeGreaterThanOrEqual(4.5)
+  it.each(THEME_CATALOG.map(({ id }) => id))('%s muted and warning text meet 4.5:1', theme => {
+    const { ratio } = themeContrast(theme)
+    for (const background of ['--bg-app', '--bg-sidebar', '--bg-rail', '--bg-selected', '--bg-hover']) {
+      expect(ratio('--muted', background), background).toBeGreaterThanOrEqual(4.5)
     }
-    expect(contrast(value('warning'), value('warning-bg'))).toBeGreaterThanOrEqual(4.5)
+    expect(ratio('--warning', '--warning-bg')).toBeGreaterThanOrEqual(4.5)
   })
 })
 
@@ -168,11 +152,67 @@ it('uses the cached sanitized SVG immediately on a split preview refresh and sep
     expect(container.querySelector('.mermaid-block svg')).toBeInTheDocument()
     expect(container.querySelector('.mermaid-block code')).toBeNull()
     expect(diagram.render).toHaveBeenCalledOnce()
+    const previous = container.querySelector('.mermaid-block svg')
+    diagram.render.mockResolvedValueOnce({ svg: '<svg xmlns="http://www.w3.org/2000/svg"><text>Graphite</text></svg>' })
     act(() => store.getState().setPrefs({ theme: 'graphite' }))
-    await waitFor(() => expect(container.querySelector('.mermaid-block svg')).toBeInTheDocument())
+    await waitFor(() => {
+      const updated = container.querySelector('.mermaid-block svg')
+      expect(updated).toBeInTheDocument()
+      expect(updated).not.toBe(previous)
+      expect(updated).toHaveTextContent('Graphite')
+    })
     expect(diagram.render).toHaveBeenCalledTimes(2)
   } finally {
     unmount()
+    store.dispose()
+  }
+})
+
+it('holds the last SVG during palette changes, including a cache hit, but drops it on a source change', async () => {
+  const root = document.documentElement
+  const original = root.dataset.theme
+  root.dataset.theme = 'native'
+  const store = createWorkbenchStore(fakeBackend().client)
+  const source = 'flowchart LR\nA --> KeepVisible'
+  const block = (code: string) => <WorkbenchContext.Provider value={store}><MermaidBlock code={code} /></WorkbenchContext.Provider>
+  const chart = (label: string) => ({ svg: `<svg xmlns="http://www.w3.org/2000/svg"><text>${label}</text></svg>` })
+  let finish!: (result: { svg: string }) => void
+  diagram.render.mockClear()
+  diagram.render.mockResolvedValueOnce(chart('Native diagram'))
+    .mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    .mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    .mockResolvedValueOnce(chart('New source'))
+  const { container, rerender, unmount } = render(block(source))
+  try {
+    expect(await screen.findByText('Native diagram')).toBeVisible()
+    const native = container.querySelector('svg')
+    await act(async () => { root.dataset.theme = 'paper' })
+    await waitFor(() => expect(diagram.render).toHaveBeenCalledTimes(2))
+    expect(container.querySelector('svg')).toBe(native)
+    expect(container.querySelector('code')).toBeNull()
+    await act(async () => finish(chart('Paper diagram')))
+    expect(await screen.findByText('Paper diagram')).toBeVisible()
+
+    await act(async () => { root.dataset.theme = 'native' })
+    expect(screen.getByText('Native diagram')).toBeVisible()
+    expect(diagram.render).toHaveBeenCalledTimes(2)
+    const cached = container.querySelector('svg')
+    await act(async () => { root.dataset.theme = 'pro' })
+    await waitFor(() => expect(diagram.render).toHaveBeenCalledTimes(3))
+    expect(container.querySelector('svg')).toBe(cached)
+    expect(container.querySelector('code')).toBeNull()
+
+    const replacement = 'flowchart LR\nA --> ReplaceVisible'
+    rerender(block(replacement))
+    expect(container.querySelector('svg')).toBeNull()
+    expect(container.querySelector('code')?.textContent).toBe(replacement)
+    await act(async () => finish(chart('Obsolete diagram')))
+    expect(await screen.findByText('New source')).toBeVisible()
+    expect(screen.queryByText('Obsolete diagram')).toBeNull()
+  } finally {
+    unmount()
+    if (original === undefined) delete root.dataset.theme
+    else root.dataset.theme = original
     store.dispose()
   }
 })

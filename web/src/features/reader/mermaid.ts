@@ -1,13 +1,51 @@
 import DOMPurify from 'dompurify'
+import type { FontStyle } from '../../store/uiPreferences'
+import { getThemeMeta, type ResolvedThemeId } from '../../theme/catalog'
 
 let sequence = 0
 let queue = Promise.resolve()
 const cacheLimit = 64
 const cache = new Map<string, string>()
 const pending = new Map<string, Promise<string>>()
-type Appearance = { dark: boolean; theme?: string } | 'print'
-const keyFor = (code: string, appearance: Appearance) => JSON.stringify([code,
-  appearance === 'print' ? 'print' : [appearance.theme ?? document.documentElement.dataset.theme, appearance.dark]])
+const printTheme = {
+  darkMode: false, fontFamily: 'Inter, PingFang SC, sans-serif',
+  background: '#FFFFFF', primaryColor: '#E7EBEF', primaryBorderColor: '#526E9B',
+  primaryTextColor: '#282B31', secondaryTextColor: '#282B31', tertiaryTextColor: '#282B31',
+  textColor: '#282B31', lineColor: '#5F6672', clusterBorder: '#A1ABBA',
+  secondaryColor: '#F5F6F7', tertiaryColor: '#FFFFFF',
+}
+const readingFonts = {
+  auto: '--font-reading-default', sans: '--font-ui', serif: '--font-serif', mono: '--font-code',
+} as const
+
+export function readMermaidTheme(theme: ResolvedThemeId, font: FontStyle = 'auto') {
+  const { preview, isDark } = getThemeMeta(theme)
+  const css = getComputedStyle(document.documentElement)
+  const read = (token: string, fallback: string) => css.getPropertyValue(token).trim() || fallback
+  const ink = read('--ink', preview.ink)
+  const background = read('--canvas', preview.canvas)
+  const fontHint = font === 'auto' ? preview.font : font
+  return {
+    darkMode: isDark,
+    fontFamily: read(readingFonts[font], fontHint === 'serif' ? 'serif' :
+      fontHint === 'mono' ? 'monospace' : printTheme.fontFamily),
+    background,
+    primaryColor: read('--selected', preview.shell),
+    primaryBorderColor: read('--accent', preview.accent),
+    primaryTextColor: ink,
+    secondaryTextColor: ink,
+    tertiaryTextColor: ink,
+    textColor: ink,
+    lineColor: read('--secondary', ink),
+    clusterBorder: read('--border', preview.accent),
+    secondaryColor: read('--panel', preview.shell),
+    tertiaryColor: background,
+  }
+}
+
+// Include the captured CSS values so cached SVGs stay in sync with font overrides.
+type Appearance = ReturnType<typeof readMermaidTheme> | 'print'
+const keyFor = (code: string, appearance: Appearance) => JSON.stringify([code, appearance])
 
 function cachedSvg(key: string) {
   const svg = cache.get(key)
@@ -91,22 +129,13 @@ export function renderMermaidSvg(code: string, appearance: Appearance, signal?: 
   if (cached !== undefined) return Promise.resolve(cached)
   const existing = pending.get(key)
   if (existing) return existing
-  const dark = appearance !== 'print' && appearance.dark
-  const styles = appearance === 'print' ? undefined : getComputedStyle(document.documentElement)
-  const tokens = ['--bg-selected', '--text-primary', '--accent', '--text-secondary', '--bg-sidebar', '--bg-app']
-  const colors = new Map(tokens.map(token => [token, styles?.getPropertyValue(token).trim()]))
-  const color = (token: string, fallback: string) => colors.get(token) || fallback
   // Mermaid configuration is global, so render one diagram at a time.
   const svg = queue.then(async () => {
     const { default: mermaid } = await import('mermaid')
+    const themeVariables = appearance === 'print' ? printTheme : appearance
     mermaid.initialize({ securityLevel: 'strict', startOnLoad: false, suppressErrorRendering: true,
       theme: 'base', htmlLabels: false, flowchart: { htmlLabels: false },
-      themeVariables: { darkMode: dark, fontFamily: 'Inter, PingFang SC, sans-serif',
-        primaryColor: color('--bg-selected', dark ? '#2E323A' : '#E7EBEF'), primaryTextColor: color('--text-primary', dark ? '#E0E3E8' : '#282B31'),
-        primaryBorderColor: color('--accent', dark ? '#91AFD8' : '#526E9B'),
-        lineColor: color('--text-secondary', dark ? '#A4AAB5' : '#5F6672'),
-        secondaryColor: color('--bg-sidebar', dark ? '#25272B' : '#F5F6F7'),
-        tertiaryColor: color('--bg-app', dark ? '#1D1F22' : '#FFFFFF') } })
+      fontFamily: themeVariables.fontFamily, themeVariables })
     await mermaid.parse(code)
     const result = await mermaid.render('folioDiagram' + ++sequence, code)
     const clean = cleanSvg(result.svg)

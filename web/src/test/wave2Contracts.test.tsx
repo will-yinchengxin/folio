@@ -99,7 +99,7 @@ it('applies saved and system themes synchronously when local storage is availabl
     return documentElement
   }
   expect(run(() => 'paper')).toMatchObject({
-    dataset: { theme: 'paper' }, style: { backgroundColor: 'var(--bg-app, #FCFBF8)' },
+    dataset: { theme: 'paper' }, style: { backgroundColor: 'var(--bg-app, #FAF7F0)' },
   })
   expect(run(() => { throw Error('blocked') }).dataset.theme).toBe('graphite')
   expect(run(() => 'auto').dataset.theme).toBe('graphite')

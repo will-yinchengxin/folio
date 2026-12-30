@@ -7,6 +7,7 @@ import { describe, it, expect, vi } from 'vitest'
 import { App } from '../App'
 import { WorkbenchContext, createWorkbenchStore } from '../store/workbenchStore'
 import { alpha, beta, docResponse, fakeBackend } from './fixtures'
+import { themeVariables } from './themeStyles'
 import type { Diff } from '../types/api'
 
 const diff: Diff = { raw: '', hasChanges: true, added: 1, removed: 1, hunks: [
@@ -97,7 +98,8 @@ describe('editor and interactive reader', () => {
     const line = cm.contentDOM.querySelector('.cm-activeLine')!
     expect(line).toBeInTheDocument()
     const background = getComputedStyle(line).backgroundColor
-    expect(background).toMatch(/^(color-mix\(in srgb, var\(--accent\) 7%, transparent\)|rgba\(\d+, \d+, \d+, 0\.0(?:35|45)\))$/)
+    expect(background).toBe('var(--editor-line)')
+    expect(themeVariables(theme)['--editor-line']).toBe('color-mix(in srgb, var(--accent) 7%, transparent)')
   })
   it('continues checked tasks unchecked, formats text and opens replace controls', async () => {
     await start('- [x] Start')

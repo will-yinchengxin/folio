@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react'
 import { errorMessage, idPath, treeDocIds, useWorkbench, useWorkbenchStore } from '../store/workbenchStore'
 import { sameDraft, type Draft } from '../store/drafts'
 import type { FontStyle } from '../store/uiPreferences'
+import { THEME_CATALOG } from '../theme/catalog'
 import type { Preferences } from '../types/ui'
 import { copyText } from '../utils/clipboard'
 import { Dialog } from './Dialog'
@@ -14,7 +15,8 @@ export function PreferencesDialog({ close }: { close: () => void }) {
   return <Dialog title="偏好设置" close={close}>
     <div className="dialog-body prefs-fields">
       <label>主题<select data-initial-focus value={prefs.theme} onChange={event => setPrefs({ theme: event.target.value as Preferences['theme'] })}>
-        <option value="native">现代原生</option><option value="paper">暖白纸张</option><option value="pro">专业效率</option><option value="graphite">石墨深色</option><option value="auto">跟随系统</option>
+        {THEME_CATALOG.map(({ id, label }) => <option key={id} value={id}>{label}</option>)}
+        <option value="auto">跟随系统</option>
       </select></label>
       <label>正文字号<select value={prefs.fontSize} onChange={event => setPrefs({ fontSize: event.target.value as Preferences['fontSize'] })}>
         <option value="sm">小</option><option value="md">中</option><option value="lg">大</option>

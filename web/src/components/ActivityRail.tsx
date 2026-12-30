@@ -1,6 +1,7 @@
-import { FolderOpen, FolderPlus, Image, Keyboard, ListTodo, Search, Settings2, SunMoon, Tags, Trash2 } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { Check, FolderOpen, FolderPlus, Image, Keyboard, ListTodo, Search, Settings2, SunMoon, Tags, Trash2 } from 'lucide-react'
+import { useEffect, useState, type CSSProperties } from 'react'
 import { useWorkbench } from '../store/workbenchStore'
+import { THEME_CATALOG } from '../theme/catalog'
 import type { RailView } from '../types/ui'
 import { TabPopup, type TabPopupAnchor } from './TabPopup'
 
@@ -61,15 +62,21 @@ export function ActivityRail({ sidebarVisible }: { sidebarVisible: boolean }) {
           onClick={event => setAppearance(appearance ? null : { trigger: event.currentTarget, placement: 'right-end' })}><SunMoon /></button>
         {!zenMode && appearance?.trigger.isConnected && (
           <TabPopup anchor={appearance} label="外观主题" className="tab-popup appearance-menu" close={closeAppearance}>
-            {([
-              ['native', '现代原生', '冷静自然', '#F5F6F7', '#FFFFFF', '#526E9B'],
-              ['paper', '暖白纸张', '温润书卷', '#F0EEE9', '#FCFBF8', '#65785E'],
-              ['pro', '专业效率', '紧凑专注', '#F5F5F7', '#FFFFFF', '#716799'],
-              ['graphite', '石墨深色', '柔和夜间', '#25272B', '#1D1F22', '#91AFD8'],
-            ] as const).map(([id, name, description, side, canvas, accent]) => <button type="button" role="menuitemradio" aria-checked={theme === id} key={id} onClick={() => selectTheme(id)}>
-              <span className="theme-swatch"><i style={{ background: side }} /><i style={{ background: canvas }} /><i style={{ background: accent }} /></span><span><strong>{name}</strong><small>{description}</small></span>
-            </button>)}
-            <button type="button" role="menuitemradio" aria-checked={theme === 'auto'} onClick={() => selectTheme('auto')}>跟随系统</button>
+            {THEME_CATALOG.map(({ id, label, subtitle, preview }) =>
+              <button type="button" role="menuitemradio" aria-label={label + ' ' + subtitle} aria-checked={theme === id} key={id} onClick={() => selectTheme(id)}>
+                <span className="theme-preview" aria-hidden="true" data-theme-preview={id} data-font={preview.font} style={{
+                  '--preview-shell': preview.shell, '--preview-canvas': preview.canvas, '--preview-ink': preview.ink,
+                  '--preview-accent': preview.accent, '--preview-secondary': preview.secondaryAccent,
+                  '--preview-radius': `${preview.radius / 2}px`, fontWeight: preview.weight,
+                } as CSSProperties}><span className="theme-preview-canvas">Aa</span></span>
+                <span><strong>{label}</strong><small>{subtitle}</small></span>
+                {theme === id && <Check className="theme-check" aria-hidden="true" />}
+              </button>)}
+            <span role="separator" />
+            <button type="button" className="theme-auto" role="menuitemradio" aria-checked={theme === 'auto'} onClick={() => selectTheme('auto')}>
+              <SunMoon aria-hidden="true" /> 跟随系统
+              {theme === 'auto' && <Check className="theme-check" aria-hidden="true" />}
+            </button>
           </TabPopup>
         )}
         <button type="button" className="rail-button" data-tooltip="快捷键速查" data-tooltip-shortcut="⌘/" data-tooltip-pos="right" aria-label="快捷键速查" onClick={() => setModal({ type: 'shortcuts' })}><Keyboard /></button>

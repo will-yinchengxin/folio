@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 900" preserveAspectRatio="xMidYMid slice">
+  <defs>
+    <radialGradient id="sky">
+      <stop stop-color="#3B6398" stop-opacity=".11"/>
+      <stop offset=".55" stop-color="#649CC4" stop-opacity=".055"/>
+      <stop offset="1" stop-color="#649CC4" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glass">
+      <stop stop-color="#2F7A78" stop-opacity=".085"/>
+      <stop offset="1" stop-color="#2F7A78" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <ellipse cx="1294" cy="8" rx="452" ry="257" fill="url(#sky)"/>
+  <ellipse cx="1412" cy="216" rx="296" ry="328" fill="url(#glass)"/>
+  <g fill="#3B6398" fill-opacity=".035">
+    <path d="M870-16C1142 27 1062 285 1476 299C1076 325 1128 87 870-16Z"/>
+    <path d="M-32 594C136 634 196 898 520 926C163 912 92 677-32 594Z"/>
+  </g>
+  <g fill="none" stroke-width="1.15" stroke="#3B6398" stroke-opacity=".15" opacity=".71">
+    <path d="M870-16C1142 27 1062 285 1476 299M917-14C1156 34 1082 264 1472 290"/>
+    <path d="M-32 594C136 634 196 898 520 926M-18 622C144 685 176 882 471 922"/>
+    <g stroke="#2F7A78" stroke-opacity=".13">
+      <path d="M1036-24C1178 93 1110 339 1460 364M1072-22C1196 122 1136 366 1460 399"/>
+      <path d="M-24 751C127 719 283 758 376 922M-24 768C158 717 301 804 358 922"/>
+    </g>
+  </g>
+</svg>

@@ -1,10 +1,13 @@
 :root {
   --font-ui: Inter, -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
+  --font-native: "SF Pro Display", "SF Pro Text", Inter, -apple-system, "PingFang SC", sans-serif;
+  --font-pro: Inter, -apple-system, "SF Pro Text", "PingFang SC", sans-serif;
+  --font-graphite: "SF Pro Text", -apple-system, "PingFang SC", sans-serif;
+  --font-serif: "Iowan Old Style", Charter, "Songti SC", "Noto Serif CJK SC", "STSong", Georgia, serif;
   --font-code: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, monospace;
   --size-caption: 11px;
   --size-ui: 13px;
   --size-panel: 14px;
-  --radius-control: 9px;
   --radius-pill: 999px;
   --radius-menu: 12px;
   --radius-dialog: 16px;
@@ -18,13 +21,12 @@
   --control: 28px;
   --control-compact: 24px;
   --focus-ring: 2px solid var(--text-selected);
-  --header-height: 42px;
   --status-height: 27px;
   --theme-motion: 140ms ease;
   --layout-motion: 190ms ease;
+  --font-reading: var(--font-reading-default);
   --read-size: 16px;
   --content-width: 780px;
-  --heading-1: 1.85em;
   --heading-2: 1.42em;
   --heading-3: 1.18em;
   --heading-4: 1.07em;
