@@ -229,6 +229,9 @@ async fn reveal_in_finder(
         .await
 }
 
+#[cfg(any(target_os = "macos", test))]
+const DISCORD_INVITE: &str = "https://discord.gg/ZzfFUWAV7Q";
+
 #[cfg(target_os = "macos")]
 fn mac_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
     use tauri::menu::{MenuBuilder, MenuItem, PredefinedMenuItem as Native, SubmenuBuilder};
@@ -271,10 +274,13 @@ fn mac_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wr
             Some("CmdOrCtrl+Alt+I"),
         )?)
         .build()?;
+    let help = SubmenuBuilder::with_id(app, tauri::menu::HELP_SUBMENU_ID, "帮助")
+        .text("join-discord", "加入 Folio Discord 社区")
+        .build()?;
     let menu = MenuBuilder::new(app).items(&[&folio, &edit]);
     #[cfg(debug_assertions)]
     let menu = menu.item(&view);
-    menu.item(&window).build()
+    menu.items(&[&window, &help]).build()
 }
 
 pub fn run() {
@@ -312,6 +318,19 @@ pub fn run() {
         });
     #[cfg(target_os = "macos")]
     let builder = builder.menu(mac_menu).on_menu_event(|app, event| {
+        if event.id().as_ref() == "join-discord" {
+            // Only open the fixed community invite. No document data leaves Folio.
+            let result = std::process::Command::new("/usr/bin/open")
+                .arg(DISCORD_INVITE)
+                .status();
+            if !result.is_ok_and(|status| status.success()) {
+                app.dialog()
+                    .message(format!("请在浏览器中打开 {DISCORD_INVITE}"))
+                    .title("无法打开 Discord 邀请")
+                    .show(|_| {});
+            }
+            return;
+        }
         if let Some(window) = app.get_webview_window("main") {
             match event.id().as_ref() {
                 "close-window" => {
@@ -340,6 +359,17 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discord_invite_matches_about_panel_readme_and_release_notes() {
+        for text in [
+            include_str!("../Credits.html"),
+            include_str!("../../README.md"),
+            include_str!("../../.github/workflows/tests.yml"),
+        ] {
+            assert!(text.contains(DISCORD_INVITE));
+        }
+    }
 
     #[test]
     fn main_starts_hidden_and_fallback_only_shows_a_missing_first_frame() {

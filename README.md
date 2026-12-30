@@ -1,6 +1,12 @@
 # Folio · 纸间
 
+[![加入 Folio Discord 社区](https://img.shields.io/badge/Discord-Join%20Folio-5865F2?logo=discord&logoColor=white)][discord]
+
 Folio 是本地文档工作台。把笔记目录挂载进来，就能搜索正文、在阅读和编辑之间切换，并在保存前自动保留旧版本。可写挂载直接使用原文件，也可将目录以只读方式挂载。
+
+[加入 Folio Discord 社区][discord]，在 `#🛟help` 提问，在 `#🧰workflows` 分享笔记用法。中英文都欢迎。
+
+[discord]: https://discord.gg/ZzfFUWAV7Q
 
 ![Folio 阅读视图，左侧是文件树，右侧是可定位章节的大纲](docs/folio.png)
 

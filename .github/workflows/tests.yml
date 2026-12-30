@@ -103,9 +103,13 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_NOTES: |
+            macOS · Apple Silicon。打开 DMG，将 Folio.app 拖入应用程序。此版本使用临时签名，未经 Apple 公证。安装与迁移步骤见仓库 README。
+
+            [加入 Folio Discord 社区 · Join us on Discord](https://discord.gg/ZzfFUWAV7Q) · 使用求助、反馈与笔记交流
         run: |
           cd target/aarch64-apple-darwin/release/bundle/dmg
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "Folio $GITHUB_REF_NAME" \
-            --notes "macOS · Apple Silicon。打开 DMG，将 Folio.app 拖入应用程序。此版本使用临时签名，未经 Apple 公证。安装与迁移步骤见仓库 README。" \
+            --notes "$RELEASE_NOTES" \
             Folio_*_aarch64.dmg Folio_*_aarch64.dmg.sha256
