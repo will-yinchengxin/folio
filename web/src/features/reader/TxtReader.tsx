@@ -11,7 +11,9 @@ function unescapeAlt(raw: string) {
 function renderImageTag(altRaw: string, src: string, className = '') {
   const alt = unescapeAlt(altRaw)
   const cls = className ? ` class="${className}"` : ''
-  return `<img${cls} src="${escapeHtml(src)}" alt="${escapeHtml(alt)}">`
+  // Preserve control characters for path validation across HTML attribute parsing.
+  const destination = src.replace(/[\x00-\x1f]/g, char => encodeURIComponent(char))
+  return `<img${cls} src="${escapeHtml(destination)}" alt="${escapeHtml(alt)}">`
 }
 
 function valueHtml(value: string) {

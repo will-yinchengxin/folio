@@ -1113,6 +1113,136 @@ fn image_signatures_limits_and_exact_spelling() {
     let (ty, data) = s.image(id, "assets/legacy.png").unwrap();
     assert_eq!(ty, "image/png");
     assert_eq!(data, b"\x89PNG\r\n\x1a\n");
+    let path = t.path().join("notes/assets/legacy.png");
+    let original = path.to_str().unwrap();
+    let canonical = path.canonicalize().unwrap();
+    for path in [
+        original,
+        canonical.to_str().unwrap(),
+        &format!("file://{original}"),
+        &format!("FiLe://LOCALHOST{original}"),
+    ] {
+        assert_eq!(s.image(id, path).unwrap(), (ty, data.clone()));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn local_images_allow_document_ancestor_aliases_but_reject_links_below_them() {
+    use std::os::unix::fs::symlink;
+
+    let t = TempDir::new().unwrap();
+    let s = open(&t);
+    let workspace = create(&s, "note", "text");
+    let notes = t.path().join("notes");
+    let external = s.register_external_file(notes.join("note.md")).unwrap();
+    let images = notes.join("images");
+    fs::create_dir(&images).unwrap();
+    let png = b"\x89PNG\r\n\x1a\n";
+    let image = images.join("a.png");
+    fs::write(&image, png).unwrap();
+    let outside = t.path().join("outside.png");
+    fs::write(&outside, png).unwrap();
+
+    let alias = t.path().join("alias");
+    symlink(t.path().canonicalize().unwrap(), &alias).unwrap();
+    let alias_notes = alias.join("notes");
+    let inside_alias = t.path().join("inside-alias");
+    symlink(&images, &inside_alias).unwrap();
+    symlink(&notes, images.join("to-notes")).unwrap();
+    symlink(&images, notes.join("dir-link")).unwrap();
+    symlink(&image, notes.join("file-link.png")).unwrap();
+    symlink(&outside, notes.join("escape.png")).unwrap();
+
+    for id in [workspace["docId"].as_str().unwrap(), &external.id] {
+        let path = alias_notes.join("images/a.png");
+        for path in [
+            path.to_str().unwrap(),
+            &format!("file://{}", path.display()),
+        ] {
+            assert_eq!(s.image(id, path).unwrap(), ("image/png", png.to_vec()));
+        }
+        for path in [
+            alias_notes.join("dir-link/a.png"),
+            alias_notes.join("file-link.png"),
+            alias_notes.join("escape.png"),
+            alias_notes.join("images/to-notes/images/a.png"),
+            inside_alias.join("to-notes/images/a.png"),
+            outside.clone(),
+        ] {
+            assert_eq!(
+                s.image(id, path.to_str().unwrap()).unwrap_err().status(),
+                400,
+                "{path:?}"
+            );
+        }
+        assert_eq!(
+            s.image(id, "images/A.png").unwrap_err().status(),
+            if images.join("A.png").exists() {
+                400
+            } else {
+                404
+            }
+        );
+    }
+
+    let protected = t.path().join("data/private.png");
+    fs::write(&protected, png).unwrap();
+    fs::hard_link(&protected, notes.join("hard-link.png")).unwrap();
+    for id in [&external.id, workspace["docId"].as_str().unwrap()] {
+        let error = s.image(id, "hard-link.png").unwrap_err();
+        assert_eq!(error.status(), 400);
+        assert!(error.error.contains("多重硬链接"));
+    }
+    fs::rename(&notes, t.path().join("old-notes")).unwrap();
+    symlink(t.path().join("data"), &notes).unwrap();
+    let err = s.image(&external.id, "private.png").unwrap_err();
+    assert_eq!(err.status(), 400);
+    assert!(err.error.contains("Folio 内部"), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn workspace_image_pins_document_directory_and_rejects_substituted_links() {
+    use crate::storage::AFTER_IMAGE_RESOLVE;
+    use std::os::unix::fs::symlink;
+
+    let t = TempDir::new().unwrap();
+    let service = open(&t);
+    let doc = create(&service, "pin.md", "note");
+    let id = doc["docId"].as_str().unwrap();
+    let dir = t.path().join("notes");
+    let original = t.path().join("original");
+    let path = "nested/image.png";
+    let png = b"\x89PNG\r\n\x1a\n";
+    fs::create_dir(dir.join("nested")).unwrap();
+    fs::write(dir.join(path), png).unwrap();
+
+    // Swap the document directory after policy checks, before the file is opened.
+    let notes = dir.clone();
+    AFTER_IMAGE_RESOLVE.set(Some(Box::new(move || {
+        fs::rename(&notes, original).unwrap();
+        fs::create_dir_all(notes.join("nested")).unwrap();
+        fs::write(notes.join("pin.md"), "replacement").unwrap();
+        fs::write(notes.join(path), b"\x89PNG\r\n\x1a\nreplacement").unwrap();
+    })));
+    assert_eq!(service.image(id, path).unwrap().1, png);
+
+    let nested = dir.join("nested");
+    let data = t.path().join("data");
+    fs::write(data.join("image.png"), png).unwrap();
+    AFTER_IMAGE_RESOLVE.set(Some(Box::new(move || {
+        fs::rename(&nested, nested.with_file_name("old")).unwrap();
+        symlink(data, nested).unwrap();
+    })));
+    let error = service.image(id, path).unwrap_err();
+    assert_eq!(error.status(), 400);
+    assert!(error.error.contains("符号链接"));
+
+    fs::create_dir(dir.join("directory.png")).unwrap();
+    let error = service.image(id, "directory.png").unwrap_err();
+    assert_eq!(error.status(), 400);
+    assert!(error.error.contains("普通文件"));
 }
 
 #[test]
@@ -1283,6 +1413,14 @@ fn repository_guard_is_root_scoped() {
         run(&s, json!({"Search":{"query":"private-source"}}))["totalDocs"],
         0
     );
+    let protected_image = t.path().join("data/private.png");
+    fs::write(&protected_image, b"\x89PNG\r\n\x1a\n").unwrap();
+    for path in ["data/private.png", protected_image.to_str().unwrap()] {
+        assert_eq!(
+            s.image("default:kiwear.txt", path).unwrap_err().status(),
+            400
+        );
+    }
     for name in names {
         let id = format!("default:{name}/keep.md");
         fail(&s, json!({"Read":{"docId":id}}), 400);

@@ -290,6 +290,16 @@ impl Directory {
         }
         Ok(file)
     }
+
+    pub(crate) fn single_link_regular(&self, relative: &Path) -> Result<(fs::File, fs::Metadata)> {
+        use std::os::unix::fs::MetadataExt;
+        let file = self.regular(relative)?;
+        let meta = file.metadata()?;
+        if meta.nlink() > 1 {
+            return Err(Error::invalid("不支持直接打开多重硬链接文件"));
+        }
+        Ok((file, meta))
+    }
 }
 
 #[cfg(unix)]

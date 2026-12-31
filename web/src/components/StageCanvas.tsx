@@ -5,9 +5,9 @@ import { MarkdownReader } from '../features/reader/MarkdownReader'
 import { createScrollSync, type EditorActivity, type ScrollSyncController } from '../features/reader/scrollSync'
 import type { ViewportHandoff } from '../store/documentMemory'
 import { useWorkbench, useWorkbenchStore } from '../store/workbenchStore'
-import { isExternalDocId } from '../types/api'
+import { isExternalDoc } from '../types/api'
 import type { ContentTarget, TreeTarget, ViewMode } from '../types/ui'
-import { renderDocument } from '../utils/document'
+import { documentDirectory, renderDocument } from '../utils/document'
 import { useDocumentPreview } from './DocumentPreview'
 
 const CodeMirrorEditor = lazy(async () => ({
@@ -150,13 +150,14 @@ function PrintDocument({ docId }: { docId: string }) {
     // Browser-initiated printing in edit mode has no mounted reader.
     const prepare = () => {
       if (element.closest('.workbench')?.querySelector(':scope > .print-only')) return
-      const { tabs, assetUrl } = store.getState()
+      const { tabs, roots, assetUrl } = store.getState()
       const tab = tabs.find(item => item.id === docId)
       const doc = tab?.document?.doc
       if (!tab || !doc) return
       const version = ++revision
       const content = renderDocument(tab.text, doc.kind, {
-        ext: doc.ext, assetUrl: isExternalDocId(docId) ? undefined : path => assetUrl(docId, path),
+        ext: doc.ext, documentDir: documentDirectory(doc, roots), allowCentralizedAssets: !isExternalDoc(doc),
+        assetUrl: path => assetUrl(docId, path),
       })
       element.innerHTML = content.html
       void content.enhanced?.then(result => {

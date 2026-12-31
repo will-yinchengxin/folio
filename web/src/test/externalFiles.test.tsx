@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { StrictMode } from 'react'
-import { afterEach, expect, it } from 'vitest'
+import { afterEach, expect, it, vi } from 'vitest'
 import { App } from '../App'
 import { externalDiff } from '../features/diff/externalDiff'
 import { createDraftStore, draftPrefix } from '../store/drafts'
@@ -11,12 +11,14 @@ import { alpha, beta, bootstrapResponse, docResponse, fakeBackend } from './fixt
 
 const notes = { docId: 'ext:notes', path: '/Users/lee/Desktop/Imported.md', name: 'Imported.md', error: null, generation: 1 } as const
 const log = { docId: 'ext:log', path: '/tmp/debug.log', name: 'debug.log', error: null, generation: 2 } as const
+const txt = { docId: 'ext:txt', path: '/private/tmp/Other/Notes.txt', name: 'Notes.txt', error: null, generation: 3 } as const
 const invalid = { docId: null, path: '/tmp/binary.md', name: null, error: '无法打开文件：无效的 UTF-8 文本', generation: null }
-const diskDoc = (file: typeof notes | typeof log, text: string, version = 'v1') => {
+const diskDoc = (file: typeof notes | typeof log | typeof txt, text: string, version = 'v1') => {
   const result = docResponse(file.docId, text, version)
   return { ...result, doc: { ...result.doc, name: file.name, rootId: 'external', rootName: '外部文件',
     relPath: file.name, source: 'external' as const, externalPath: file.path,
-    ...(file === log ? { kind: 'code' as const, ext: '.log' } : {}) } }
+    ...(file === log ? { kind: 'code' as const, ext: '.log' } :
+      file === txt ? { kind: 'structured-txt' as const, ext: '.txt' } : {}) } }
 }
 
 let store: WorkbenchStore
@@ -59,6 +61,277 @@ function launch(files: Omit<ExternalOpenPayload, 'seq'>[] = [], options: {
   const view = render(options.strict ? <StrictMode>{app}</StrictMode> : app)
   return { backend, host, view, app }
 }
+
+const externalImageSource = [
+  '# 外部图片', '', '## 图片章节', '', '![相对](./assets/pic.png)', '', '![绝对](</Users/lee/Desktop/assets/中文 截图.png>)', '',
+  '![本机](file://localhost/Users/lee/Desktop/assets/local.png)', '',
+  '![集中资源](folio-asset://0123456789abcdef.png)', '', '![目录外](file:///etc/passwd)',
+].join('\n')
+const externalImagePaths = ['./assets/pic.png', 'assets/中文 截图.png', 'assets/local.png']
+
+function expectImageUrl(image: Element, docId: string, path: string, generation?: number) {
+  const src = image.getAttribute('src') ?? ''
+  expect(src).toContain('docId=' + encodeURIComponent(docId))
+  const url = new URL(src, window.location.href)
+  expect(url.pathname).toBe('/api/v1/assets/raw')
+  expect(url.searchParams.get('docId')).toBe(docId)
+  expect(url.searchParams.get('path')).toBe(path)
+  expect(url.searchParams.get('token')).toBe('test')
+  expect(url.searchParams.get('generation')).toBe(generation === undefined ? null : String(generation))
+}
+
+it('scopes read, split and lightbox images to their external tab and refreshes them on reopen', async () => {
+  const { backend, host, view } = launch([txt, notes], { setup: server => {
+    server.docs.set(notes.docId, diskDoc(notes, externalImageSource))
+    server.docs.set(txt.docId, diskDoc(txt, [
+      '# 外部文本', '![相对](./assets/pic.png)', '附件: ![绝对](/tmp/Other/assets/pic%25.png)',
+      '![本机](file:///private/tmp/Other/assets/local.png)', '![集中资源](folio-asset://0123456789abcdef.png)',
+    ].join('\n')))
+  } })
+  const reader = () => view.container.querySelector('.canvas-reader')!
+  const image = (alt: string) => within(reader() as HTMLElement).getByAltText(alt)
+  const preview = (alt: string, docId: string, path: string, generation: number) => {
+    fireEvent.click(image(alt))
+    const dialog = within(screen.getByRole('dialog', { name: alt }))
+    expectImageUrl(dialog.getByRole('img'), docId, path, generation)
+    expect(dialog.getByRole('button', { name: '复制图片引用' })).toBeEnabled()
+    fireEvent.click(dialog.getByRole('button', { name: '关闭预览' }))
+  }
+  await screen.findByRole('heading', { name: '外部图片' })
+  expectImageUrl(image('相对'), notes.docId, externalImagePaths[0], notes.generation)
+  expectImageUrl(image('绝对'), notes.docId, externalImagePaths[1], notes.generation)
+  expectImageUrl(image('本机'), notes.docId, externalImagePaths[2], notes.generation)
+  expect(image('绝对')).toHaveAttribute('data-asset-src', externalImagePaths[1])
+  expect(reader().querySelectorAll('img')).toHaveLength(3)
+  expect(reader()).toHaveTextContent('集中资源')
+  expect(reader()).toHaveTextContent('目录外')
+  preview('绝对', notes.docId, externalImagePaths[1], notes.generation)
+
+  const transfer = { files: [new File(['image'], 'upload.png', { type: 'image/png' })], items: [] }
+  const actions = within(screen.getByRole('group', { name: '图片章节 的操作' }))
+  fireEvent.click(actions.getByRole('button', { name: '追加内容' }))
+  const inline = screen.getByRole('textbox', { name: '追加内容' })
+  expect(fireEvent.paste(inline, { clipboardData: transfer })).toBe(false)
+  expect(fireEvent.drop(inline, { dataTransfer: transfer })).toBe(false)
+  expect(inline).toHaveValue('')
+  expect(screen.queryByRole('button', { name: '插入图片' })).not.toBeInTheDocument()
+  fireEvent.keyDown(inline, { key: 'Escape' })
+
+  fireEvent.click(screen.getByRole('button', { name: '分栏' }))
+  const editor = await screen.findByRole('textbox', { name: '文档编辑器' })
+  preview('相对', notes.docId, externalImagePaths[0], notes.generation)
+  expect(fireEvent.paste(editor, { clipboardData: transfer })).toBe(false)
+  expect(fireEvent.drop(editor, { dataTransfer: transfer })).toBe(false)
+  expect(screen.getByText('外部文件不支持上传图片')).toBeVisible()
+  expect(screen.queryByRole('button', { name: /插入图片|上传图片/ })).not.toBeInTheDocument()
+  expect(backend.requests('assets/upload')).toEqual([])
+  expect(store.getState().tabs.find(tab => tab.id === notes.docId)).toMatchObject({ text: externalImageSource, dirty: false })
+
+  fireEvent.click(screen.getByRole('tab', { name: 'Notes.txt · 外部' }))
+  await screen.findByRole('heading', { name: '外部文本' })
+  expectImageUrl(image('相对'), txt.docId, './assets/pic.png', txt.generation)
+  expectImageUrl(image('绝对'), txt.docId, 'assets/pic%.png', txt.generation)
+  expectImageUrl(image('本机'), txt.docId, 'assets/local.png', txt.generation)
+  expect(reader().querySelectorAll('img')).toHaveLength(3)
+  expect(reader()).toHaveTextContent('集中资源')
+  preview('相对', txt.docId, './assets/pic.png', txt.generation)
+  const clipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard')
+  const writeText = vi.fn(async (_text: string) => {})
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } })
+  try {
+    fireEvent.click(image('绝对'))
+    const lightbox = within(screen.getByRole('dialog', { name: '绝对' }))
+    fireEvent.click(lightbox.getByRole('button', { name: '复制图片引用' }))
+    expect(writeText).toHaveBeenCalledExactlyOnceWith('![绝对](assets/pic%25.png)')
+    await screen.findByText('已复制')
+    fireEvent.click(lightbox.getByRole('button', { name: '关闭预览' }))
+  } finally {
+    if (clipboard) Object.defineProperty(navigator, 'clipboard', clipboard)
+    else Reflect.deleteProperty(navigator, 'clipboard')
+  }
+
+  fireEvent.click(screen.getByRole('tab', { name: 'Imported.md · 外部' }))
+  const oldSrc = image('相对').getAttribute('src')
+  act(() => store.getState().closeTab(notes.docId))
+  expect(backend.requests('doc/external/close')).toContainEqual({ docId: notes.docId, generation: notes.generation })
+  act(() => host.emit([{ ...notes, generation: 4 }]))
+  await screen.findByRole('heading', { name: '外部图片' })
+  expectImageUrl(image('相对'), notes.docId, './assets/pic.png', 4)
+  expect(image('相对')).not.toHaveAttribute('src', oldSrc)
+  preview('相对', notes.docId, './assets/pic.png', 4)
+})
+
+it('closes an open lightbox when the same external document gets a new grant', async () => {
+  const { host } = launch([notes], { setup: server => {
+    server.docs.set(notes.docId, diskDoc(notes, externalImageSource))
+  } })
+  fireEvent.click(await screen.findByAltText('相对'))
+  const dialog = screen.getByRole('dialog', { name: '相对' })
+  expectImageUrl(within(dialog).getByRole('img'), notes.docId, './assets/pic.png', notes.generation)
+  act(() => host.emit([{ ...notes, generation: 8 }]))
+  await waitFor(() => expect(dialog).not.toBeInTheDocument())
+  const current = screen.getByAltText('相对')
+  expectImageUrl(current, notes.docId, './assets/pic.png', 8)
+  fireEvent.click(current)
+  expectImageUrl(within(screen.getByRole('dialog', { name: '相对' })).getByRole('img'), notes.docId, './assets/pic.png', 8)
+})
+
+function blobText(blob: Blob) {
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result))
+    reader.onerror = () => reject(reader.error)
+    reader.readAsText(blob)
+  })
+}
+
+function mockRichClipboard() {
+  const clipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard')
+  const clipboardItem = Object.getOwnPropertyDescriptor(globalThis, 'ClipboardItem')
+  class Item { constructor(readonly data: Record<string, Blob | Promise<Blob>>) {} }
+  const write = vi.fn(async (_items: Item[]) => {})
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { write } })
+  Object.defineProperty(globalThis, 'ClipboardItem', { configurable: true, value: Item })
+  function restoreClipboard() {
+    if (clipboard) Object.defineProperty(navigator, 'clipboard', clipboard)
+    else Reflect.deleteProperty(navigator, 'clipboard')
+    if (clipboardItem) Object.defineProperty(globalThis, 'ClipboardItem', clipboardItem)
+    else Reflect.deleteProperty(globalThis, 'ClipboardItem')
+  }
+  return { write, restoreClipboard }
+}
+
+it('copies only document-local table images from an external grant without exposing the token', async () => {
+  const png = 'data:image/png;base64,AAAA'
+  const { backend } = launch([notes], { setup: server => {
+    server.docs.set(notes.docId, diskDoc(notes, [
+      '| 图片 |', '| --- |', '| ![本机](file:///Users/lee/Desktop/assets/a%20b.png) ![集中](folio-asset://0123456789abcdef.png) |',
+    ].join('\n')))
+    server.on('doc/read', ({ docId, imagePath }) => imagePath ? { image: png } : server.docs.get(docId)!)
+  } })
+  expectImageUrl(await screen.findByAltText('本机'), notes.docId, 'assets/a b.png', notes.generation)
+  const { write, restoreClipboard } = mockRichClipboard()
+  try {
+    fireEvent.click(screen.getByRole('button', { name: '复制表格' }))
+    await screen.findByText('已复制表格')
+    const html = await blobText(await write.mock.calls[0][0][0].data['text/html'])
+    expect(html).not.toMatch(/token=|\/api\/v1\/assets\/raw|\/api\/asset|data-asset-src|file:|folio-asset:/i)
+    const doc = new DOMParser().parseFromString(html, 'text/html')
+    expect(Array.from(doc.images, img => img.src)).toEqual([png])
+    expect(doc.body.textContent).toContain('集中')
+    expect(backend.requests('doc/read').filter(body => (body as { imagePath?: string }).imagePath !== undefined))
+      .toEqual([{ docId: notes.docId, imagePath: 'assets/a b.png' }])
+  } finally {
+    restoreClipboard()
+  }
+})
+
+it('keeps absolute, file URL and centralized images together in the workspace preview', async () => {
+  launch([notes], { setup: server => {
+    server.docs.set(alpha, docResponse(alpha, [
+      '# 工作区图片', '', '![绝对](/tmp/notes/folder/assets/pic.png)',
+      '![本机](file:///tmp/notes/folder/assets/local.png)', '![集中](folio-asset://0123456789abcdef.png)',
+    ].join('\n')))
+  } })
+  await screen.findByRole('heading', { name: '外部笔记' })
+  fireEvent.click(screen.getByRole('tab', { name: 'Alpha.md' }))
+  expectImageUrl(await screen.findByAltText('绝对'), alpha, 'assets/pic.png')
+  expectImageUrl(screen.getByAltText('本机'), alpha, 'assets/local.png')
+  expectImageUrl(screen.getByAltText('集中'), alpha, 'folio-asset://0123456789abcdef.png')
+})
+
+it('uses authenticated external images in both the edit-mode print view and the menu print snapshot', async () => {
+  const { view } = launch([notes], { setup: server => {
+    server.docs.set(notes.docId, diskDoc(notes, externalImageSource))
+  } })
+  await screen.findByRole('heading', { name: '外部图片' })
+  fireEvent.click(screen.getByRole('button', { name: '编辑' }))
+  await screen.findByRole('textbox', { name: '文档编辑器' })
+  const hidden = view.container.querySelector('.stage-canvas .print-only')!
+  const checkImages = (article: Element) => {
+    const images = Array.from(article.querySelectorAll('img'))
+    expect(images).toHaveLength(3)
+    images.forEach((image, i) => expectImageUrl(image, notes.docId, externalImagePaths[i], notes.generation))
+    expect(article).toHaveTextContent('集中资源')
+    expect(article).toHaveTextContent('目录外')
+    expect(article.innerHTML).not.toMatch(/file:|folio-asset:/i)
+  }
+  window.dispatchEvent(new Event('beforeprint'))
+  checkImages(hidden)
+  window.dispatchEvent(new Event('afterprint'))
+  expect(hidden).toBeEmptyDOMElement()
+
+  let snapshot: Element | undefined
+  const print = vi.spyOn(window, 'print').mockImplementation(() => {
+    window.dispatchEvent(new Event('beforeprint'))
+    snapshot = view.container.querySelector('.workbench > .print-only') ?? undefined
+    window.dispatchEvent(new Event('afterprint'))
+  })
+  try {
+    fireEvent.click(screen.getByRole('button', { name: '更多' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: '打印或保存 PDF' }))
+    await waitFor(() => expect(print).toHaveBeenCalledOnce())
+    expect(snapshot).toHaveAttribute('data-doc-id', notes.docId)
+    checkImages(snapshot!)
+    expect(view.container.querySelector('.workbench > .print-only')).toBeNull()
+    expect(hidden).toBeEmptyDOMElement()
+  } finally {
+    print.mockRestore()
+    window.dispatchEvent(new Event('afterprint'))
+  }
+})
+
+it('copies and downloads external images as data URLs using only normalized document-local reads', async () => {
+  const png = 'data:image/png;base64,iVBORw0KGgo='
+  const { backend } = launch([notes], { setup: server => {
+    const doc = diskDoc(notes, externalImageSource)
+    server.docs.set(notes.docId, doc)
+    server.on('doc/read', ({ docId, imagePath }) => imagePath ? { image: png } : server.docs.get(docId)!)
+  } })
+  await screen.findByRole('heading', { name: '外部图片' })
+  const choose = (label: string) => {
+    fireEvent.click(screen.getByRole('button', { name: '更多' }))
+    expect(screen.queryByRole('menuitem', { name: /导出标准 Markdown/ })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('menuitem', { name: label }))
+  }
+  const assertEmbedded = (html: string) => {
+    const root = new DOMParser().parseFromString(html, 'text/html')
+    const images = (root.querySelector('main') ?? root.body).querySelectorAll('img')
+    expect(Array.from(images, image => [image.alt, image.getAttribute('src')])).toEqual([
+      ['相对', png], ['绝对', png], ['本机', png],
+    ])
+    expect(root.body.textContent).toContain('集中资源')
+    expect(root.body.textContent).toContain('目录外')
+    expect(html).not.toMatch(/file:|folio-asset:|\/api\/v1\/assets\/raw/i)
+  }
+  const { write, restoreClipboard } = mockRichClipboard()
+  const create = vi.fn((_blob: Blob) => 'blob:external-export')
+  const originalURL = globalThis.URL
+  globalThis.URL = class extends originalURL {
+    static override createObjectURL = create
+    static override revokeObjectURL = vi.fn()
+  }
+  const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+  try {
+    choose('复制为富文本')
+    await screen.findByText('已复制为富文本')
+    expect(write).toHaveBeenCalledOnce()
+    const [{ data }] = write.mock.calls[0][0]
+    assertEmbedded(await blobText(await data['text/html']))
+    expect(await blobText(await data['text/plain'])).toBe(externalImageSource)
+    choose('导出 HTML')
+    await waitFor(() => expect(click).toHaveBeenCalledOnce())
+    expect(click.mock.contexts[0]).toHaveProperty('download', 'Imported.html')
+    assertEmbedded(await blobText(create.mock.calls[0][0]))
+    expect(backend.requests('doc/read').filter(body => (body as { imagePath?: string }).imagePath !== undefined)).toEqual(
+      [...externalImagePaths, ...externalImagePaths].map(imagePath => ({ docId: notes.docId, imagePath })))
+    expect(backend.requests('doc/export-markdown')).toEqual([])
+  } finally {
+    click.mockRestore()
+    globalThis.URL = originalURL
+    restoreClipboard()
+  }
+})
 
 it('subscribes before bootstrapping, drains Finder launch files in order, and skips onboarding even with an invalid payload', async () => {
   const { host, backend, view } = launch([log, notes, invalid])

@@ -14,6 +14,7 @@ use crate::{
     trash::TrashStore,
     watcher::Monitor,
 };
+use base64::{Engine, engine::general_purpose::STANDARD};
 use parking_lot::RwLock;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -288,6 +289,9 @@ impl FolioService {
         bundle::export_markdown(snapshot, &self.assets)
     }
     pub fn image(&self, id: &str, path: &str) -> Result<(&'static str, Vec<u8>)> {
+        if is_external_doc_id(id) {
+            return self.external.read_image(id, path);
+        }
         let state = self.shared.state.read();
         if let Some(asset_id) = assets::parse_asset_uri(path) {
             storage::image_doc_dir(&state.cfg, id, false)?;
@@ -343,6 +347,15 @@ impl FolioService {
     pub fn execute(&self, cmd: Command) -> Result<Value> {
         use Command::*;
         let cmd = match cmd {
+            Read {
+                doc_id,
+                image_path: Some(path),
+            } => {
+                let (mime, bytes) = self.image(&doc_id, &path)?;
+                return Ok(
+                    json!({"image": format!("data:{mime};base64,{}", STANDARD.encode(bytes))}),
+                );
+            }
             Read {
                 doc_id,
                 image_path: None,
@@ -449,17 +462,6 @@ impl FolioService {
             Search(search) => Ok(idx.search(&search)),
             Tasks(filters) => idx.tasks(&cfg.roots, &filters),
             AssetsList {} => self.assets.list(&self.asset_references(&s)?),
-            Read {
-                doc_id,
-                image_path: Some(path),
-            } => {
-                if let Some(asset_id) = assets::parse_asset_uri(&path) {
-                    storage::image_doc_dir(cfg, &doc_id, false)?;
-                    self.assets.data_url(asset_id)
-                } else {
-                    storage::image_url(cfg, &doc_id, &path)
-                }
-            }
             Read { doc_id, .. } => self.document(&s, &doc_id, storage::read(cfg, &doc_id)?),
             Check { doc_id } => storage::check(cfg, &doc_id),
             History { doc_id } => {

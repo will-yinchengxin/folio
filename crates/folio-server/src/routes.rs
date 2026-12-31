@@ -263,9 +263,15 @@ async fn raw(State(s): State<AppState>, uri: Uri) -> ApiResult<Response> {
     let q: Image = serde_urlencoded::from_str(uri.query().unwrap_or(""))
         .map_err(|_| Error::invalid("缺少图片参数"))?;
     if let Some(asset_id) = q.asset_id {
+        if q.doc_id.is_some() || q.path.is_some() {
+            return Err(Error::invalid("assetId 不能与 docId 或 path 混用").into());
+        }
         let trashed = q.trashed;
         let (mime, bytes) = blocking(move || s.service.asset(&asset_id, trashed)).await?;
         return Ok(([(CONTENT_TYPE, mime), (CACHE_CONTROL, ASSET_CACHE)], bytes).into_response());
+    }
+    if q.trashed {
+        return Err(Error::invalid("trashed=true 仅适用于 assetId").into());
     }
     let (Some(doc_id), Some(path)) = (q.doc_id, q.path) else {
         return Err(Error::invalid("缺少 docId 或 path").into());

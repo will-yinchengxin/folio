@@ -1,3 +1,5 @@
+import { isEmbeddedImage } from './markdownPipeline'
+
 export function stripFindMarks(root: HTMLElement): HTMLElement {
   const clone = root.cloneNode(true) as HTMLElement
   for (const mark of clone.querySelectorAll('mark.find-hit, mark.current-hit')) {
@@ -90,11 +92,12 @@ export function tableDimensions(table: HTMLTableElement): { rows: number; cols: 
   return { rows: rows.length, cols }
 }
 
-export function cleanTable(table: HTMLTableElement): HTMLTableElement {
+export function cleanTable(table: HTMLTableElement, prepareImage?: (image: HTMLImageElement) => void): HTMLTableElement {
   const clone = stripFindMarks(table) as HTMLTableElement
   for (const control of clone.querySelectorAll('button, .reader-controls')) {
     control.replaceWith(...(control.matches('button.wiki-link') ? control.childNodes : []))
   }
+  if (prepareImage) clone.querySelectorAll('img').forEach(prepareImage)
   for (const element of [clone, ...clone.querySelectorAll('*')]) {
     for (const attribute of Array.from(element.attributes)) {
       if (/^(?:data-|on|aria-(?:haspopup|describedby|label)$)|^(?:tabindex|role|contenteditable|title)$/.test(attribute.name)) {
@@ -105,18 +108,66 @@ export function cleanTable(table: HTMLTableElement): HTMLTableElement {
   return clone
 }
 
+type ReadImage = (path: string) => Promise<string>
+const privateImageUrl = /\/api\/(?:v1\/assets\/raw|asset)(?:[/?#]|$)|token=/i
+
+function prepareClipboardImage(image: HTMLImageElement, local: Map<string, HTMLImageElement[]>) {
+  image.removeAttribute('srcset')
+  const path = image.dataset.assetSrc
+  const src = image.getAttribute('src') ?? ''
+  if (path === undefined) {
+    if (isEmbeddedImage(src)) return
+    if (/^https?:\/\//i.test(src) && !privateImageUrl.test(src) && !privateImageUrl.test(image.src)) return
+  }
+
+  // Only the renderer's normalized path may authorize a read. Never reconstruct
+  // one from a URL supplied by the document.
+  image.removeAttribute('src')
+  if (!path) {
+    image.replaceWith(image.alt)
+    return
+  }
+  const group = local.get(path)
+  if (group) group.push(image)
+  else local.set(path, [image])
+}
+
+async function embedTableImages(table: HTMLTableElement, local: Map<string, HTMLImageElement[]>,
+  isCurrent: () => boolean, readImage?: ReadImage) {
+  for (const [path, images] of local) {
+    let data: string | undefined
+    try { data = await readImage?.(path) }
+    catch { /* Use the alt text for unavailable files. */ }
+    if (!isCurrent()) throw new Error('Table copy superseded')
+    const embedded = data && isEmbeddedImage(data) ? data : undefined
+    for (const image of images) {
+      if (embedded) image.src = embedded
+      else image.replaceWith(image.alt)
+    }
+  }
+  return new Blob([table.outerHTML], { type: 'text/html' })
+}
+
 export async function copyTableContent(
   table: HTMLTableElement, notify: (message: string) => void, isCurrent: () => boolean = () => true,
+  readImage?: ReadImage,
 ): Promise<boolean> {
   if (!isCurrent()) return false
-  const clean = cleanTable(table)
+  const local = new Map<string, HTMLImageElement[]>()
+  const clean = cleanTable(table, image => prepareClipboardImage(image, local))
   const tsv = tableToTsv(clean)
   try {
     if (typeof ClipboardItem !== 'undefined' && navigator.clipboard?.write) {
-      await navigator.clipboard.write([new ClipboardItem({
-        'text/html': new Blob([clean.outerHTML], { type: 'text/html' }),
+      // WebKit needs the write during the click, even while local images load.
+      const html = local.size
+        ? embedTableImages(clean, local, isCurrent, readImage)
+        : new Blob([clean.outerHTML], { type: 'text/html' })
+      if (html instanceof Promise) void html.catch(() => {})
+      const write = navigator.clipboard.write([new ClipboardItem({
+        'text/html': html,
         'text/plain': new Blob([tsv], { type: 'text/plain' }),
       })])
+      await Promise.all([write, html])
       return isCurrent()
     }
   } catch { /* Some WebViews expose rich clipboard writes but reject them. */ }

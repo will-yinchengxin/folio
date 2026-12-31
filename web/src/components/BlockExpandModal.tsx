@@ -69,7 +69,7 @@ export function BlockExpandModal({ block, close, copy }: { block: ExpandedBlock;
             </button>
             <ModalCopyButton label="复制代码" copied={copied === 'code'} onClick={() => copyContent('code', block.source)} />
           </> : <>
-            <ModalCopyButton label="复制表格" copied={copied === 'table'} onClick={() => copyContent('table', block.table)} />
+            <ModalCopyButton label="复制表格" copied={copied === 'table'} onClick={() => copyContent('table', block.original)} />
             <ModalCopyButton label="复制 Markdown" icon={FileCode} copied={copied === 'markdown'}
               onClick={() => copyContent('markdown', block.markdown)} />
           </>}

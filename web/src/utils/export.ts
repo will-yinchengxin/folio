@@ -1,6 +1,7 @@
 import katexCss from 'katex/dist/katex.min.css?raw'
 import signatureWatermarkDataUrl from '../../public/signature-will-yin.png?inline'
 import { renderMermaidCharts } from '../features/reader/mermaid'
+import type { RenderOptions } from '../features/reader/markdownPipeline'
 import type { DocKind } from '../types/api'
 import { escapeHtml, isEmbeddedImage, renderDocument } from './document'
 
@@ -43,15 +44,18 @@ const formulaStyles = katexCss.replace(/@font-face\s*\{[^}]*\}/g, '') + `
 }
 `
 
-function exportContent(text: string, kind: DocKind, assets: ReadonlyMap<string, string>, ext?: string) {
-  return renderDocument(text, kind, { ext, assetUrl: path => {
+type ImageRenderOptions = Pick<RenderOptions, 'documentDir' | 'allowCentralizedAssets'>
+
+function exportContent(text: string, kind: DocKind, assets: ReadonlyMap<string, string>, options: ImageRenderOptions & { ext?: string }) {
+  return renderDocument(text, kind, { ...options, assetUrl: path => {
     const data = assets.get(path)
     return data && isEmbeddedImage(data) ? data : undefined
   } })
 }
 
-export function buildExportHtml(title: string, text: string, kind: DocKind, assets: ReadonlyMap<string, string> = new Map()): string {
-  return wrapHtml(title, exportContent(text, kind, assets).html)
+export function buildExportHtml(title: string, text: string, kind: DocKind, assets: ReadonlyMap<string, string> = new Map(),
+  options: ImageRenderOptions = {}): string {
+  return wrapHtml(title, exportContent(text, kind, assets, options).html)
 }
 
 function wrapHtml(title: string, html: string) {
@@ -79,11 +83,11 @@ async function loadImages(paths: string[], resolve: ImageResolver) {
   return assets
 }
 
-async function inlineImages(text: string, kind: DocKind, resolve?: ImageResolver, ext?: string) {
-  let content = renderDocument(text, kind, { ext })
+async function inlineImages(text: string, kind: DocKind, resolve: ImageResolver | undefined, options: ImageRenderOptions & { ext?: string }) {
+  let content = renderDocument(text, kind, options)
   if (resolve && content.assetPaths.length) {
     const assets = await loadImages(content.assetPaths, resolve)
-    if (assets.size) content = exportContent(text, kind, assets, ext)
+    if (assets.size) content = exportContent(text, kind, assets, options)
   }
   return (await (content.enhanced ?? content)).html
 }
@@ -97,10 +101,11 @@ const richStyles = {
   img: 'max-width:100%;height:auto',
 }
 
-export async function buildRichTextHtml(text: string, kind: DocKind, resolveImage?: ImageResolver, ext?: string) {
+export async function buildRichTextHtml(text: string, kind: DocKind, resolveImage?: ImageResolver, ext?: string,
+  options: ImageRenderOptions = {}) {
   const root = document.createElement('div')
   root.style.cssText = 'font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;font-size:15px;line-height:1.75;color:#1f2937'
-  root.innerHTML = await inlineImages(text, kind, resolveImage, ext)
+  root.innerHTML = await inlineImages(text, kind, resolveImage, { ...options, ext })
   for (const checkbox of root.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')) {
     checkbox.replaceWith(checkbox.checked ? '☑ ' : '☐ ')
   }
@@ -116,8 +121,9 @@ export async function buildRichTextHtml(text: string, kind: DocKind, resolveImag
   return root.outerHTML
 }
 
-export async function downloadHtml(title: string, text: string, kind: DocKind, loadImage?: ImageResolver, ext?: string) {
-  let body = await inlineImages(text, kind, loadImage, ext)
+export async function downloadHtml(title: string, text: string, kind: DocKind, loadImage?: ImageResolver, ext?: string,
+  options: ImageRenderOptions = {}) {
+  let body = await inlineImages(text, kind, loadImage, { ...options, ext })
   if (body.includes('class="mermaid-block"')) body = await renderMermaidCharts(body)
   const html = wrapHtml(title, body)
   const filename = title.replace(/\.[^.]+$/, '').replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_') || 'Folio'
@@ -132,7 +138,7 @@ export async function downloadHtml(title: string, text: string, kind: DocKind, l
   setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
-interface PrintSnapshot {
+interface PrintSnapshot extends ImageRenderOptions {
   docId: string
   title: string
   text: string
@@ -152,8 +158,10 @@ export async function printPdf(snapshot: PrintSnapshot, current: () => boolean) 
   clearActivePrint?.()
   const request = ++printRequest
   const stale = () => request !== printRequest || !shell.isConnected || !current()
-  const { docId, title, text, kind, ext, theme, assetUrl } = snapshot
-  const content = renderDocument(text, kind, { ext, assetUrl: assetUrl && (path => assetUrl(docId, path)) })
+  const { docId, title, text, kind, ext, theme, assetUrl, documentDir, allowCentralizedAssets } = snapshot
+  const content = renderDocument(text, kind, {
+    ext, documentDir, allowCentralizedAssets, assetUrl: assetUrl && (path => assetUrl(docId, path)),
+  })
   const { html } = await (content.enhanced ?? content)
   if (stale()) return
   const article = document.createElement('article')

@@ -8,10 +8,10 @@ import { extractAssetIds, imageFiles, uploadImage } from '../features/editor/ima
 import { wikilinkCompletion } from '../features/editor/wikilinkCompletion'
 import { parseOutline } from '../features/outline/outlineParser'
 import { moveSection, restoreOrder } from '../features/outline/sectionReorder'
-import { toggleTask } from '../features/reader/markdownPipeline'
+import { cleanHtml, resolveLocalImagePath, toggleTask } from '../features/reader/markdownPipeline'
 import { interpolate } from '../features/reader/scrollSync'
-import { renderDocument } from '../utils/document'
-import { alpha, rootNode } from './fixtures'
+import { documentDirectory, renderDocument } from '../utils/document'
+import { alpha, beta, docResponse, rootNode } from './fixtures'
 
 function read(text: string) {
   const client = createClient(browserRuntime('http://localhost:18761', 'a b&'))
@@ -108,6 +108,135 @@ describe('rich document pipeline', () => {
     expect(code.headings.map(h => h.key)).toEqual(['key|1', 'key|2'])
   })
 })
+
+describe('document-local images', () => {
+  const documentDir = '/private/var/notes'
+  const centralized = 'folio-asset://0123456789abcdef.png'
+  const invalidPaths = [
+    '/etc/passwd', '/private/var/notes_2/other.png', '/private/var/notes/assets/../../secret.png',
+    '/private/var/notes/./pic.png', '/private/var/notes//pic.png', '/private/var/notes/', '/private/var/notes/a:b.png',
+    'file:///etc/passwd', 'file://evil.com/private/var/notes/pic.png', 'file://localhost', 'file:relative.png',
+    'file:////private/var/notes/pic.png', '//evil.org/a', '../secret.png', '%2e%2e/secret.png',
+    'assets/%5csecret.png', 'assets/%0asecret.png', 'assets/%.png', 'assets/%FF.png', 'assets//pic.png',
+    'assets/.', 'assets/./pic.png', 'assets/', 'assets/pic.png\t', 'data:text/html,pic.png',
+  ]
+  const assetUrl = (path: string) => '/image?path=' + encodeURIComponent(path)
+
+  it('derives POSIX directories for workspace and external documents, including the filesystem root', () => {
+    const workspace = docResponse(alpha).doc
+    const direct = docResponse(beta).doc
+    const root = { id: 'default', path: '/tmp/notes///' }
+    expect(documentDirectory(workspace, [root])).toBe('/tmp/notes/folder')
+    expect(documentDirectory(direct, [root])).toBe('/tmp/notes')
+    expect(documentDirectory(direct, [{ ...root, path: '/' }])).toBe('/')
+    expect(documentDirectory(workspace, [])).toBeUndefined()
+    expect(documentDirectory(workspace, [{ ...root, path: '' }])).toBeUndefined()
+    expect(documentDirectory({ ...workspace, source: 'external', externalPath: '/outside/Note.md' }, [root])).toBe('/outside')
+    expect(documentDirectory({ ...workspace, docId: 'ext:direct', externalPath: '/Note.md' }, [root])).toBe('/')
+    expect(documentDirectory({ ...workspace, docId: 'ext:missing' }, [root])).toBeUndefined()
+  })
+
+  it('requires document context for absolute paths and decodes at most once', () => {
+    expect(resolveLocalImagePath('/private/var/notes/a.png')).toBeUndefined()
+    expect(resolveLocalImagePath('file:///private/var/notes/a.png')).toBeUndefined()
+    expect(resolveLocalImagePath('assets/a%2520b.png')).toBe('assets/a%20b.png')
+    expect(resolveLocalImagePath('file:///assets/pic.png', '/')).toBe('assets/pic.png')
+    for (const path of ['', '.', './', ...invalidPaths]) {
+      expect(resolveLocalImagePath(path, documentDir), path).toBeUndefined()
+    }
+    expect(renderDocument('![absolute](/private/var/notes/a.png)', 'markdown', { assetUrl })).toEqual(
+      expect.objectContaining({ html: '<p data-source-line="1">absolute</p>', assetPaths: [] }))
+  })
+
+  it.each(['markdown', 'structured-txt'] as const)('resolves relative, absolute and local file images in %s', kind => {
+    const paths = ['./assets/pic.png', 'assets/中文 截图.png', 'assets/a%20b.png', '/private/var/notes/assets/absolute.png',
+      'file:///private/var/notes/assets/file.png', 'FiLe://LOCALHOST/var/notes/assets/别名 图.png', '/var/notes/assets/alias.png']
+    const expected = ['./assets/pic.png', 'assets/中文 截图.png', 'assets/a b.png', 'assets/absolute.png',
+      'assets/file.png', 'assets/别名 图.png', 'assets/alias.png']
+    const source = paths.map((path, i) => `![图 ${i}](<${path}>)`).join('\n\n')
+    const result = renderDocument(source, kind, { documentDir: documentDir + '/', assetUrl })
+    const images = new DOMParser().parseFromString(result.html, 'text/html').images
+    expect(result.assetPaths).toEqual(expected)
+    expect(Array.from(images, image => [image.dataset.assetSrc, image.getAttribute('src')])).toEqual(
+      expected.map(path => [path, assetUrl(path)]))
+    expect(result.html).not.toMatch(/file:/i)
+  })
+
+  it.each(['markdown', 'structured-txt'] as const)('falls back to alt without resolving forbidden paths in %s', kind => {
+    const resolve = vi.fn(assetUrl)
+    const source = [...invalidPaths, centralized].map((path, i) => `![fallback-${i}-alt](<${path}>)`).join('\n\n')
+    const result = renderDocument(source, kind, { documentDir, assetUrl: resolve, allowCentralizedAssets: false })
+    const body = new DOMParser().parseFromString(result.html, 'text/html').body
+    expect(result.assetPaths).toEqual([])
+    expect(body.querySelector('img')).toBeNull()
+    for (let i = 0; i <= invalidPaths.length; i++) expect(body.textContent).toContain(`fallback-${i}-alt`)
+    expect(result.html).not.toMatch(/file:|folio-asset:/i)
+    expect(resolve).not.toHaveBeenCalled()
+  })
+
+  it('preserves literal filename percents in direct and reference-style images and decodes escapes once', () => {
+    const result = renderDocument([
+      '![示例](assets/100%.png) ![引用][x] ![编码](assets/100%25.png) ![空格](assets/a%20b.png)',
+      '[x]: assets/100%.png',
+    ].join('\n\n'), 'markdown', { assetUrl })
+    const expected = ['assets/100%.png', 'assets/100%.png', 'assets/100%.png', 'assets/a b.png']
+    expect(result.assetPaths).toEqual(['assets/100%.png', 'assets/a b.png'])
+    const images = new DOMParser().parseFromString(result.html, 'text/html').images
+    expect(Array.from(images, image => image.getAttribute('src'))).toEqual(expected.map(assetUrl))
+    expect(resolveLocalImagePath('assets/100%.png')).toBe('assets/100%.png')
+    for (const path of ['assets/100%/%2e%2e/private.png', 'assets/100%/%5c.png', 'assets/100%/%00.png',
+      'file://evil.com/assets/100%.png', '../assets/100%.png', 'assets/bad%2.png', 'assets/bad%ZZ.png']) {
+      expect(resolveLocalImagePath(path, documentDir), path).toBeUndefined()
+    }
+  })
+
+  it('rejects template contents and file URLs obscured by controls in inline styles', () => {
+    const result = cleanHtml([
+      '<p>before</p><template><img src="file:///etc/passwd"></template>',
+      '<p style="background:url(\x01file:///etc/passwd)">unsafe</p>',
+      '<p style="background:url(f\x0bi\tle:///etc/passwd)">unsafe</p>',
+      '<p style="color:green">safe</p>',
+    ].join(''), true, { documentDir, assetUrl })
+    expect(result.html).not.toMatch(/template|<img|file:|passwd|background/i)
+    expect(result.html).toContain('color:green')
+    expect(result.assetPaths).toEqual([])
+  })
+
+  it('keeps workspace and reference-style images while rejecting malformed destinations and native HTML', () => {
+    const result = renderDocument([
+      '![absolute][valid] ![relative](./relative.png) ![central](' + centralized + ') ![invalid][broken]',
+      '[valid]: file:///private/var/notes/assets/pic.png',
+      '[broken]: assets/bad%2.png',
+      '<img src="file:///private/var/notes/ignored.png">',
+    ].join('\n\n'), 'markdown', { documentDir, assetUrl })
+    expect(result.assetPaths).toEqual(['assets/pic.png', './relative.png', centralized])
+    expect(result.html).toContain('invalid')
+    expect(result.html).not.toMatch(/file:|ignored\.png/)
+  })
+
+  it('removes file URLs from links, media, SVG and image fallbacks before mounting the result', () => {
+    const result = renderDocument('[file](file:///etc/passwd) [web](https://example.org/file:guide) [mail](mailto:user@example.org) [jump](#jump)',
+      'markdown', { documentDir, assetUrl })
+    const links = Array.from(new DOMParser().parseFromString(result.html, 'text/html').links)
+    expect(result.html).toContain('<a>file</a>')
+    expect(links.map(link => [link.getAttribute('href'), link.target, link.rel])).toEqual([
+      ['https://example.org/file:guide', '_blank', 'noopener noreferrer'],
+      ['mailto:user@example.org', '_blank', 'noopener noreferrer'], ['#jump', '', ''],
+    ])
+    const raw = cleanHtml([
+      '<video src="file:///private/video.mp4" poster="file:///private/poster.png"></video>',
+      '<source srcset="/safe.png 1x, file:///private/src.png 2x">',
+      '<button formaction="file:///private/action">action</button>',
+      '<svg><image xlink:href="file:///private/svg.png"></image></svg>',
+      '<p style="background-image:url(file:///private/bg.png)">style</p>',
+      '<img src="file:///private/var/notes/pic.png" alt="fallback">',
+    ].join(''), false, { documentDir, assetUrl: () => 'file:///etc/passwd' })
+    expect(raw.assetPaths).toEqual(['pic.png'])
+    expect(raw.html).not.toMatch(/file:|<img/i)
+    expect(raw.html).toContain('fallback')
+  })
+})
+
 describe('lossless sections', () => {
   it('moves a whole Markdown subtree and projects duplicate keys and stars both ways', () => {
     const prefix = '\uFEFF---\r\nx: 1\r\n---\r\n序言\r\n# Root\r\n'

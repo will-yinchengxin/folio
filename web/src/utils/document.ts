@@ -1,4 +1,4 @@
-import type { DocKind } from '../types/api'
+import { isExternalDoc, type DocKind, type DocumentDto, type Root } from '../types/api'
 import { markdownParser, parseOutline, type Section } from '../features/outline/outlineParser'
 import { cleanHtml, markdownFeatures, markdownHtml, type RenderOptions } from '../features/reader/markdownPipeline'
 import { txtHtml } from '../features/reader/TxtReader'
@@ -6,6 +6,19 @@ import { codeHtml, loadCodeHighlight } from '../features/reader/CodeReader'
 export { escapeHtml, isEmbeddedImage } from '../features/reader/markdownPipeline'
 
 export interface RenderedDocument { html: string; headings: Section[]; assetPaths: string[]; bodyLine: number; enhanced?: Promise<RenderedDocument> }
+
+export function documentDirectory(doc: DocumentDto, roots: readonly Pick<Root, 'id' | 'path'>[]): string | undefined {
+  if (isExternalDoc(doc)) {
+    const path = doc.externalPath
+    if (!path?.startsWith('/')) return undefined
+    return path.slice(0, path.lastIndexOf('/')).replace(/\/+$/, '') || '/'
+  }
+  const root = roots.find(item => item.id === doc.rootId)?.path
+  if (!root) return undefined
+  const parent = doc.relPath.slice(0, Math.max(0, doc.relPath.lastIndexOf('/')))
+  const base = root.replace(/\/+$/, '')
+  return parent ? base + '/' + parent : base || '/'
+}
 
 export function renderDocument(text: string, kind: DocKind, options: RenderOptions = {}): RenderedDocument {
   const tree = kind === 'markdown' ? markdownParser.parse(text) : undefined

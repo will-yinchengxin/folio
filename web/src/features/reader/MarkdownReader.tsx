@@ -51,6 +51,7 @@ export const MarkdownReader = memo(function MarkdownReader({ content, text, docI
   const copyScope = useRef(0)
   const markup = useMemo(() => ({ __html: html }), [html])
   useLayoutEffect(() => {
+    setLightbox(null)
     setExpanded(null)
     const timers = copyTimers.current
     return () => {
@@ -165,7 +166,7 @@ export const MarkdownReader = memo(function MarkdownReader({ content, text, docI
     if (initialIndex < 0) return
     trigger.focus({ preventScroll: true })
     setLightbox({ initialIndex, images: candidates.map(img => {
-      const rawRef = img.dataset.assetSrc
+      const rawRef = img.dataset.assetSrc?.replace(/[%&<>]/g, char => encodeURIComponent(char))
       const alt = img.alt || '截图'
       return {
         src: img.src,
@@ -198,7 +199,8 @@ export const MarkdownReader = memo(function MarkdownReader({ content, text, docI
         if (isCurrent()) feedback(message === '已复制' ? undefined : message)
       })
     } else {
-      void copyTableContent(source, feedback, isCurrent).then(success => {
+      const readImage = (path: string) => store.getState().readImage(docId, path)
+      void copyTableContent(source, feedback, isCurrent, readImage).then(success => {
         if (success && isCurrent()) feedback()
       })
     }

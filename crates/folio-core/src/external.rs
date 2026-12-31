@@ -1,6 +1,6 @@
 use crate::{
     DocumentDto, DocumentSource, FolioError as Error, Result, WorkspaceConfig, WorkspacePaths,
-    fileio, registry,
+    assets, fileio, registry, security, storage,
 };
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -68,12 +68,17 @@ impl ExternalFileRegistry {
 
     fn target<'a>(&self, path: &'a Path) -> Result<Target<'a>> {
         let target = Target::open(path)?;
+        self.check_protected(path)?;
+        Ok(target)
+    }
+
+    fn check_protected(&self, path: &Path) -> Result<()> {
         for dir in &self.protected {
             if in_directory(path, dir)? {
                 return Err(Error::invalid("禁止打开 Folio 内部数据、备份或资源文件"));
             }
         }
-        Ok(target)
+        Ok(())
     }
 
     pub(crate) fn register(
@@ -138,6 +143,26 @@ impl ExternalFileRegistry {
         let target = self.target(&record.path)?;
         let (raw, meta) = target.read()?;
         record.document(&raw, fileio::mtime(&meta), target.read_only(cfg, &meta)?)
+    }
+
+    pub(crate) fn read_image(&self, id: &str, path: &str) -> Result<(&'static str, Vec<u8>)> {
+        let grants = self.grants.read();
+        let record = authorized(&grants.files, id)?;
+        if !registry::lookup(&record.entry.name).is_some_and(registry::DocType::supports_images) {
+            return Err(Error::invalid("仅 Markdown 和文本笔记支持图片"));
+        }
+        if assets::parse_asset_uri(path).is_some() {
+            return Err(Error::invalid("外部文件不支持引用工作区集中资源"));
+        }
+        let doc_dir = record
+            .path
+            .parent()
+            .ok_or_else(|| Error::invalid("缺少父目录"))?;
+        self.check_protected(&record.path)?;
+        let relative = security::local_image_path(doc_dir, path)?;
+        let image = security::resolve(doc_dir, relative, false)?;
+        let (bytes, _) = self.target(&image)?.read()?;
+        Ok((storage::mime(relative, &bytes)?, bytes))
     }
 
     pub(crate) fn check(&self, id: &str, cfg: &WorkspaceConfig) -> Result<Value> {
@@ -235,15 +260,13 @@ impl<'a> Target<'a> {
 
     fn regular(&self) -> Result<(fs::File, fs::Metadata)> {
         #[cfg(unix)]
-        let file = self.dir.regular(Path::new(self.leaf()?))?;
+        return self.dir.single_link_regular(Path::new(self.leaf()?));
         #[cfg(not(unix))]
-        let file = fileio::regular(self.path)?;
-        let meta = file.metadata()?;
-        #[cfg(unix)]
-        if std::os::unix::fs::MetadataExt::nlink(&meta) > 1 {
-            return Err(Error::invalid("不支持直接打开多重硬链接文件"));
+        {
+            let file = fileio::regular(self.path)?;
+            let meta = file.metadata()?;
+            Ok((file, meta))
         }
-        Ok((file, meta))
     }
 
     fn verify_path(&self, expected: &fs::Metadata) -> Result<()> {

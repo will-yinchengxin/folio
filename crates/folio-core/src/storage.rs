@@ -414,16 +414,28 @@ pub fn image_doc_dir(cfg: &WorkspaceConfig, id: &str, write: bool) -> Result<Pat
     }
     Ok(path.parent().unwrap().to_owned())
 }
+#[cfg(all(test, unix))]
+thread_local! {
+    pub(crate) static AFTER_IMAGE_RESOLVE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
 pub fn image(cfg: &WorkspaceConfig, id: &str, path: &str) -> Result<(&'static str, Vec<u8>)> {
     let dir = image_doc_dir(cfg, id, false)?;
     let root = cfg.root(parts(id)?.0, false)?;
-    let p = security::resolve(
-        &dir,
-        path.strip_prefix("./").unwrap_or(path),
-        root.repository && dir == root.path,
-    )?;
-    let bytes = fileio::read(&p, MAX_BYTES)?;
-    Ok((mime(path, &bytes)?, bytes))
+    let relative = security::local_image_path(&dir, path)?;
+    // Pin the directory before checking names. Only open relative to this FD on Unix.
+    #[cfg(unix)]
+    let pinned = fileio::Directory::open(&dir)?;
+    let _resolved = security::resolve(&dir, relative, root.repository && dir == root.path)?;
+    #[cfg(all(test, unix))]
+    if let Some(after_resolve) = AFTER_IMAGE_RESOLVE.take() {
+        after_resolve();
+    }
+    #[cfg(unix)]
+    let (file, _) = pinned.single_link_regular(Path::new(relative))?;
+    #[cfg(not(unix))]
+    let file = fileio::regular(&_resolved)?;
+    let bytes = fileio::read_file(file, MAX_BYTES)?;
+    Ok((mime(relative, &bytes)?, bytes))
 }
 pub fn image_url(cfg: &WorkspaceConfig, id: &str, path: &str) -> Result<Value> {
     let (mime, data) = image(cfg, id, path)?;

@@ -1,9 +1,9 @@
 import DOMPurify from 'dompurify'
 import type { Root } from 'hast'
-import type { Root as MarkdownTree, Nodes } from 'mdast'
+import type { Root as MarkdownTree, Image, ImageReference, Nodes } from 'mdast'
 import type { TaskItem } from '../../types/api'
 import { JSON_SCHEMA, load } from 'js-yaml'
-import remarkRehype from 'remark-rehype'
+import remarkRehype, { defaultHandlers } from 'remark-rehype'
 import rehypeStringify from 'rehype-stringify'
 import { markdownParser } from '../outline/outlineParser'
 
@@ -65,9 +65,32 @@ function annotate() {
     tree.children.forEach(visit)
   }
 }
+const remoteImage = /^https?:\/\//i
+// A literal percent may follow filename text (100%.png). Leave escapes and
+// incomplete escape sequences intact for validation before remark normalizes them.
+function escapeFilenamePercents(path: string) {
+  return path.replace(/%(?![a-z\d])/gi, (percent, index) => index > 0 && path[index - 1] !== '/' ? '%25' : percent)
+}
+const malformedLocalDestination = (url: string) =>
+  !remoteImage.test(url) && /%(?![0-9a-f]{2})/i.test(escapeFilenamePercents(url))
 const basePipeline = markdownParser().use(remarkRehype, {
   footnoteLabel: '脚注', footnoteLabelProperties: { className: ['footnote-heading'] },
   footnoteBackLabel: '返回正文',
+  handlers: {
+    image(state, node: Image) {
+      const image = defaultHandlers.image(state, node)
+      if (malformedLocalDestination(node.url)) delete image.properties.src
+      return image
+    },
+    imageReference(state, node: ImageReference) {
+      const image = defaultHandlers.imageReference(state, node)
+      const definition = state.definitionById.get(node.identifier.toUpperCase())
+      if (!Array.isArray(image) && image.type === 'element' && definition && malformedLocalDestination(definition.url)) {
+        delete image.properties.src
+      }
+      return image
+    },
+  },
 }).use(annotate)
 
 let math: typeof import('rehype-katex').default | undefined
@@ -141,7 +164,39 @@ export function escapeHtml(text: string) {
 }
 export const isEmbeddedImage = (url: string) => /^data:image\/(png|jpeg|gif|webp);base64,[a-z0-9+/=]+$/i.test(url)
 export const isCentralizedAsset = (url: string) => /^folio-asset:\/\/[0-9a-f]{16}\.(?:png|jpe?g|gif|webp)$/i.test(url)
-const ALLOWED_URI = /^(?:(?:(?:f|ht)tps?|mailto|tel|callto|sms|cid|xmpp|folio-asset):|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i
+const ALLOWED_URI = /^(?:(?:(?:f|ht)tps?|mailto|tel|callto|sms|cid|xmpp|folio-asset|file):|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i
+const URI_ATTRIBUTES = ['href', 'src', 'xlink:href', 'poster', 'action', 'formaction', 'data', 'background', 'cite', 'usemap',
+  'xmlns', 'xmlns:xlink', 'xml:base']
+const URL_LIST_ATTRIBUTES = ['srcset', 'style', 'fill', 'stroke', 'filter', 'clip-path', 'mask', 'cursor',
+  'marker-start', 'marker-mid', 'marker-end']
+const URI_SELECTOR = [...URI_ATTRIBUTES, ...URL_LIST_ATTRIBUTES].map(name => '[' + name.replace(':', '\\:') + ']').join(',')
+const stripUriControls = (value: string) => value.replace(/[\x00-\x1f\x7f-\x9f]/g, '')
+const fileUri = (value: string) => /^\s*file:/i.test(stripUriControls(value))
+
+export function resolveLocalImagePath(rawSrc: string, documentDir?: string): string | undefined {
+  let path: string
+  try { path = decodeURIComponent(escapeFilenamePercents(rawSrc)) }
+  catch { return undefined }
+  if (!path || /[\\\x00-\x1f]/.test(path) || path.split('/').includes('..')) return undefined
+
+  if (/^file:\/\//i.test(path)) {
+    const local = /^file:\/\/(?:localhost)?(?=\/)/i.exec(path)
+    if (!local) return undefined
+    path = path.slice(local[0].length)
+  }
+  if (/^(?:\/\/|[a-z][a-z\d+.-]*:)/i.test(path)) return undefined
+
+  const validSegments = (relative: string) => relative.split('/').every(part => part && part !== '.' && !part.includes(':'))
+  if (!path.startsWith('/')) return validSegments(path.replace(/^\.\//, '')) ? path : undefined
+  if (!documentDir || path.slice(1).split('/').some(part => !part || part === '.')) return undefined
+
+  const directory = documentDir.replace(/\/+$/, '')
+  const prefix = directory + '/'
+  const alias = directory.startsWith('/private/') ? directory.slice('/private'.length) + '/' : undefined
+  const match = path.startsWith(prefix) ? prefix : alias && path.startsWith(alias) ? alias : undefined
+  const relative = match && path.slice(match.length)
+  return relative && validSegments(relative) ? relative : undefined
+}
 
 // Validate against the same GFM list items as the reader. Parse only through
 // the target line and splice one character so CRLF and surrounding text survive.
@@ -209,6 +264,8 @@ function wikiLinks(fragment: DocumentFragment) {
 
 export interface RenderOptions {
   assetUrl?: (path: string) => string | undefined
+  documentDir?: string
+  allowCentralizedAssets?: boolean
   interactive?: boolean
   readOnly?: boolean
   ext?: string
@@ -227,7 +284,7 @@ function blockIcon(icon: keyof typeof blockIcons) {
 
 export function cleanHtml(raw: string, markdown: boolean, options: RenderOptions) {
   const fragment = DOMPurify.sanitize(raw, {
-    RETURN_DOM_FRAGMENT: true, FORBID_TAGS: ['style', 'form', 'iframe', 'object', 'embed', 'foreignObject'],
+    RETURN_DOM_FRAGMENT: true, FORBID_TAGS: ['style', 'form', 'iframe', 'object', 'embed', 'foreignObject', 'template'],
     ADD_TAGS: ['annotation', 'semantics'], ALLOW_DATA_ATTR: true,
     ALLOWED_URI_REGEXP: ALLOWED_URI,
   })
@@ -243,31 +300,34 @@ export function cleanHtml(raw: string, markdown: boolean, options: RenderOptions
   const assetPaths = new Set<string>()
   for (const image of fragment.querySelectorAll('img')) {
     const src = image.getAttribute('src') ?? ''
+    image.removeAttribute('srcset')
+    delete image.dataset.assetSrc
     if (isEmbeddedImage(src)) continue
-    if (options.interactive && /^https?:\/\//i.test(src)) {
+    if (options.interactive && remoteImage.test(src)) {
       image.setAttribute('referrerpolicy', 'no-referrer')
       image.setAttribute('loading', 'lazy')
       continue
     }
-    let url: string | undefined
-    if (isCentralizedAsset(src)) {
-      assetPaths.add(src)
-      url = options.assetUrl?.(src)
-      if (url) image.dataset.assetSrc = src
-    } else {
-      try {
-        const relative = decodeURIComponent(src)
-        if (relative && !/^(?:[a-z][a-z\d+.-]*:|\/)|[\\\x00-\x1f]/i.test(relative) && !relative.split('/').includes('..')) {
-          assetPaths.add(relative)
-          url = options.assetUrl?.(relative)
-          if (url) image.dataset.assetSrc = relative
-        }
-      } catch { /* unavailable image */ }
-    }
-    if (url) {
+    const path = isCentralizedAsset(src)
+      ? (options.allowCentralizedAssets !== false ? src : undefined)
+      : resolveLocalImagePath(src, options.documentDir)
+    if (path) assetPaths.add(path)
+    const url = path && options.assetUrl?.(path)
+    if (path && url && !fileUri(url)) {
+      image.dataset.assetSrc = path
       image.src = url
       if (options.interactive) image.setAttribute('loading', 'lazy')
     } else image.replaceWith(image.alt)
+  }
+  // file: is admitted by the sanitizer only for local image resolution.
+  for (const element of fragment.querySelectorAll(URI_SELECTOR)) {
+    for (const attribute of Array.from(element.attributes)) {
+      const { name, value } = attribute
+      if (URI_ATTRIBUTES.includes(name) && fileUri(value) ||
+          URL_LIST_ATTRIBUTES.includes(name) && /file:/i.test(stripUriControls(value))) {
+        element.removeAttributeNode(attribute)
+      }
+    }
   }
   if (options.interactive) {
     for (const image of fragment.querySelectorAll<HTMLImageElement>('img[src]')) {

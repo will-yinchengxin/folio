@@ -5,6 +5,8 @@ use std::{fs, time::Duration};
 use tempfile::TempDir;
 
 const IMMUTABLE: &str = "private, max-age=31536000, immutable";
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
+const PNG_DATA_URL: &str = "data:image/png;base64,iVBORw0KGgo=";
 
 struct Server {
     handle: ServerHandle,
@@ -48,6 +50,14 @@ impl Server {
     }
     async fn post(&self, path: &str, body: Value) -> Value {
         self.send(path, body, 200).await
+    }
+    async fn raw_image(&self, route: &str, id: &str, path: &str) -> Response {
+        self.client
+            .get(format!("http://{}{route}", self.handle.addr))
+            .query(&[("docId", id), ("path", path), ("token", &self.handle.token)])
+            .send()
+            .await
+            .unwrap()
     }
     async fn stop(self) {
         tokio::time::timeout(Duration::from_secs(5), self.handle.shutdown())
@@ -94,6 +104,283 @@ async fn checked(response: Response, status: u16) -> Value {
         );
     }
     body
+}
+
+async fn assert_document_image(s: &Server, id: &str, path: &str, bytes: &[u8], data_url: &str) {
+    for route in ["/api/v1/assets/raw", "/api/asset"] {
+        let raw = s.raw_image(route, id, path).await;
+        assert_eq!(raw.status(), 200, "{route} {path}");
+        assert_eq!(raw.headers()["content-type"], "image/png");
+        assert_eq!(raw.headers()["cache-control"], "no-store");
+        assert_eq!(raw.bytes().await.unwrap().as_ref(), bytes, "{route} {path}");
+    }
+    assert_eq!(
+        s.post("doc/read", json!({"docId":id,"imagePath":path}))
+            .await,
+        json!({"image": data_url}),
+        "{path}"
+    );
+}
+
+async fn assert_document_image_error(s: &Server, id: &str, path: &str, status: u16, reason: &str) {
+    let error = s
+        .send("doc/read", json!({"docId":id,"imagePath":path}), status)
+        .await;
+    assert!(
+        error["error"].as_str().unwrap().contains(reason),
+        "{path}: {error}"
+    );
+    for route in ["/api/v1/assets/raw", "/api/asset"] {
+        assert_eq!(
+            checked(s.raw_image(route, id, path).await, status).await,
+            error,
+            "{route} {path}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn document_images_over_http_support_local_path_forms_and_external_grants() {
+    let s = Server::new().await;
+    let files = TempDir::new().unwrap();
+    let markdown_dir = files.path().join("markdown");
+    let text_dir = files.path().join("text");
+    for dir in [&markdown_dir, &text_dir] {
+        fs::create_dir_all(dir.join("assets")).unwrap();
+    }
+    let markdown = markdown_dir.join("note.md");
+    let text = text_dir.join("note.txt");
+    fs::write(&markdown, "# Markdown").unwrap();
+    fs::write(&text, "Text").unwrap();
+    for file in [
+        "top.png",
+        "assets/a.png",
+        "assets/中文 截图.png",
+        "assets/same.png",
+    ] {
+        fs::write(markdown_dir.join(file), PNG).unwrap();
+    }
+    let other_png = b"\x89PNG\r\n\x1a\n\x01";
+    let other_url = "data:image/png;base64,iVBORw0KGgoB";
+    fs::write(text_dir.join("assets/same.png"), other_png).unwrap();
+
+    let service = &s.handle.service;
+    let md = service.register_external_file(markdown.clone()).unwrap();
+    let txt = service.register_external_file(text).unwrap();
+    let absolute = markdown_dir.join("assets/a.png");
+    let canonical = absolute.canonicalize().unwrap();
+    let chinese = markdown_dir.join("assets/中文 截图.png");
+    for path in [
+        "top.png",
+        "./assets/a.png",
+        "assets/中文 截图.png",
+        "./assets/中文 截图.png",
+        absolute.to_str().unwrap(),
+        canonical.to_str().unwrap(),
+        chinese.to_str().unwrap(),
+        &format!("file://{}", absolute.display()),
+        &format!("file://localhost{}", absolute.display()),
+    ] {
+        assert_document_image(&s, &md.id, path, PNG, PNG_DATA_URL).await;
+    }
+    let same = "./assets/same.png";
+    assert_document_image(&s, &md.id, same, PNG, PNG_DATA_URL).await;
+    assert_document_image(&s, &txt.id, same, other_png, other_url).await;
+    assert_document_image_error(
+        &s,
+        &md.id,
+        text_dir.join("assets/same.png").to_str().unwrap(),
+        400,
+        "文档所在目录",
+    )
+    .await;
+    assert_eq!(
+        s.post(
+            "doc/external/close",
+            json!({"docId":md.id,"generation":md.generation})
+        )
+        .await["closed"],
+        true
+    );
+    assert_document_image_error(&s, &md.id, same, 404, "授权已关闭").await;
+    let reopened = service.register_external_file(markdown).unwrap();
+    assert_eq!(reopened.id, md.id);
+    assert!(reopened.generation > md.generation);
+    assert_document_image(&s, &reopened.id, same, PNG, PNG_DATA_URL).await;
+    assert_document_image(&s, &txt.id, same, other_png, other_url).await;
+
+    let workspace = s.dir.path().join("notes/workspace.png");
+    fs::write(&workspace, PNG).unwrap();
+    for path in [
+        workspace.to_str().unwrap(),
+        &format!("file://{}", workspace.display()),
+        &format!("FILE://LOCALHOST{}", workspace.display()),
+    ] {
+        assert_document_image(&s, "default:欢迎使用 Folio.md", path, PNG, PNG_DATA_URL).await;
+    }
+    s.stop().await;
+}
+
+#[tokio::test]
+async fn raw_images_reject_mixed_parameters_and_accept_generation() {
+    let s = Server::new().await;
+    let notes = s.dir.path().join("notes");
+    fs::write(notes.join("local.png"), PNG).unwrap();
+    let entry = s
+        .handle
+        .service
+        .register_external_file(notes.join("欢迎使用 Folio.md"))
+        .unwrap();
+    let upload = s.post("assets/upload", json!({
+        "docId":"default:欢迎使用 Folio.md","filename":"a.png","contentBase64":"iVBORw0KGgo="
+    })).await;
+    let asset = ("assetId", upload["assetId"].as_str().unwrap());
+    let doc = ("docId", entry.id.as_str());
+    let path = ("path", "local.png");
+    for route in ["/api/v1/assets/raw", "/api/asset"] {
+        let get = || {
+            s.client
+                .get(format!("http://{}{route}", s.handle.addr))
+                .query(&[("token", &s.handle.token)])
+        };
+        let raw = get()
+            .query(&[doc, path])
+            .query(&[("generation", entry.generation)])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(raw.status(), 200);
+        assert_eq!(raw.bytes().await.unwrap().as_ref(), PNG);
+        for query in [
+            &[asset, doc][..],
+            &[asset, path],
+            &[asset, doc, path],
+            &[doc, path, ("trashed", "true")],
+            &[doc, path, ("trashed", "1")],
+        ] {
+            let response = get().query(query).send().await.unwrap();
+            assert_eq!(response.status(), 400, "{route} {query:?}");
+            checked(response, 400).await;
+        }
+    }
+    s.stop().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn document_images_reject_protected_hard_links_for_both_ids() {
+    let s = Server::new().await;
+    let notes = s.dir.path().join("notes");
+    let entry = s
+        .handle
+        .service
+        .register_external_file(notes.join("欢迎使用 Folio.md"))
+        .unwrap();
+    let protected = s.dir.path().join("data/private.png");
+    fs::write(&protected, PNG).unwrap();
+    fs::hard_link(protected, notes.join("hard-link.png")).unwrap();
+    for id in [&entry.id, "default:欢迎使用 Folio.md"] {
+        assert_document_image_error(&s, id, "hard-link.png", 400, "多重硬链接").await;
+    }
+    s.stop().await;
+}
+
+#[tokio::test]
+async fn external_document_images_over_http_enforce_read_boundaries() {
+    let s = Server::new().await;
+    let files = TempDir::new().unwrap();
+    let dir = files.path().join("document");
+    fs::create_dir_all(dir.join("assets")).unwrap();
+    fs::create_dir(dir.join(".hidden")).unwrap();
+    fs::create_dir(dir.join("directory.png")).unwrap();
+    let doc = dir.join("note.md");
+    let code = dir.join("code.rs");
+    fs::write(&doc, "# Markdown").unwrap();
+    fs::write(&code, "fn main() {}\n").unwrap();
+    let escape = files.path().join("escape.png");
+    fs::write(&escape, PNG).unwrap();
+    for image in ["assets/a.png", ".hidden/a.png", ".secret.png", "large.png"] {
+        fs::write(dir.join(image), PNG).unwrap();
+    }
+    fs::OpenOptions::new()
+        .write(true)
+        .open(dir.join("large.png"))
+        .unwrap()
+        .set_len(folio_core::fileio::MAX_BYTES as u64 + 1)
+        .unwrap();
+    fs::write(dir.join("fake.png"), "not a PNG").unwrap();
+
+    let service = &s.handle.service;
+    let id = service.register_external_file(doc).unwrap().id;
+    let code_id = service.register_external_file(code).unwrap().id;
+    assert_document_image_error(
+        &s,
+        &code_id,
+        "assets/a.png",
+        400,
+        "仅 Markdown 和文本笔记支持图片",
+    )
+    .await;
+    let centralized = s.post("assets/upload", json!({
+        "docId":"default:欢迎使用 Folio.md","filename":"a.png","contentBase64":"iVBORw0KGgo="
+    })).await;
+    assert_document_image_error(
+        &s,
+        &id,
+        centralized["markdownPath"].as_str().unwrap(),
+        400,
+        "外部文件不支持引用工作区集中资源",
+    )
+    .await;
+    for (path, reason) in [
+        ("", "路径无效"),
+        ("assets/a\n.png", "路径无效"),
+        ("assets\\a.png", "路径无效"),
+        ("../escape.png", "路径无效"),
+        ("%2e%2e/escape.png", "非法或保留名称"),
+        ("assets/../../escape.png", "路径无效"),
+        ("//evil.org/a.png", "路径无效"),
+        ("file://evil.org/a.png", "仅支持本机"),
+        ("file:////evil.org/a.png", "路径无效"),
+        ("file://localhost//evil.org/a.png", "路径无效"),
+        ("https://evil.org/a.png", "路径无效"),
+        (escape.to_str().unwrap(), "文档所在目录"),
+        ("/etc/passwd", "文档所在目录"),
+        (dir.to_str().unwrap(), "文档所在目录"),
+        (".hidden/a.png", "非法或保留名称"),
+        (".secret.png", "非法或保留名称"),
+        ("fake.png", "图片格式无效"),
+        ("large.png", "文件过大"),
+        ("directory.png", "普通文件"),
+    ] {
+        assert_document_image_error(&s, &id, path, 400, reason).await;
+    }
+    assert_document_image_error(&s, &id, "assets/missing.png", 404, "不存在").await;
+
+    let root_doc = s.dir.path().join("external.md");
+    fs::write(&root_doc, "outside the protected directories").unwrap();
+    let root_id = service.register_external_file(root_doc).unwrap().id;
+    for name in ["data", "backups", "assets"] {
+        let protected = s.dir.path().join(name);
+        fs::create_dir_all(&protected).unwrap();
+        let image = protected.join("private.png");
+        fs::write(&image, PNG).unwrap();
+        for path in [&format!("{name}/private.png"), image.to_str().unwrap()] {
+            assert_document_image_error(&s, &root_id, path, 400, "Folio 内部").await;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let dir_link = format!("{name}-link");
+            let file_link = format!("{name}-link.png");
+            symlink(&protected, dir.join(&dir_link)).unwrap();
+            symlink(&image, dir.join(&file_link)).unwrap();
+            for path in [&format!("{dir_link}/private.png"), &file_link] {
+                assert_document_image_error(&s, &id, path, 400, "符号链接").await;
+            }
+        }
+    }
+    s.stop().await;
 }
 
 #[tokio::test]

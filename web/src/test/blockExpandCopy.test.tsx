@@ -39,16 +39,17 @@ function clipboard(rich = true) {
   const write = vi.fn(async (_items: ClipboardItem[]) => {})
   const writeText = vi.fn(async (_text: string) => {})
   class Item {
-    constructor(public data: Record<string, Blob>) {}
+    constructor(public data: Record<string, Blob | Promise<Blob>>) {}
   }
   Object.defineProperty(globalThis, 'ClipboardItem', { configurable: true, value: rich ? Item : undefined })
   Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { write, writeText } })
-  function read(type: string): Promise<string> {
+  async function read(type: string): Promise<string> {
     const [item] = write.mock.lastCall![0] as unknown as Item[]
+    const blob = await item.data[type]
     return new Promise(resolve => {
       const reader = new FileReader()
       reader.onload = () => resolve(String(reader.result))
-      reader.readAsText(item.data[type])
+      reader.readAsText(blob)
     })
   }
   return { write, writeText, read }
@@ -176,6 +177,26 @@ describe('table extraction and clipboard', () => {
     expect(table.querySelector('.katex-mathml')).toHaveTextContent('duplicate')
   })
 
+  it('drops authenticated image URLs even without a path or resolver and keeps safe image sources', async () => {
+    const { read } = clipboard()
+    const table = parseTable('<tr><td>' + [
+      '<img alt="local" data-asset-src="assets/a.png" src="https://example.test/local.png">',
+      '<img alt="raw" src="http://localhost:8080/api/v1/assets/raw?path=private.png">',
+      '<img alt="legacy" src="/api/asset?path=private.png">',
+      '<img alt="secret" src="https://cdn.test/a.png?token=secret">',
+      '<img alt="wrapped" src="https://cdn.test/a.png?TO&#9;KEN=secret">',
+      '<img alt="normalized" src="https://cdn.test/token=secret/../a.png">',
+      '<img alt="embedded" src="data:image/png;base64,AAAA">',
+      '<img alt="public" src="https://cdn.test/a.png" srcset="/api/asset?token=secret">',
+    ].join(' ') + '</td></tr>')
+    await expect(copyTableContent(table, vi.fn())).resolves.toBe(true)
+    const html = await read('text/html')
+    expect(html).not.toMatch(/token=|\/api\/|data-asset-src|srcset|private\.png/i)
+    const doc = new DOMParser().parseFromString(html, 'text/html')
+    expect(doc.body.textContent).toContain('local raw legacy secret wrapped normalized')
+    expect(Array.from(doc.images, img => img.src)).toEqual(['data:image/png;base64,AAAA', 'https://cdn.test/a.png'])
+  })
+
   it('falls back to TSV after a rejected rich write and reports failure when both writes fail', async () => {
     const { write, writeText } = clipboard()
     const table = parseTable('<tr><th>A</th><th>B</th></tr>')
@@ -191,6 +212,67 @@ describe('table extraction and clipboard', () => {
 })
 
 describe('reader block actions', () => {
+  it.each(['reader', 'modal'])('embeds workspace table images before sharing from the %s', async location => {
+    const { read, write } = clipboard()
+    const central = 'folio-asset://0123456789abcdef.png'
+    const text = [
+      '| Images |', '| --- |',
+      '| ![local](assets/100%25.png) ![central](' + central + ') ![missing](lost.png) ![invalid](bad.png) |',
+    ].join('\n')
+    const { client } = fakeBackend()
+    const reader = prepare(text, renderDocument(text, 'markdown', {
+      interactive: true, assetUrl: path => client.assetUrl(alpha, path),
+    }))
+    const readImage = vi.fn(async (_id: string, path: string) => {
+      if (path === 'lost.png') throw Error('missing')
+      if (path === 'bad.png') return 'https://localhost/api/asset?token=unsafe'
+      return path === central ? 'data:image/png;base64,AAAA' : 'data:image/jpeg;base64,BBBB'
+    })
+    reader.store.setState({ readImage })
+    if (location === 'modal') fireEvent.click(screen.getByRole('button', { name: '展开查看表格' }))
+    const scope = location === 'modal' ? screen.getByRole('dialog') : reader.container
+    const copy = within(scope).getByRole('button', { name: '复制表格' })
+    fireEvent.click(copy)
+    expect(write).toHaveBeenCalledOnce()
+    await waitFor(() => expect(copy).toHaveAttribute('data-copied', 'true'))
+    expect(readImage.mock.calls).toEqual(['assets/100%.png', central, 'lost.png', 'bad.png'].map(path => [alpha, path]))
+    const html = await read('text/html')
+    expect(html).not.toMatch(/token=|\/api\/v1\/assets\/raw|\/api\/asset|data-asset-src|folio-asset:/i)
+    const doc = new DOMParser().parseFromString(html, 'text/html')
+    expect(Array.from(doc.images, img => img.src)).toEqual(['data:image/jpeg;base64,BBBB', 'data:image/png;base64,AAAA'])
+    expect(doc.body.textContent).toContain('missing invalid')
+    expect(await read('text/plain')).toBe('Images\nlocal central missing invalid')
+    expect(reader.container.querySelector('table img')).toHaveAttribute('src', client.assetUrl(alpha, 'assets/100%.png'))
+  })
+
+  it('cancels pending table image reads and TSV fallback when the document changes', async () => {
+    const { read, write, writeText } = clipboard()
+    const pending = pendingWrite()
+    const text = '| Images |\n| --- |\n| ![first](one.png) ![second](two.png) |'
+    const reader = prepare(text, renderDocument(text, 'markdown', { interactive: true, assetUrl: path => '/image/' + path }))
+    const readImage = vi.fn(async () => { await pending.promise; return 'data:image/png;base64,AAAA' })
+    reader.store.setState({ readImage })
+    fireEvent.click(screen.getByRole('button', { name: '复制表格' }))
+    expect(write).toHaveBeenCalledOnce()
+    reader.switchTo(beta)
+    await act(async () => pending.resolve())
+    await expect(read('text/html')).rejects.toThrow('Table copy superseded')
+    expect(readImage).toHaveBeenCalledExactlyOnceWith(alpha, 'one.png')
+    expect(writeText).not.toHaveBeenCalled()
+    expect(reader.store.getState().toast).toBeNull()
+  })
+
+  it('round-trips a literal percent in a workspace lightbox reference', async () => {
+    const { writeText } = clipboard(false)
+    const text = '![示例](assets/100%.png)'
+    const options = { interactive: true, assetUrl: (path: string) => '/image/' + encodeURIComponent(path) }
+    prepare(text, renderDocument(text, 'markdown', options))
+    fireEvent.click(screen.getByAltText('示例'))
+    await click(screen.getByRole('button', { name: '复制图片引用' }))
+    expect(writeText).toHaveBeenCalledExactlyOnceWith('![示例](assets/100%25.png)')
+    expect(renderDocument(writeText.mock.calls[0][0], 'markdown', options).assetPaths).toEqual(['assets/100%.png'])
+  })
+
   it.each(['read', 'split'] as const)('opens a short and a folded block in %s view, wraps and copies full source, and traps focus', async mode => {
     const { writeText } = clipboard(false)
     const long = Array.from({ length: 25 }, (_, i) => `line ${i + 1}`).join('\n')

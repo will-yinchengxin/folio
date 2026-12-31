@@ -113,6 +113,70 @@ pub fn online(path: &Path) -> bool {
     path.canonicalize().is_ok_and(|p| p == path) && path.is_dir() && fs::read_dir(path).is_ok()
 }
 
+pub(crate) fn local_image_path<'a>(doc_dir: &Path, path: &'a str) -> Result<&'a str> {
+    if path.is_empty()
+        || path.contains('\\')
+        || path.chars().any(char::is_control)
+        || path.split('/').any(|part| part == "..")
+    {
+        return Err(Error::invalid("本地图片路径无效"));
+    }
+    let path = if path
+        .get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case("file://"))
+    {
+        let rest = &path[7..];
+        let (host, _) = rest
+            .split_once('/')
+            .ok_or_else(|| Error::invalid("file URL 缺少绝对路径"))?;
+        if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
+            return Err(Error::invalid("file URL 仅支持本机路径"));
+        }
+        &rest[host.len()..]
+    } else {
+        path
+    };
+
+    if let Some(tail) = path.strip_prefix('/') {
+        // Keep dot and empty segments from being silently removed by Path components.
+        if tail.split('/').any(|part| part.is_empty() || part == ".") {
+            return Err(Error::invalid("绝对图片路径无效"));
+        }
+        let absolute = Path::new(path);
+        let relative = absolute.strip_prefix(doc_dir).ok().or_else(|| {
+            // doc_dir is canonical. Check prefixes from the root toward the file so
+            // a link inside doc_dir cannot be mistaken for the document directory.
+            let parents: Vec<_> = absolute.ancestors().skip(1).collect();
+            for parent in parents.into_iter().rev() {
+                let Ok(canonical) = parent.canonicalize() else {
+                    break;
+                };
+                if canonical.starts_with(doc_dir) {
+                    return if canonical == doc_dir {
+                        absolute.strip_prefix(parent).ok()
+                    } else {
+                        None
+                    };
+                }
+            }
+            None
+        });
+        return relative
+            .and_then(Path::to_str)
+            .filter(|tail| !tail.is_empty())
+            .ok_or_else(|| Error::invalid("图片必须位于文档所在目录内"));
+    }
+
+    let relative = path.strip_prefix("./").unwrap_or(path);
+    if relative
+        .split('/')
+        .any(|part| part.is_empty() || part == "." || part.contains(':'))
+    {
+        return Err(Error::invalid("相对图片路径无效"));
+    }
+    Ok(relative)
+}
+
 // A missing final component is allowed for create. Existing components must
 // match directory entries verbatim, including on case-insensitive volumes.
 pub fn resolve(base: &Path, rel: &str, repository: bool) -> Result<PathBuf> {

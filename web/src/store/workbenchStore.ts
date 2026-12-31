@@ -1498,7 +1498,12 @@ export function createWorkbenchStore(api: ApiClient, drafts: DraftStore = create
         else if (panel === 'sidebar') get().setPrefs({ sidebarClosed: !get().prefs.sidebarClosed })
         else get().setPrefs({ outlineOpen: !get().prefs.outlineOpen })
       },
-      assetUrl: api.assetUrl,
+      assetUrl(id, path) {
+        const url = api.assetUrl(id, path)
+        const generation = isExternalDocId(id) ? find(id)?.externalGeneration : undefined
+        // A reopened external grant needs a fresh image even when its path and document text match.
+        return generation === undefined ? url : url + '&generation=' + generation
+      },
       assetRawUrl: api.assetRawUrl,
       async readImage(id, path) { return (await api.readImage(id, path)).image },
       readDisk: api.read,
